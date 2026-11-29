@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 from tris_market_event_intelligence.impact import (
     PROMPT_VERSION,
     EventInput,
@@ -113,6 +114,8 @@ def compare_gemma_news(
                         "failureCode": exc.code,
                         "exactSourceEvidenceValidated": False,
                     }
+                except LocalInferenceFailure:
+                    raise
                 except Exception:  # noqa: BLE001
                     model_row = {
                         "modelId": name, "status": "MODEL_RUNTIME_FAILED",
