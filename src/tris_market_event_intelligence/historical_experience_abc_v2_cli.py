@@ -140,7 +140,7 @@ def _ask(client: httpx.Client, model: str, system: str, prompt: dict, schema: di
             {"role": "system", "content": system},
             {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
         ],
-    })
+    }, execution_timeout_seconds=180)
     if result.get("done_reason") == "length":
         raise ValueError("Truncated Gemma response")
     return json.loads(result["message"]["content"])

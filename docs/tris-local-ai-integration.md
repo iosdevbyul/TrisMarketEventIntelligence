@@ -1,7 +1,7 @@
 # TrisLocalAI Protocol v2 integration
 
 Pinned dependency: `tris-local-ai` at
-`98117b208f6dae04a00f77536e24f36ecb0ec0ad`. Client identifier:
+`3596d6e6a89a79f6ae22ec2ed8149913d52ad281`. Client identifier:
 `tris-market-event-intelligence`. The application does not own, restart, or
 recover the installed coordinator.
 
@@ -30,3 +30,43 @@ Do not remove receipts automatically.
 No database reset, price data change, forecast replay, or research-policy change
 is part of this integration. Actual model and market-data acceptance requires
 separate user approval; CI uses offline fixtures.
+
+
+## Compute coordination extension
+
+The only approved inference identity currently supplied by the owner is
+`gemma4:e2b`, SHA-256
+`b37049369adfe3d2b653af0ab301a062ca5cbe96ace6aa0d3f2559ee9b563fc2`,
+Ollama `0.32.15`. Unapproved model names (including historical Gemma2/e4b
+defaults) are rejected explicitly; specify the approved model rather than
+silently substituting it. Each call requires model identity and checks the
+returned identity before accepting content. The IPC client negotiates the
+required identity and timeout capabilities. CPU/GPU policy remains central.
+
+Default execution deadline is 300 seconds for long original-source,
+reflection and recovery tasks. Historical shared _ask uses 180 seconds
+consistent with the prior research CLI budget. Configured LLM, impact and
+pressure providers pass their explicit existing timeout (up to 300 seconds);
+larger values are rejected rather than clamped. Queue deadlines remain central.
+Provider timing metadata remains in nanoseconds, host resource summaries
+retain their original scope, missing values are null rather than zero.
+
+Request metadata-only receipts are create-only under
+`~/.local/state/tris-market-event-intelligence/pending-inference/provenance/`.
+New core research JSON includes scoped inferenceProvenance; automatic forecasts
+have a separate immutable provenance table linked to the existing commitment
+hash. Prior records without identity remain unverified, never backfilled.
+A stage hash protects core multi-request analyses against changed-payload replay;
+generic legacy routes still have the original exact-request receipt guard.
+The receipts are conservative, not an exactly-once guarantee. No automatic
+clearance or recovery is implemented.
+
+CPU reservations cover synchronous hybrid development, validation, and learning
+curve computation only, after feature extraction and historical price reads.
+Those functions launch no child workers. The small bounded news-only
+Naive Bayes pilot is not classified as a CPU-intensive job; collection,
+ordinary DB operations and AI inference are never wrapped in reservations.
+An exceptional reservation exit does not assert safe completion.
+Actual cross-project overlap must be measured from shared coordinator journal
+records while the other project performs real reserved work, not a sleep mock.
+No production service restart, model update, or automatic promotion is allowed.

@@ -16,7 +16,7 @@ from tris_market_event_intelligence.gemma_original_article_batch_cli import (
     MODEL_PATTERN,
     evidence_passages,
 )
-from tris_market_event_intelligence.local_ai_adapter import local_chat
+from tris_market_event_intelligence.local_ai_adapter import capture_inference, local_chat
 from tris_market_event_intelligence.market_outcome_validation_cli import ZONES
 
 DIRECTIONS = {"UP", "DOWN", "NEUTRAL", "UNCERTAIN"}
@@ -120,8 +120,12 @@ def seal_pair(
     packet["sourcePassages"] = evidence_passages(body)
     if not packet["sourcePassages"]:
         raise ValueError("Empty source evidence")
-    baseline = _predict(client, model, packet, None)
-    candidate = _predict(client, model, packet, rule)
+    with capture_inference(
+        "paired-forecast", [event["articleId"], body_hash, event["symbol"],
+                            event["horizonSessions"], rule["ruleId"], model],
+    ) as provenance:
+        baseline = _predict(client, model, packet, None)
+        candidate = _predict(client, model, packet, rule)
     sealed = datetime.now(UTC)
     if sealed.astimezone(zone).date() != published.astimezone(zone).date():
         raise ValueError("Inference crossed the forecast cutoff")
@@ -133,6 +137,7 @@ def seal_pair(
         "schemaVersion": "experience_paired_forecast_v1", "event": identity,
         "ruleId": rule["ruleId"], "model": model, "sealedAt": sealed.isoformat(),
         "baseline": baseline, "candidate": candidate,
+        **({"inferenceProvenance": provenance} if provenance else {}),
         "externalTimestampAuthenticated": False, "promotionAllowed": False,
     }
     result = {**payload, "pairSha256": digest(payload)}

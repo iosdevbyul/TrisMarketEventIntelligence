@@ -27,6 +27,7 @@ from tris_market_event_intelligence.learning_rule_generator import (
     eligible_experiences,
     generate_rules,
 )
+from tris_market_event_intelligence.local_ai_adapter import capture_inference
 from tris_market_event_intelligence.reflection_evidence_validator import review_reflection
 from tris_market_event_intelligence.self_reflection import reflect
 
@@ -88,20 +89,21 @@ def run_cycle(
                 (row["articleId"],),
             ).fetchone()
             try:
-                reflection = reflect(
-                    client, model, row, body=source["body"],
-                    rationale=commit["rationale"],
-                    observed_at=commit["original_body_observed_at"],
-                )
-                reflection["relatedSources"] = related_sources(
-                    db, row["articleId"], row["sealedAt"],
-                )
-                reflection["evidenceReview"] = review_reflection(
-                    client, model, reflection, body=source["body"],
-                    body_sha256=row["bodySha256"], rationale=commit["rationale"],
-                    related=reflection["relatedSources"],
-                )
-                memory.record(row, report, reflection)
+                with capture_inference("committed-reflection", [key, model]) as provenance:
+                    reflection = reflect(
+                        client, model, row, body=source["body"],
+                        rationale=commit["rationale"],
+                        observed_at=commit["original_body_observed_at"],
+                    )
+                    reflection["relatedSources"] = related_sources(
+                        db, row["articleId"], row["sealedAt"],
+                    )
+                    reflection["evidenceReview"] = review_reflection(
+                        client, model, reflection, body=source["body"],
+                        body_sha256=row["bodySha256"], rationale=commit["rationale"],
+                        related=reflection["relatedSources"],
+                    )
+                memory.record(row, report, reflection, provenance=provenance)
                 known.add(key)
                 new_experiences += 1
             except (ValueError, KeyError, TypeError, httpx.HTTPError) as exc:

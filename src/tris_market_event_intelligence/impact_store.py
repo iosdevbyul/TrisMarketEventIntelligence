@@ -23,6 +23,7 @@ from tris_market_event_intelligence.impact import (
     is_eligible,
     validate_result,
 )
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure, capture_inference
 from tris_market_event_intelligence.source_health import assess_live_event, audit_source_health
 
 
@@ -69,6 +70,22 @@ class ImpactProcessor:
                     generated_at TEXT NOT NULL,
                     entities_json TEXT NOT NULL DEFAULT '[]',
                     UNIQUE(event_id, model_id, prompt_version, market, sector, horizon)
+                );
+                CREATE TABLE IF NOT EXISTS impact_inference_provenance (
+                    event_id INTEGER NOT NULL,
+                    model_id TEXT NOT NULL,
+                    prompt_version TEXT NOT NULL,
+                    provenance_json TEXT NOT NULL,
+                    PRIMARY KEY(event_id, model_id, prompt_version)
+                );
+                CREATE TABLE IF NOT EXISTS impact_infrastructure_blocks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id INTEGER NOT NULL,
+                    model_id TEXT NOT NULL,
+                    prompt_version TEXT NOT NULL,
+                    blocked_at TEXT NOT NULL,
+                    error_code TEXT NOT NULL,
+                    outcome_uncertain INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS impact_attempt_timings (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -292,9 +309,14 @@ class ImpactProcessor:
             provider_returned_at: str | None = None
             provider_elapsed_ms: float | None = None
             outcome = "ERROR"
+            infrastructure_blocked = False
             try:
                 try:
-                    raw_result = self.provider.analyze(event)
+                    with capture_inference(
+                        "impact-event", [str(self.store.store.path.resolve()), event.event_id,
+                                         self.provider.model_id, PROMPT_VERSION],
+                    ) as provenance:
+                        raw_result = self.provider.analyze(event)
                 finally:
                     # Capture elapsed provider time even if Ollama times out or
                     # the provider raises before returning an answer.
@@ -330,6 +352,12 @@ class ImpactProcessor:
                         (event.event_id, self.provider.model_id, PROMPT_VERSION, now,
                          "COMPLETED" if result.impacts else "NO_HYPOTHESIS"),
                     )
+                    if provenance:
+                        db.execute(
+                            "INSERT INTO impact_inference_provenance VALUES (?,?,?,?)",
+                            (event.event_id, self.provider.model_id, PROMPT_VERSION,
+                             json.dumps(provenance, ensure_ascii=False)),
+                        )
                     db.execute(
                         "DELETE FROM impact_errors WHERE event_id=? AND model_id=? "
                         "AND prompt_version=?",
@@ -338,6 +366,17 @@ class ImpactProcessor:
                 processed += 1
                 impacts += len(result.impacts)
                 outcome = "COMPLETED" if result.impacts else "NO_HYPOTHESIS"
+            except LocalInferenceFailure as exc:
+                infrastructure_blocked = True
+                with self.store.store.connect() as db:
+                    db.execute(
+                        "INSERT INTO impact_infrastructure_blocks "
+                        "(event_id,model_id,prompt_version,blocked_at,error_code,outcome_uncertain) "
+                        "VALUES (?,?,?,?,?,?)",
+                        (event.event_id, self.provider.model_id, PROMPT_VERSION,
+                         utc_now(), exc.code, int(exc.uncertain)),
+                    )
+                raise
             except (ValueError, sqlite3.Error, KeyError, IndexError, TypeError) as exc:
                 self._record_error(event.event_id, exc)
                 failed += 1
@@ -348,22 +387,23 @@ class ImpactProcessor:
             finally:
                 # Append only, preserving precise duration even if a model
                 # produced invalid output or database checkpointing failed.
-                completed_at = utc_now()
-                with self.store.store.connect() as db:
-                    db.execute(
-                        """INSERT INTO impact_attempt_timings (
-                            event_id,model_id,prompt_version,attempted_at,
-                            provider_returned_at,completed_at,provider_elapsed_ms,
-                            processing_elapsed_ms,outcome
-                        ) VALUES (?,?,?,?,?,?,?,?,?)""",
-                        (
-                            event.event_id, self.provider.model_id, PROMPT_VERSION,
-                            started_at, provider_returned_at, completed_at,
-                            provider_elapsed_ms,
-                            max(0.0, (time.monotonic() - started_mono) * 1000),
-                            outcome,
-                        ),
-                    )
+                if not infrastructure_blocked:
+                    completed_at = utc_now()
+                    with self.store.store.connect() as db:
+                        db.execute(
+                            """INSERT INTO impact_attempt_timings (
+                                event_id,model_id,prompt_version,attempted_at,
+                                provider_returned_at,completed_at,provider_elapsed_ms,
+                                processing_elapsed_ms,outcome
+                            ) VALUES (?,?,?,?,?,?,?,?,?)""",
+                            (
+                                event.event_id, self.provider.model_id, PROMPT_VERSION,
+                                started_at, provider_returned_at, completed_at,
+                                provider_elapsed_ms,
+                                max(0.0, (time.monotonic() - started_mono) * 1000),
+                                outcome,
+                            ),
+                        )
         return AnalysisStats(processed=processed, impacts=impacts, failed=failed, deferred=deferred)
 
     def _record_error(self, event_id: int, error: Exception) -> None:

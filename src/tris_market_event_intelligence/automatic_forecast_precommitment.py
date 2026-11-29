@@ -239,7 +239,24 @@ def verify_chain(db: sqlite3.Connection) -> dict:
                 or row["external_timestamp_authenticated"] != 0):
             raise ValueError("FORECAST_COMMITMENT_CONTENT_HASH_MISMATCH")
         previous = digest
+    # Older databases and commitments need not have provenance. Never backfill them.
+    provenance_count = 0
+    if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='automatic_forecast_provenance'"
+    ).fetchone():
+        for item in db.execute("SELECT * FROM automatic_forecast_provenance"):
+            text = item["provenance_json"]
+            envelope = json.loads(text)
+            if (hashlib.sha256(text.encode()).hexdigest() != item["provenance_sha256"]
+                    or envelope.get("forecastSha256") != item["forecast_sha256"]
+                    or not db.execute(
+                        "SELECT 1 FROM automatic_forecast_commitments WHERE forecast_sha256=?",
+                        (item["forecast_sha256"],),
+                    ).fetchone()):
+                raise ValueError("FORECAST_PROVENANCE_HASH_MISMATCH")
+            provenance_count += 1
     return {
+        **({"provenanceRecords": provenance_count} if provenance_count else {}),
         "integrity": "LOCAL_HASH_CHAIN_VALID",
         "records": len(rows), "chainHeadSha256": previous,
         "independentTimestampAuthority": False,
