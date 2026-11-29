@@ -183,3 +183,22 @@ def test_schema_migrates_legacy_impacts(tmp_path: Path) -> None:
     with sqlite3.connect(db) as conn:
         fields = [item[1] for item in conn.execute("PRAGMA table_info(market_impacts)")]
     assert "entities_json" in fields
+
+
+def test_local_openai_compatible_endpoint_cannot_bypass_coordinator():
+    from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
+
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        raise AssertionError("Direct inference is forbidden")
+
+    provider = OpenAICompatibleProvider(
+        base_url="http://127.0.0.1:11434/v1", api_key="local-placeholder",
+        model="gemma4:e2b",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(LocalInferenceFailure, match="COMPATIBLE_ENDPOINT_UNSUPPORTED"):
+        provider.analyze(example_event())
+    assert not calls
