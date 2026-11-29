@@ -17,6 +17,7 @@ from tris_market_event_intelligence.historical_experience_abc_v2_cli import (
     load_experiences,
 )
 from tris_market_event_intelligence.hybrid_direction_model import FIELDS
+from tris_market_event_intelligence.hybrid_learning_curve import BUDGETS, learning_curve
 from tris_market_event_intelligence.hybrid_market_research_cli import (
     SYSTEM,
     evaluate,
@@ -72,7 +73,8 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
         "developmentDigest": digest(dev),
         "exclusions": [read_sealed(p / "cohort.json")["recordSha256"] for p in exclusions],
         "originalDigest": digest(originals), "seedDigest": digest(memories),
-        "evaluationPolicy": "fixed-development-only-three-model-v1",
+        "evaluationPolicy": "fixed-development-only-three-model-v2",
+        "learningCurveBudgets": list(BUDGETS),
     }
     out.mkdir(parents=True, exist_ok=True)
     manifest = out / "cohort.json"
@@ -115,6 +117,7 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
         ],
         "development": evaluate(train_rows),
         "validation": evaluate(train_rows, targets=validation_rows),
+        "learningCurve": learning_curve(train_rows, validation_rows),
     }
     _sealed(out / "report.json", report)
     return {**{k: v for k, v in report.items() if k not in {"development", "validation"}},

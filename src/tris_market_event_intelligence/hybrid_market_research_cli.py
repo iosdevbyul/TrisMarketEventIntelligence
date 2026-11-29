@@ -72,7 +72,12 @@ def extract(client: httpx.Client, model: str, packet: dict) -> list[dict]:
 MODELS = ("TRAINING_PRIOR", "NAIVE_BAYES", "LOGISTIC_REGRESSION")
 
 
-def evaluate(rows: list[dict], *, targets: list[dict] | None = None) -> dict:
+def evaluate(
+    rows: list[dict], *, targets: list[dict] | None = None,
+    training_article_limit: int | None = None,
+) -> dict:
+    if training_article_limit is not None and training_article_limit < 20:
+        raise ValueError("Training article limit must be at least 20")
     predictions = []
     population = rows if targets is None else targets
     for row in sorted(population, key=lambda x: datetime.fromisoformat(x["publishedAt"])):
@@ -80,6 +85,18 @@ def evaluate(rows: list[dict], *, targets: list[dict] | None = None) -> dict:
             if row[label] not in LABELS:
                 continue
             training = matured_training(rows, row, label)
+            if training_article_limit is not None:
+                ordered = sorted(
+                    training, key=lambda t: (
+                        datetime.fromisoformat(t["publishedAt"]), t["articleId"]
+                    ),
+                )
+                ids = list(dict.fromkeys(t["articleId"] for t in ordered))
+                if len(ids) < training_article_limit:
+                    training = []
+                else:
+                    selected = set(ids[:training_article_limit])
+                    training = [t for t in ordered if t["articleId"] in selected]
             nb = fit_predict(training, row, label)
             lr = fit_softmax(training, row, label)
             if (nb["probabilities"] is None) != (lr["probabilities"] is None):
