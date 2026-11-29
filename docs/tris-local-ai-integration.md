@@ -96,3 +96,14 @@ the pinned dependency and verify the installed direct_url.json commit_id,
 rather than relying on version alone. Do not restart the shared service from
 this project. The running coordinator must advertise the lease capability
 before any real learning reservation is attempted.
+
+### Completed feature response validation
+
+The first Hybrid feature extraction request is unchanged. A returned feature
+object rejected by the reference/category validator receives at most one
+repair request with a bounded validation error, the same source packet,
+schema, system prompt and generation options. Unknown execution outcomes
+are never repaired. Duplicate instrument references and unknown evidence or
+instrument IDs remain invalid; no row is silently dropped or invented.
+If repair fails, report the article and request provenance and stop before
+learning. Existing sealed feature checkpoints remain unchanged.

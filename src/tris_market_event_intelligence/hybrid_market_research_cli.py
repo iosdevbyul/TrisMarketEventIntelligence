@@ -51,25 +51,53 @@ def extract(client: httpx.Client, model: str, packet: dict) -> list[dict]:
             "required": list(properties), "properties": properties,
         }}},
     }
-    answer = _ask(client, model, SYSTEM, packet, schema)
-    if set(answer) != {"features"} or not isinstance(answer["features"], list):
-        raise ValueError("Invalid feature envelope")
+    # The first request retains the original prompt, schema and generation options.
+    # Repair only a known returned, rejected response, never an infrastructure failure.
+    error: FeatureValidationError | None = None
+    for attempt in range(2):
+        prompt = packet if error is None else {
+            **packet, "previousValidationError": str(error),
+        }
+        answer = _ask(client, model, SYSTEM, prompt, schema, seed=20261128)
+        try:
+            return validate_features(answer, options, evidence, properties)
+        except FeatureValidationError as exc:
+            error = exc
+    assert error is not None
+    raise error
+
+
+class FeatureValidationError(ValueError):
+    """A completed inference returned features that failed the local validator."""
+
+
+def validate_features(
+    answer: object, options: dict, evidence: dict, properties: dict,
+) -> list[dict]:
+    if not isinstance(answer, dict) or set(answer) != {"features"} or not isinstance(
+        answer["features"], list,
+    ):
+        raise FeatureValidationError("INVALID_FEATURE_ENVELOPE")
     if len(answer["features"]) > 3:
-        raise ValueError("Too many feature rows")
+        raise FeatureValidationError("TOO_MANY_FEATURE_ROWS")
     seen = set()
     rows = []
     for row in answer["features"]:
         if not isinstance(row, dict) or set(row) != set(properties):
-            raise ValueError("Invalid feature fields")
-        key = row["instrument_id"]
-        if key not in options or key in seen or row["evidence_id"] not in evidence:
-            raise ValueError("Invalid feature reference")
+            raise FeatureValidationError("INVALID_FEATURE_FIELDS")
+        key, evidence_id = row["instrument_id"], row["evidence_id"]
+        if not isinstance(key, str) or key not in options:
+            raise FeatureValidationError("UNKNOWN_INSTRUMENT_ID: use an exact listed instrument ID")
+        if key in seen:
+            raise FeatureValidationError("DUPLICATE_INSTRUMENT_ID: each instrument may appear once")
+        if not isinstance(evidence_id, str) or evidence_id not in evidence:
+            raise FeatureValidationError("UNKNOWN_EVIDENCE_ID: use an exact listed source passage ID")
         if any(row[name] not in allowed for name, allowed in FIELDS.items()):
-            raise ValueError("Invalid categorical feature")
+            raise FeatureValidationError("INVALID_CATEGORICAL_FEATURE")
         seen.add(key)
         rows.append({
             **{name: row[name] for name in FIELDS},
-            "instrument": options[key], "evidenceQuote": evidence[row["evidence_id"]],
+            "instrument": options[key], "evidenceQuote": evidence[evidence_id],
         })
     return rows
 
@@ -170,7 +198,16 @@ def materialize_rows(
             with capture_inference(
                 "hybrid-features", [identity["articleId"], identity["bodySha256"], model],
             ) as provenance:
-                extracted = extract(client, model, identity["packet"])
+                try:
+                    extracted = extract(client, model, identity["packet"])
+                except FeatureValidationError as exc:
+                    print(json.dumps({
+                        "event": "FEATURE_VALIDATION_FAILED",
+                        "articleId": identity["articleId"],
+                        "errorCode": str(exc).split(":")[0],
+                        "inferenceProvenance": provenance,
+                    }), flush=True)
+                    raise
             artifact = _sealed(path, {
                 "identity": identity, "features": extracted,
                 **({"inferenceProvenance": provenance} if provenance else {}),
