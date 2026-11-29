@@ -201,9 +201,8 @@ def _analyze_one(client: httpx.Client, article: dict[str, object],
     if not isinstance(message, dict) or not isinstance(message.get("content"), str):
         raise TypeError("Missing Ollama model response")
     content = message["content"]
-    if structured:
-        if not content.strip():
-            raise NewsModelGenerationError("MODEL_EMPTY_CONTENT")
+    if structured and not content.strip():
+        raise NewsModelGenerationError("MODEL_EMPTY_CONTENT")
     return _parse_model_hypothesis(article, content)
 
 
