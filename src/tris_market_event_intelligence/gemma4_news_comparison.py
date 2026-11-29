@@ -13,7 +13,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
-from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 from tris_market_event_intelligence.impact import (
     PROMPT_VERSION,
     EventInput,
@@ -21,6 +20,7 @@ from tris_market_event_intelligence.impact import (
     ImpactResult,
     validate_result,
 )
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 from tris_market_event_intelligence.news_two_stage_pilot import select_news_events
 
 MODELS = ("gemma2:latest", "gemma4:e4b")
