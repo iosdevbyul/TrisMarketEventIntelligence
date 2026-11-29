@@ -23,6 +23,7 @@ from tris_market_event_intelligence.gemma_original_article_batch_cli import (
     validate_answer,
     verified_articles,
 )
+from tris_market_event_intelligence.local_ai_adapter import local_chat
 from tris_market_event_intelligence.news_event_source_review import (
     assess_event,
     source_type_hints,
@@ -97,12 +98,9 @@ def _chat_json(client: httpx.Client, model: str, *,
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ],
     }
-    response = client.post("http://127.0.0.1:11434/api/chat", json=settings)
-    if response.status_code in {400, 422}:
-        settings["format"] = "json"
-        response = client.post("http://127.0.0.1:11434/api/chat", json=settings)
-    response.raise_for_status()
-    wrapper = response.json()
+    wrapper = local_chat(client, settings)
+    if wrapper.get("done_reason") == "length":
+        raise AnswerError("MODEL_GENERATION_TRUNCATED")
     content = wrapper["message"]["content"]
     if not isinstance(content, str) or not content.strip():
         raise AnswerError("MODEL_CONTENT_EMPTY")
