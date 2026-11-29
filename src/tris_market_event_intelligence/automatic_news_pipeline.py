@@ -300,7 +300,9 @@ def process(db_path: Path, *, model: str = "gemma4:e2b",
                         )
                         request["article"]["missingEvidence"] = row["content_error"]
                     try:
-                        with capture_inference() as provenance:
+                        with capture_inference(
+                            "automatic-news", [row["id"], row["body_sha256"], model],
+                        ) as provenance:
                             analysis = (
                                 ask_gemma(session, model, request, recovery=True)
                                 if row["id"] in retry_failed_ids else

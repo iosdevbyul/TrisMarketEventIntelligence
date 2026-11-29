@@ -301,7 +301,9 @@ def analyze(
                 "warning": "Do not infer results from post-publication price movements",
             }
             try:
-                with capture_inference() as provenance:
+                with capture_inference(
+                    "original-article", [article["articleId"], article["bodySha256"], model],
+                ) as provenance:
                     answer = ask_gemma(client, model, request)
             except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
                 failed += 1

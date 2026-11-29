@@ -434,7 +434,9 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
             artifacts.append(artifact)
             continue
         try:
-            with capture_inference() as provenance:
+            with capture_inference(
+                "historical-abc", [identity["articleId"], identity["bodySha256"], args.model],
+            ) as provenance:
                 arms = {
                     "A": predict(client, args.model, packet),
                     "B": predict(client, args.model, packet, experience=related),

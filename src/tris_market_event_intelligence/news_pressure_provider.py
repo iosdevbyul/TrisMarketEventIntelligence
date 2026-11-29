@@ -181,7 +181,9 @@ class GemmaNewsPressureProvider:
                     )
                 else:
                     assert client is not None
-                    body = local_chat(self.client, payload)
+                    body = local_chat(
+                        self.client, payload, execution_timeout_seconds=self.timeout_seconds,
+                    )
                     if body.get("done_reason") == "length":
                         raise ValueError("Incomplete local response")
                     raw = body["message"]["content"]

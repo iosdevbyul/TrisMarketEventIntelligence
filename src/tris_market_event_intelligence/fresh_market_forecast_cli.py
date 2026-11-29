@@ -188,7 +188,9 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
                     raise ValueError("Forecast cache integrity failure")
             else:
                 attempted += 1
-                with capture_inference() as provenance:
+                with capture_inference(
+                    "fresh-forecast", [article["articleId"], article["bodySha256"], args.model],
+                ) as provenance:
                     forecasts = infer(client, args.model, packet)
                 record = {"id": key, "identity": identity, "forecasts": forecasts,
                           "generatedAt": datetime.now(UTC).isoformat(),

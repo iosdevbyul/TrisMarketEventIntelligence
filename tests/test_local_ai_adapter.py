@@ -18,6 +18,7 @@ from tris_market_event_intelligence.local_ai_adapter import (
     APPROVED_OLLAMA_VERSION,
     LocalAIAdapter,
     LocalInferenceFailure,
+    capture_inference,
     local_chat,
 )
 
@@ -138,4 +139,52 @@ def test_unsupported_request_never_dispatches():
     fake = FakeCoordinator()
     with pytest.raises(LocalInferenceFailure, match="UNSUPPORTED_REQUEST"):
         local_chat(LocalAIAdapter(fake), {**payload(), "keep_alive": 0})
+    assert not fake.calls
+
+
+def test_stage_guard_blocks_changed_payload_after_uncertain_dispatch(tmp_path):
+    fake = FakeCoordinator(error=ExecutionTimedOut("deadline"))
+    with capture_inference("article", [1, "body-hash"]), pytest.raises(
+        LocalInferenceFailure, match="EXECUTION_TIMEOUT",
+    ):
+        local_chat(LocalAIAdapter(fake, pending_dir=tmp_path), payload())
+    assert len(list(tmp_path.glob("*.pending"))) == 2
+    next_fake = FakeCoordinator()
+    changed = {**payload(), "options": {"temperature": 0, "seed": 2}}
+    with capture_inference("article", [1, "body-hash"]), pytest.raises(
+        LocalInferenceFailure, match="PENDING_RECONCILIATION",
+    ):
+        local_chat(LocalAIAdapter(next_fake, pending_dir=tmp_path), changed)
+    assert not next_fake.calls
+
+
+def test_scoped_metadata_does_not_mix_requests():
+    with capture_inference("first", 1) as first:
+        local_chat(LocalAIAdapter(FakeCoordinator()), payload())
+    with capture_inference("second", 2) as second:
+        assert not second
+        local_chat(LocalAIAdapter(FakeCoordinator()), payload(), execution_timeout_seconds=180)
+    assert len(first) == len(second) == 1
+    assert first[0]["execution_timeout_seconds"] == 300
+    assert second[0]["execution_timeout_seconds"] == 180
+
+
+def test_postdispatch_wrong_identity_is_not_accepted(tmp_path):
+    from dataclasses import replace
+
+    class WrongIdentity(FakeCoordinator):
+        def infer(self, request, *, require_response_metadata=False):
+            result = super().infer(request, require_response_metadata=require_response_metadata)
+            return replace(result, model_digest="0" * 64)
+
+    with pytest.raises(LocalInferenceFailure, match="MODEL_IDENTITY_UNVERIFIED"):
+        local_chat(LocalAIAdapter(WrongIdentity(), pending_dir=tmp_path), payload())
+    assert len(list(tmp_path.glob("*.pending"))) == 1
+    assert not list((tmp_path / "provenance").glob("*.json"))
+
+
+def test_unsupported_timeout_is_rejected_before_dispatch():
+    fake = FakeCoordinator()
+    with pytest.raises(LocalInferenceFailure, match="EXECUTION_LIMIT_UNSUPPORTED"):
+        local_chat(LocalAIAdapter(fake), payload(), execution_timeout_seconds=301)
     assert not fake.calls

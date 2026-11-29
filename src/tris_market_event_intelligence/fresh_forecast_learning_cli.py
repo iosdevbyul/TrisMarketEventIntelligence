@@ -186,7 +186,9 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
                 if attempted >= args.limit:
                     continue
                 attempted += 1
-                with capture_inference() as provenance:
+                with capture_inference(
+                    "forecast-reflection", [row["forecastId"], row["impactIndex"], args.model],
+                ) as provenance:
                     reflection = reflect(client, args.model, row, by_id[row["forecastId"]])
                 experience = {
                     "id": key, "outcome": row,

@@ -35,16 +35,23 @@ APPROVED_MODEL_DIGESTS = {
 APPROVED_OLLAMA_VERSION = "0.32.15"
 DEFAULT_EXECUTION_TIMEOUT = 300.0
 _CAPTURE: ContextVar[list[dict[str, Any]] | None] = ContextVar("inference_provenance", default=None)
+_STAGE: ContextVar[str | None] = ContextVar("inference_stage", default=None)
 
 
 @contextmanager
-def capture_inference() -> Iterator[list[dict[str, Any]]]:
+def capture_inference(
+    stage: str | None = None, identity: object = None,
+) -> Iterator[list[dict[str, Any]]]:
     """Collect only requests actually executed within this analysis stage."""
     records: list[dict[str, Any]] = []
     token = _CAPTURE.set(records)
+    stage_hash = (hashlib.sha256(json.dumps([stage, identity], sort_keys=True).encode()).hexdigest()
+                  if stage is not None else None)
+    stage_token = _STAGE.set(stage_hash)
     try:
         yield records
     finally:
+        _STAGE.reset(stage_token)
         _CAPTURE.reset(token)
 
 
@@ -146,7 +153,8 @@ class LocalAIAdapter:
             raise LocalInferenceFailure("LOCAL_AI_PROVENANCE_IO_FAILURE", uncertain=True) from exc
         records = _CAPTURE.get()
         if records is not None:
-            records.append(response_metadata(result))
+            records.append({**response_metadata(result),
+                            "execution_timeout_seconds": request.execution_timeout_seconds})
         LOGGER.info(
             "local_ai client=%s model=%s request_id=%s prompt_tokens=%s completion_tokens=%s "
             "queue_duration_ms=%s inference_duration_ms=%s done_reason=%s",
@@ -161,6 +169,7 @@ class LocalAIAdapter:
     def _dispatch(self, request: InferenceRequest, payload: dict[str, Any]) -> InferenceResponse:
         """Keep a hash-only receipt when dispatch outcome is unknown, even after restart."""
         coordinator = self._client()
+
         def dispatch() -> InferenceResponse:
             result = coordinator.infer(request, require_response_metadata=True)
             if (result.model != request.model or result.model_digest != request.expected_model_digest
@@ -177,19 +186,28 @@ class LocalAIAdapter:
         fingerprint = hashlib.sha256(
             json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
         ).hexdigest()
-        receipt = directory / (fingerprint + ".pending")
+        receipts = [directory / (fingerprint + ".pending")]
+        stage = _STAGE.get()
+        if stage is not None:
+            receipts.append(directory / ("stage-" + stage + ".pending"))
+        created: list[Path] = []
         try:
-            fd = os.open(receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            for receipt in receipts:
+                fd = os.open(receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                created.append(receipt)
+                with os.fdopen(fd, "w") as stream:
+                    stream.write(fingerprint + "\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
         except FileExistsError as exc:
+            for receipt in created:
+                receipt.unlink()
             raise LocalInferenceFailure("LOCAL_AI_PENDING_RECONCILIATION", uncertain=True) from exc
-        with os.fdopen(fd, "w") as stream:
-            stream.write(fingerprint + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
         try:
             result = dispatch()
         except (InvalidRequest, QueueFull, QueueExpired, ModelIdentityRejected):
-            receipt.unlink()
+            for receipt in created:
+                receipt.unlink()
             raise
         # Other exceptions and process termination preserve the pending receipt.
         # Durable metadata-only evidence, keyed by the actual coordinator request ID.
@@ -198,11 +216,14 @@ class LocalAIAdapter:
         evidence_key = hashlib.sha256(str(result.request_id).encode()).hexdigest()
         with (evidence_dir / (evidence_key + ".json")).open("x", encoding="utf-8") as stream:
             os.fchmod(stream.fileno(), 0o600)
-            json.dump({**response_metadata(result), "payloadSha256": fingerprint}, stream,
+            json.dump({**response_metadata(result), "payloadSha256": fingerprint,
+                       "stageSha256": stage,
+                       "execution_timeout_seconds": request.execution_timeout_seconds}, stream,
                       ensure_ascii=False, allow_nan=False)
             stream.flush()
             os.fsync(stream.fileno())
-        receipt.unlink()
+        for receipt in created:
+            receipt.unlink()
         return result
 
     def chat(

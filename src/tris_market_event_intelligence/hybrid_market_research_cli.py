@@ -161,7 +161,9 @@ def materialize_rows(
             if artifact["identity"] != identity:
                 raise ValueError("Feature checkpoint identity mismatch")
         else:
-            with capture_inference() as provenance:
+            with capture_inference(
+                "hybrid-features", [identity["articleId"], identity["bodySha256"], model],
+            ) as provenance:
                 extracted = extract(client, model, identity["packet"])
             artifact = _sealed(path, {
                 "identity": identity, "features": extracted,

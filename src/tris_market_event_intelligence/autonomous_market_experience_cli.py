@@ -199,7 +199,9 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
                 if record["memoryDigest"] != digest(past):
                     raise ValueError("Rule checkpoint memory mismatch")
             else:
-                with capture_inference() as provenance:
+                with capture_inference(
+                    "autonomous-rule", [digest(past), args.model],
+                ) as provenance:
                     candidates, errors = generate_rule_v2(
                         client, args.model, past, datetime.now(UTC).isoformat()
                     )
@@ -229,7 +231,9 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
             if artifact["contextDigest"] != context or artifact["identity"] != identity:
                 raise ValueError("Forecast checkpoint context mismatch")
         else:
-            with capture_inference() as provenance:
+            with capture_inference(
+                "autonomous-abc", [identity["articleId"], identity["bodySha256"], args.model],
+            ) as provenance:
                 arms = {
                     "A": predict(client, args.model, packet),
                     "B": predict(client, args.model, packet, experience=related) if related else [],
@@ -261,7 +265,9 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
                 if item["outcome"] != row:
                     raise ValueError("Experience checkpoint mismatch")
             else:
-                with capture_inference() as provenance:
+                with capture_inference(
+                    "autonomous-reflection", [row["forecastId"], row["impactIndex"], args.model],
+                ) as provenance:
                     reflection = reflect(client, args.model, row, source)
                 item = _sealed(path, {
                     "id": memory_key, "outcome": row,

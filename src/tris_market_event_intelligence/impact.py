@@ -411,7 +411,9 @@ class OpenAICompatibleProvider:
             # model result. The rejected text is never sent back to the model.
             for attempt in range(2 if self._native_ollama else 1):
                 if self._native_ollama:
-                    data = local_chat(self._client, payload)
+                    data = local_chat(
+                        self._client, payload, execution_timeout_seconds=self._timeout_seconds,
+                    )
                     if data.get("done_reason") == "length":
                         raise ImpactAnalysisError(
                             "MODEL_GENERATION_TRUNCATED", "Incomplete local response"
