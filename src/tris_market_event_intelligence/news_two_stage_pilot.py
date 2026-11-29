@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 from tris_market_event_intelligence.impact import (
     EventInput,
     Impact,
@@ -155,6 +156,8 @@ def run_two_stage_pilot(
                         "status": "TWO_STAGE_OUTPUT_VALIDATED",
                         "signal": signal.model_dump(mode="json"),
                     })
+            except LocalInferenceFailure:
+                raise
             except Exception as exc:  # noqa: BLE001
                 # Keep model errors out of user-visible raw text or logs.
                 from tris_market_event_intelligence.impact import ImpactAnalysisError
