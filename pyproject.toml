@@ -15,6 +15,7 @@ dependencies = [
   "httpx>=0.27,<1",
   "pypdf>=5,<7",
   "fonttools>=4,<5",
+  "tris-local-ai @ git+https://github.com/iosdevbyul/TrisLocalAI.git@98117b208f6dae04a00f77536e24f36ecb0ec0ad",
 ]
 
 [project.optional-dependencies]
@@ -94,6 +95,9 @@ market-event-listing-research = "tris_market_event_intelligence.listing_research
 market-event-listing-validation = "tris_market_event_intelligence.listing_news_validation_cli:main"
 market-event-ops-readiness = "tris_market_event_intelligence.session_operations_cli:main"
 market-event-operational-evidence = "tris_market_event_intelligence.operational_evidence_cli:main"
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tris_market_event_intelligence"]
