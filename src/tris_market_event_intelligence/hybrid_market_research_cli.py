@@ -200,7 +200,7 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
     rows = materialize_rows(identities, out, args.prices, args.model, client)
     result = {
         "status": "DEVELOPMENT_WALK_FORWARD_ONLY", "articles": len(identities),
-        "featureRows": len(records), "historicalResearchOnly": True,
+        "featureRows": len({row["forecastId"] for row in rows}), "historicalResearchOnly": True,
         "featureQuality": feature_quality(rows, len(identities)),
         "evaluationPolicy": "matched-walk-forward-three-model-v1",
         "promotionAllowed": False, "prospectiveAccuracy": None,
