@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure, local_chat
+
 ProviderKind = Literal["ollama", "openai-compatible"]
 _MODEL = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}$")
 
@@ -189,7 +191,7 @@ class ConfiguredLLMProvider:
             }
             if cfg.capabilities.thinking:
                 payload["think"] = True
-            endpoint = cfg.endpoint.rstrip("/") + "/api/chat"
+            endpoint = ""
             headers: dict[str, str] = {}
         else:
             payload = {
@@ -210,12 +212,23 @@ class ConfiguredLLMProvider:
             timeout=httpx.Timeout(cfg.timeout_seconds), trust_env=False,
         )
         try:
-            response = session.post(endpoint, json=payload, headers=headers)
-            response.raise_for_status()
-            result = response.json()
+            if cfg.kind == "ollama":
+                if urlsplit(cfg.endpoint).port != 11434:
+                    raise LocalInferenceFailure("LOCAL_AI_CUSTOM_ENDPOINT_UNSUPPORTED", uncertain=False)
+                result = local_chat(self.client, payload)
+            else:
+                if urlsplit(cfg.endpoint).hostname in {"127.0.0.1", "localhost", "::1"}:
+                    raise LocalInferenceFailure("LOCAL_AI_COMPATIBLE_ENDPOINT_UNSUPPORTED", uncertain=False)
+                response = session.post(endpoint, json=payload, headers=headers)
+                response.raise_for_status()
+                result = response.json()
             if cfg.kind == "ollama":
                 self._last_generation_diagnostics = {
                     "provider": "ollama",
+                    "transport": "tris-local-ai-v2",
+                    "requestId": result.get("request_id"),
+                    "queueDurationMs": result.get("queue_duration_ms"),
+                    "inferenceDurationMs": result.get("inference_duration_ms"),
                     "doneReason": result.get("done_reason"),
                     "promptTokenCount": result.get("prompt_eval_count"),
                     "generatedTokenCount": result.get("eval_count"),
