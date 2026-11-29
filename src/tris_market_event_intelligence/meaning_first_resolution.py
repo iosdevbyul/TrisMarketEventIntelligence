@@ -6,6 +6,7 @@ import re
 
 import httpx
 
+from tris_market_event_intelligence.local_ai_adapter import local_chat
 from tris_market_event_intelligence.market_target_resolution_cli import ALIASES, normalize
 from tris_market_event_intelligence.semantic_market_targets import block_equity, typed_mapping
 
@@ -51,7 +52,7 @@ def classify(client: httpx.Client, model: str, packet: dict) -> dict:
     }
     errors = []
     for _ in range(2):
-        response = client.post("http://127.0.0.1:11434/api/chat", json={
+        result = local_chat(client, {
             "model": model, "stream": False, "think": False, "format": schema,
             "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 1024},
             "messages": [
@@ -61,8 +62,6 @@ def classify(client: httpx.Client, model: str, packet: dict) -> dict:
                 }, ensure_ascii=False)},
             ],
         })
-        response.raise_for_status()
-        result = response.json()
         try:
             if result.get("done_reason") == "length":
                 raise ValueError("Truncated classification")
