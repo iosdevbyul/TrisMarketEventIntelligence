@@ -37,6 +37,7 @@ from tris_market_event_intelligence.learning_rule_generator import (
 from tris_market_event_intelligence.learning_rule_generator import (
     SYSTEM as RULE_SYSTEM,
 )
+from tris_market_event_intelligence.local_ai_adapter import local_chat
 from tris_market_event_intelligence.rule_critic import critique_and_revise
 
 
@@ -131,7 +132,7 @@ def retrieve(
 
 def _ask(client: httpx.Client, model: str, system: str, prompt: dict, schema: dict,
          *, seed: int = 20261128) -> dict:
-    response = client.post("http://127.0.0.1:11434/api/chat", json={
+    result = local_chat(client, {
         "model": model, "stream": False, "think": False, "format": schema,
         "options": {"temperature": 0, "seed": seed, "num_ctx": 8192,
                     "num_predict": 1536},
@@ -140,8 +141,6 @@ def _ask(client: httpx.Client, model: str, system: str, prompt: dict, schema: di
             {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
         ],
     })
-    response.raise_for_status()
-    result = response.json()
     if result.get("done_reason") == "length":
         raise ValueError("Truncated Gemma response")
     return json.loads(result["message"]["content"])
