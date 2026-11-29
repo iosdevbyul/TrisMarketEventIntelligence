@@ -134,11 +134,14 @@ class LocalAIAdapter:
         }
 
 
+def adapter_for(client: object) -> LocalAIAdapter:
+    return client if isinstance(client, LocalAIAdapter) else LocalAIAdapter()
+
+
 def local_chat(client: object, payload: dict[str, Any]) -> dict[str, Any]:
     """Legacy HTTP client arguments are retained for API compatibility only.
 
     Inject LocalAIAdapter(FakeCoordinator()) to test inference without a service.
     No HTTP client is ever used to send a local inference request.
     """
-    adapter = client if isinstance(client, LocalAIAdapter) else LocalAIAdapter()
-    return adapter.chat(payload)
+    return adapter_for(client).chat(payload)
