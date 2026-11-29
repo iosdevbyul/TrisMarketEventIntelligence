@@ -9,14 +9,13 @@ from pathlib import Path
 import httpx
 import pytest
 
-from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
-
 from tris_market_event_intelligence.collector import Article, NewsStore
 from tris_market_event_intelligence.gemma_original_article_batch_cli import (
     analyze,
     validate_answer,
     verified_articles,
 )
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 from tris_market_event_intelligence.source_article_content import initialize
 
 BODY = ("This report describes the regional market and company activity. " * 8)
@@ -205,9 +204,11 @@ def test_coordinator_schema_rejection_no_fallback(tmp_path: Path) -> None:
             })}},
         )
 
-    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        with pytest.raises(LocalInferenceFailure, match="INVALID_REQUEST"):
-            analyze(db, tmp_path / "reviews", client=client)
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler)) as client,
+        pytest.raises(LocalInferenceFailure, match="INVALID_REQUEST"),
+    ):
+        analyze(db, tmp_path / "reviews", client=client)
     assert len(formats) == 1
     assert isinstance(formats[0], dict)
 
