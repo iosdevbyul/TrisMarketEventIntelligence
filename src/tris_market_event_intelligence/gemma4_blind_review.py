@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 from tris_market_event_intelligence.gemma4_news_comparison import (
     MODELS,
     _validate_models,
@@ -99,6 +100,8 @@ def build_blind_packet(
                     "failureCode": exc.code,
                     "impacts": [],
                 })
+            except LocalInferenceFailure:
+                raise
             except Exception:  # noqa: BLE001
                 results.append({
                     "status": "MODEL_RUNTIME_FAILED",
