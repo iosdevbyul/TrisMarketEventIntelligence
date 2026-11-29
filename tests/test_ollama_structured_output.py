@@ -48,7 +48,7 @@ def test_schema_is_versioned_and_source_specific() -> None:
     assert unknown["$defs"]["Impact"]["additionalProperties"] is False
 
 
-def test_local_request_schema_and_result() -> None:
+def test_remote_compatible_request_schema_and_result() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
         fmt = payload["response_format"]
@@ -62,7 +62,7 @@ def test_local_request_schema_and_result() -> None:
         })
 
     provider = OpenAICompatibleProvider(
-        base_url="http://127.0.0.1:11434/v1",
+        base_url="https://example.org/v1",
         api_key="local-placeholder", model="gemma2:latest",
         structured_output=True,
         client=httpx.Client(transport=httpx.MockTransport(handler)),
@@ -72,7 +72,7 @@ def test_local_request_schema_and_result() -> None:
 
 def test_invalid_schema_has_safe_field_code() -> None:
     provider = OpenAICompatibleProvider(
-        base_url="http://127.0.0.1:11434/v1",
+        base_url="https://example.org/v1",
         api_key="local-placeholder", model="gemma2:latest",
         structured_output=True,
         client=httpx.Client(transport=httpx.MockTransport(
@@ -91,7 +91,7 @@ def test_evidence_guard_still_rejects_fabricated_quote() -> None:
     value = sample()
     value.impacts[0].evidence_excerpt = "fabricated economic numbers"
     provider = OpenAICompatibleProvider(
-        base_url="http://127.0.0.1:11434/v1",
+        base_url="https://example.org/v1",
         api_key="local-placeholder", model="gemma2:latest",
         structured_output=True,
         client=httpx.Client(transport=httpx.MockTransport(
