@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 
 import httpx
 
+from tris_market_event_intelligence.local_ai_adapter import local_chat
 from tris_market_event_intelligence.experience_memory import digest
 from tris_market_event_intelligence.gemma_original_article_batch_cli import MODEL_PATTERN
 
@@ -191,7 +192,7 @@ def generate_rules(
             for k in ("category", "hypothesis", "missing_evidence", "falsification")
         },
     } for alias, x in zip(aliases, selected, strict=True)]
-    response = client.post("http://127.0.0.1:11434/api/chat", json={
+    result = local_chat(client, {
         "model": model, "stream": False, "think": False, "format": schema,
         "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 1536},
         "messages": [
@@ -202,8 +203,6 @@ def generate_rules(
             }, ensure_ascii=False)},
         ],
     })
-    response.raise_for_status()
-    result = response.json()
     if result.get("done_reason") == "length":
         raise ValueError("Truncated rule generation")
     answer = json.loads(result["message"]["content"])
