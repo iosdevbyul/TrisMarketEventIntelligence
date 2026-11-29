@@ -16,6 +16,7 @@ from pathlib import Path
 
 import httpx
 
+from tris_market_event_intelligence.local_ai_adapter import local_chat
 from tris_market_event_intelligence.news_content_quality import classify
 from tris_market_event_intelligence.news_impact_target_policy import (
     target_error,
@@ -177,17 +178,8 @@ def ask_gemma(client: httpx.Client, model: str, request: dict, *, recovery: bool
         if attempt and last_error in {"MODEL_CONTENT_EMPTY", "MODEL_GENERATION_TRUNCATED"}:
             settings["format"] = "json"
             settings["options"]["num_predict"] = 3072
-        response = client.post(
-            "http://127.0.0.1:11434/api/chat", json=settings,
-        )
-        if response.status_code in {400, 422}:
-            settings["format"] = "json"
-            response = client.post(
-                "http://127.0.0.1:11434/api/chat", json=settings,
-            )
-        response.raise_for_status()
+        result = local_chat(client, settings)
         try:
-            result = response.json()
             if result.get("done_reason") == "length":
                 raise AnswerError("MODEL_GENERATION_TRUNCATED")
             content = result["message"]["content"]
