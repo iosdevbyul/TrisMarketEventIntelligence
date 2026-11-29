@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 from tris_market_event_intelligence.impact import (
     EventInput,
     Impact,
@@ -149,6 +150,8 @@ def run_pressure_pilot(
                         else "MODEL_OUTPUT_INVALID"
                     ),
                 })
+            except LocalInferenceFailure:
+                raise
             except Exception:  # noqa: BLE001
                 # A broken external model/provider must never abort the batch.
                 item.update({
