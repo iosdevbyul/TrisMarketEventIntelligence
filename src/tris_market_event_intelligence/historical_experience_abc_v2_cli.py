@@ -130,8 +130,21 @@ def retrieve(
     return result
 
 
+class CompletedResponseError(ValueError):
+    """Known returned response that cannot safely be parsed."""
+
+
+def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise CompletedResponseError("DUPLICATE_JSON_KEY")
+        result[key] = value
+    return result
+
+
 def _ask(client: httpx.Client, model: str, system: str, prompt: dict, schema: dict,
-         *, seed: int = 20261128) -> dict:
+         *, seed: int = 20261128, strict_json: bool = False) -> dict:
     result = local_chat(client, {
         "model": model, "stream": False, "think": False, "format": schema,
         "options": {"temperature": 0, "seed": seed, "num_ctx": 8192,
@@ -142,8 +155,11 @@ def _ask(client: httpx.Client, model: str, system: str, prompt: dict, schema: di
         ],
     }, execution_timeout_seconds=180)
     if result.get("done_reason") == "length":
-        raise ValueError("Truncated Gemma response")
-    return json.loads(result["message"]["content"])
+        raise CompletedResponseError("Truncated Gemma response")
+    return json.loads(
+        result["message"]["content"],
+        object_pairs_hook=reject_duplicate_keys if strict_json else None,
+    )
 
 
 def predict(client: httpx.Client, model: str, packet: dict, *,

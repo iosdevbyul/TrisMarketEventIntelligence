@@ -99,11 +99,18 @@ before any real learning reservation is attempted.
 
 ### Completed feature response validation
 
-The first Hybrid feature extraction request is unchanged. A returned feature
-object rejected by the reference/category validator receives at most one
-repair request with a bounded validation error, the same source packet,
-schema, system prompt and generation options. Unknown execution outcomes
-are never repaired. Duplicate instrument references and unknown evidence or
-instrument IDs remain invalid; no row is silently dropped or invented.
-If repair fails, report the article and request provenance and stop before
-learning. Existing sealed feature checkpoints remain unchanged.
+The first Hybrid extraction request retains the original source-only prompt,
+schema and generation options. One known rejected response may be repaired
+using a keyed instrument object schema; at most three exact instrument IDs
+are allowed. Duplicate raw JSON keys, unknown IDs, invalid categories and
+invalid evidence references remain rejected. No conflicting row is arbitrarily
+selected. Infrastructure failures are not repaired or converted into missing
+features. If the bounded repair fails, a sealed feature-failure checkpoint
+records the original article identity, error and request provenance. It is
+reused without automatic inference on restart; no invalid feature row enters
+training. Reports include full frozen article coverage and distinguish valid
+empty responses from validation failures. Performance metrics remain conditional
+on the scored population; partial extraction is not a full-cohort result.
+Existing valid checkpoints are reused, and new checkpoints identify the repair
+policy. This is a bounded response-contract change, not a measured improvement
+in model quality. No production data or old prediction is rewritten.

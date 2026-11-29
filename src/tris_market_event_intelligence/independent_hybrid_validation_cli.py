@@ -22,6 +22,7 @@ from tris_market_event_intelligence.hybrid_learning_curve import BUDGETS, learni
 from tris_market_event_intelligence.hybrid_market_research_cli import (
     SYSTEM,
     evaluate,
+    extraction_coverage,
     materialize_rows,
 )
 from tris_market_event_intelligence.hybrid_model_comparison import feature_quality
@@ -113,6 +114,8 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
         "computeReservationIds": [development_reservation, validation_reservation, curve_reservation],
         "status": "INDEPENDENT_HISTORICAL_HYBRID_COMPARISON",
         "developmentArticles": len(dev), "validationArticles": len(validation),
+        "developmentFeatureExtraction": extraction_coverage(dev, out / "development"),
+        "validationFeatureExtraction": extraction_coverage(validation, out / "validation"),
         "developmentFeatureQuality": feature_quality(train_rows, len(dev)),
         "validationFeatureQuality": feature_quality(validation_rows, len(validation)),
         "historicalResearchOnly": True, "promotionAllowed": False,
