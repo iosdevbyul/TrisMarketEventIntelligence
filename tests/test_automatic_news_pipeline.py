@@ -6,8 +6,11 @@ import json
 import sqlite3
 from unittest.mock import patch
 
+import pytest
+
 from tris_market_event_intelligence.automatic_news_pipeline import process
 from tris_market_event_intelligence.dashboard_server import snapshot
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 
 
 def test_news_analysis_persisted_and_idempotent(tmp_path):
@@ -214,3 +217,33 @@ def test_sec_only_analyses_include_partial_scope_and_exclude_news(tmp_path):
     assert scope["scope"] == "PRIMARY_WITH_PARTIAL_EXHIBITS"
     assert scope["missingEvidence"] == "SEC_EXHIBIT_EMPTY_CONTENT"
     assert scope["historicalResearchOnly"]
+
+
+def test_infrastructure_failure_is_not_recorded_as_market_analysis(tmp_path):
+    path = tmp_path / "news.sqlite3"
+    body = "A sufficiently long source sentence of new public information."
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+        CREATE TABLE articles (
+          id INTEGER PRIMARY KEY, source TEXT, url TEXT, title TEXT, summary TEXT,
+          published_at TEXT, detected_at TEXT
+        );
+        CREATE TABLE article_full_text (
+          article_id INTEGER PRIMARY KEY, status TEXT, body TEXT, body_sha256 TEXT,
+          sparse_pages TEXT
+        );
+        INSERT INTO articles VALUES
+          (1,'fed','https://example.org','Headline',NULL,NULL,'2026-11-20');
+        """)
+        db.execute("INSERT INTO article_full_text VALUES (1,'COMPLETE',?,?,?)",
+                   (body, digest, "[]"))
+    with patch(
+        "tris_market_event_intelligence.automatic_news_pipeline.ask_gemma",
+        side_effect=LocalInferenceFailure("LOCAL_AI_COORDINATOR_UNAVAILABLE", uncertain=True),
+    ) as ask:
+        with pytest.raises(LocalInferenceFailure, match="COORDINATOR_UNAVAILABLE"):
+            process(path, collect=False)
+    assert ask.call_count == 1
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT COUNT(*) FROM automatic_news_analyses").fetchone()[0] == 0
