@@ -14,7 +14,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
-from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 from tris_market_event_intelligence.gemma4_news_comparison import (
     MODELS,
     _validate_models,
@@ -26,6 +25,7 @@ from tris_market_event_intelligence.impact import (
     ImpactResult,
     validate_result,
 )
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 from tris_market_event_intelligence.news_two_stage_pilot import select_news_events
 
 PACKET_SCHEMA = "news_blind_review_packet_v1"
