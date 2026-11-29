@@ -21,6 +21,7 @@ from tris_market_event_intelligence.impact import (
     validate_result,
 )
 from tris_market_event_intelligence.llm_runtime import LLMProvider
+from tris_market_event_intelligence.local_ai_adapter import local_chat
 from tris_market_event_intelligence.news_impact_signal import (
     NewsEvidenceAssessment,
     NewsImpactSignal,
@@ -180,9 +181,9 @@ class GemmaNewsPressureProvider:
                     )
                 else:
                     assert client is not None
-                    response = client.post("http://127.0.0.1:11434/api/chat", json=payload)
-                    response.raise_for_status()
-                    body = response.json()
+                    body = local_chat(self.client, payload)
+                    if body.get("done_reason") == "length":
+                        raise ValueError("Incomplete local response")
                     raw = body["message"]["content"]
                 if not isinstance(raw, str) or len(raw) > 10000:
                     raise ValueError("Invalid native response content")
