@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from tris_market_event_intelligence.impact_mechanism import mechanism_quality_code
 from tris_market_event_intelligence.impact_quality import rationale_quality_code
 from tris_market_event_intelligence.llm_runtime import LLMProvider
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure, local_chat
 
 PROMPT_VERSION = "market-impact-v8"
 
@@ -394,8 +395,10 @@ class OpenAICompatibleProvider:
             payload["format"] = ollama_native_schema(event)
             payload["options"] = {"temperature": 0}
             payload.pop("temperature")
-            endpoint = "http://127.0.0.1:11434/api/chat"
+            endpoint = ""
         else:
+            if self._base_url.startswith(("http://127.0.0.1:", "http://localhost:")):
+                raise LocalInferenceFailure("LOCAL_AI_COMPATIBLE_ENDPOINT_UNSUPPORTED", uncertain=False)
             endpoint = f"{self._base_url}/chat/completions"
 
         owned = self._client is None
@@ -407,27 +410,25 @@ class OpenAICompatibleProvider:
             # A single local format repair is permitted only for an invalid
             # model result. The rejected text is never sent back to the model.
             for attempt in range(2 if self._native_ollama else 1):
-                response = client.post(
-                    endpoint,
-                    headers={"Authorization": f"Bearer {self._api_key}"},
-                    json=payload,
-                )
-                # Old local Ollama may not accept JSON Schema grammar.
-                # Fall back once to native JSON mode on unsupported schema.
-                if self._native_ollama and response.status_code in {400, 422}:
-                    payload["format"] = "json"
+                if self._native_ollama:
+                    data = local_chat(self._client, payload)
+                    if data.get("done_reason") == "length":
+                        raise ImpactAnalysisError(
+                            "MODEL_GENERATION_TRUNCATED", "Incomplete local response"
+                        )
+                else:
                     response = client.post(
                         endpoint,
                         headers={"Authorization": f"Bearer {self._api_key}"},
                         json=payload,
                     )
-                response.raise_for_status()
-                try:
-                    data = response.json()
-                except ValueError as exc:
-                    raise ImpactAnalysisError(
-                        "PROVIDER_JSON_INVALID", "Provider response is not valid JSON"
-                    ) from exc
+                    response.raise_for_status()
+                    try:
+                        data = response.json()
+                    except ValueError as exc:
+                        raise ImpactAnalysisError(
+                            "PROVIDER_JSON_INVALID", "Provider response is not valid JSON"
+                        ) from exc
                 try:
                     content = (
                         data["message"]["content"] if self._native_ollama
