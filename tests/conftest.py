@@ -1,12 +1,12 @@
 """Offline coordinator fixtures for existing source/validator regression tests."""
 import httpx
 import pytest
-
 from tris_local_ai import (
     CoordinatorUnavailable,
     InferenceResponse,
     InvalidRequest,
 )
+
 from tris_market_event_intelligence import local_ai_adapter
 
 
