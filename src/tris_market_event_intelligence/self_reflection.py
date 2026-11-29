@@ -8,6 +8,7 @@ from datetime import datetime
 
 import httpx
 
+from tris_market_event_intelligence.local_ai_adapter import local_chat
 from tris_market_event_intelligence.gemma_original_article_batch_cli import (
     MODEL_PATTERN,
     evidence_passages,
@@ -106,9 +107,7 @@ def reflect(
             }, ensure_ascii=False)},
         ],
     }
-    response = client.post("http://127.0.0.1:11434/api/chat", json=request)
-    response.raise_for_status()
-    result = response.json()
+    result = local_chat(client, request)
     if result.get("done_reason") == "length":
         raise ValueError("Truncated reflection")
     answer = json.loads(result["message"]["content"])
