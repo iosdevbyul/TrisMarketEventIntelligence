@@ -16,6 +16,7 @@ from tris_market_event_intelligence.gemma_original_article_batch_cli import (
     MODEL_PATTERN,
     evidence_passages,
 )
+from tris_market_event_intelligence.local_ai_adapter import local_chat
 from tris_market_event_intelligence.market_outcome_validation_cli import ZONES
 
 DIRECTIONS = {"UP", "DOWN", "NEUTRAL", "UNCERTAIN"}
@@ -60,7 +61,7 @@ def _predict(
         prompt["researchRule"] = {
             k: rule[k] for k in ("condition", "analysis_action", "exceptions")
         }
-    response = client.post("http://127.0.0.1:11434/api/chat", json={
+    result = local_chat(client, {
         "model": model, "stream": False, "think": False, "format": SCHEMA,
         "options": {"temperature": 0, "seed": 20261126, "num_ctx": 8192,
                     "num_predict": 1024},
@@ -69,8 +70,6 @@ def _predict(
             {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
         ],
     })
-    response.raise_for_status()
-    result = response.json()
     if result.get("done_reason") == "length":
         raise ValueError("Truncated prediction")
     answer = json.loads(result["message"]["content"])
