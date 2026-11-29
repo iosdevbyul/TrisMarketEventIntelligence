@@ -5,6 +5,8 @@ import json
 import httpx
 import pytest
 
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
+
 from tris_market_event_intelligence.impact import (
     PROMPT_VERSION,
     EventInput,
@@ -107,7 +109,7 @@ def test_http_503_never_retries_or_downgrades() -> None:
         calls.append(request)
         return httpx.Response(503, json={"error": "unavailable"})
 
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(LocalInferenceFailure, match="COORDINATOR_UNAVAILABLE"):
         provider(handler).analyze(event())
     assert len(calls) == 1
 
