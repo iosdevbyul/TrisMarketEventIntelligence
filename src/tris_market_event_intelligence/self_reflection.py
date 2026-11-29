@@ -8,11 +8,11 @@ from datetime import datetime
 
 import httpx
 
-from tris_market_event_intelligence.local_ai_adapter import local_chat
 from tris_market_event_intelligence.gemma_original_article_batch_cli import (
     MODEL_PATTERN,
     evidence_passages,
 )
+from tris_market_event_intelligence.local_ai_adapter import local_chat
 
 CATEGORIES = (
     "ECONOMIC_REASONING", "INFORMATION_INTERPRETATION", "TARGET_MAPPING",
