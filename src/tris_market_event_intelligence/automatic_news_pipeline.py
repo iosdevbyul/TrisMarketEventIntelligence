@@ -31,7 +31,7 @@ from tris_market_event_intelligence.gemma_original_article_batch_cli import (
     ask_gemma,
     result_error,
 )
-from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure, capture_inference
 from tris_market_event_intelligence.market_outcome_validation_cli import _mappings
 from tris_market_event_intelligence.news_content_quality import classify
 from tris_market_event_intelligence.news_semantic_consistency import compare_analyses
@@ -300,22 +300,23 @@ def process(db_path: Path, *, model: str = "gemma4:e2b",
                         )
                         request["article"]["missingEvidence"] = row["content_error"]
                     try:
-                        analysis = (
-                            ask_gemma(session, model, request, recovery=True)
-                            if row["id"] in retry_failed_ids else
-                            ask_dual(session, model, request, prior_context(db, request["article"]))
-                            if event_aware else ask_gemma(session, model, request)
-                        )
-                        if verification_runs == 2:
-                            second = ask_gemma(session, model, request)
-                            analysis["_repeatability"] = compare_analyses(analysis, second)
-                        else:
-                            analysis["_repeatability"] = {
-                                "status": "SINGLE_RUN_UNVERIFIED",
-                                "runs": 1,
-                                "semanticCorrectnessVerified": False,
-                                "priceDataUsed": False,
-                            }
+                        with capture_inference() as provenance:
+                            analysis = (
+                                ask_gemma(session, model, request, recovery=True)
+                                if row["id"] in retry_failed_ids else
+                                ask_dual(session, model, request, prior_context(db, request["article"]))
+                                if event_aware else ask_gemma(session, model, request)
+                            )
+                            if verification_runs == 2:
+                                second = ask_gemma(session, model, request)
+                                analysis["_repeatability"] = compare_analyses(analysis, second)
+                            else:
+                                analysis["_repeatability"] = {
+                                    "status": "SINGLE_RUN_UNVERIFIED",
+                                    "runs": 1,
+                                    "semanticCorrectnessVerified": False,
+                                    "priceDataUsed": False,
+                                }
                         if row["source"].startswith(("sec_8k_", "sec_filing_")):
                             analysis["_sourceScope"] = {
                                 "scope": request["article"]["contentScope"],
@@ -323,6 +324,8 @@ def process(db_path: Path, *, model: str = "gemma4:e2b",
                                 "bodyTruncated": request["bodyTruncated"],
                                 "historicalResearchOnly": not seal_forecasts,
                             }
+                        if provenance:
+                            analysis["inferenceProvenance"] = provenance
                         status, error_code = "COMPLETED", None
                         encoded = json.dumps(analysis, ensure_ascii=False)
                         completed += 1

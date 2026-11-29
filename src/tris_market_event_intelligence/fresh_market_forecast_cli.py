@@ -22,7 +22,7 @@ from tris_market_event_intelligence.gemma_original_article_batch_cli import (
     evidence_passages,
     verified_articles,
 )
-from tris_market_event_intelligence.local_ai_adapter import local_chat
+from tris_market_event_intelligence.local_ai_adapter import capture_inference, local_chat
 from tris_market_event_intelligence.market_outcome_validation_cli import _mappings
 from tris_market_event_intelligence.meaning_first_resolution import substantive
 from tris_market_event_intelligence.semantic_market_targets import block_equity
@@ -188,10 +188,13 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
                     raise ValueError("Forecast cache integrity failure")
             else:
                 attempted += 1
-                forecasts = infer(client, args.model, packet)
+                with capture_inference() as provenance:
+                    forecasts = infer(client, args.model, packet)
                 record = {"id": key, "identity": identity, "forecasts": forecasts,
                           "generatedAt": datetime.now(UTC).isoformat(),
                           "forecastSealedBeforeOutcomes": False, "historicalResearchOnly": True}
+                if provenance:
+                    record["inferenceProvenance"] = provenance
                 record["recordSha256"] = digest(record)
                 with path.open("x", encoding="utf-8") as stream:
                     json.dump(record, stream, ensure_ascii=False, indent=2)

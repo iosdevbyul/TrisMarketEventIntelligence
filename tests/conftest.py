@@ -1,4 +1,6 @@
 """Offline coordinator fixtures for existing source/validator regression tests."""
+from contextlib import contextmanager
+
 import httpx
 import pytest
 from tris_local_ai import (
@@ -7,7 +9,7 @@ from tris_local_ai import (
     InvalidRequest,
 )
 
-from tris_market_event_intelligence import local_ai_adapter
+from tris_market_event_intelligence import compute_coordination, local_ai_adapter
 
 
 class MockTransportCoordinator:
@@ -61,6 +63,13 @@ def offline_coordinator(monkeypatch):
         raise AssertionError("Test inference requires an explicit Fake Coordinator or MockTransport")
 
     monkeypatch.setattr(local_ai_adapter, "adapter_for", select)
+
+    class FakeCompute:
+        @contextmanager
+        def reserve_compute(self, workload):
+            yield "fixture-reservation:" + workload
+
+    monkeypatch.setattr(compute_coordination, "compute_client", FakeCompute)
     # Synthetic historical model IDs are explicitly approved only in legacy fixtures.
     original_digest = local_ai_adapter.approved_digest
 

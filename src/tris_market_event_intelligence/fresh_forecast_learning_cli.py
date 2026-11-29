@@ -13,7 +13,7 @@ import httpx
 
 from tris_market_event_intelligence.experience_memory import digest
 from tris_market_event_intelligence.learning_rule_generator import generate_rules
-from tris_market_event_intelligence.local_ai_adapter import local_chat
+from tris_market_event_intelligence.local_ai_adapter import capture_inference, local_chat
 from tris_market_event_intelligence.market_outcome_validation_cli import ZONES, _direction, _prices
 from tris_market_event_intelligence.rule_critic import critique_and_revise
 from tris_market_event_intelligence.self_reflection import (
@@ -186,9 +186,12 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
                 if attempted >= args.limit:
                     continue
                 attempted += 1
+                with capture_inference() as provenance:
+                    reflection = reflect(client, args.model, row, by_id[row["forecastId"]])
                 experience = {
                     "id": key, "outcome": row,
-                    "reflection": reflect(client, args.model, row, by_id[row["forecastId"]]),
+                    "reflection": reflection,
+                    **({"inferenceProvenance": provenance} if provenance else {}),
                     "historicalResearchOnly": True, "trainingEligible": False,
                     "promotionAllowed": False,
                 }

@@ -35,6 +35,7 @@ from tris_market_event_intelligence.historical_experience_abc_v2_cli import (
     predict,
     retrieve,
 )
+from tris_market_event_intelligence.local_ai_adapter import capture_inference
 from tris_market_event_intelligence.market_outcome_validation_cli import ZONES, _mappings, _prices
 from tris_market_event_intelligence.meaning_first_resolution import substantive
 from tris_market_event_intelligence.rule_critic import critique_and_revise
@@ -198,19 +199,21 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
                 if record["memoryDigest"] != digest(past):
                     raise ValueError("Rule checkpoint memory mismatch")
             else:
-                candidates, errors = generate_rule_v2(
-                    client, args.model, past, datetime.now(UTC).isoformat()
-                )
-                review = (
-                    critique_and_revise(client, args.model, candidates[0], past)
-                    if candidates else None
-                )
+                with capture_inference() as provenance:
+                    candidates, errors = generate_rule_v2(
+                        client, args.model, past, datetime.now(UTC).isoformat()
+                    )
+                    review = (
+                        critique_and_revise(client, args.model, candidates[0], past)
+                        if candidates else None
+                    )
                 approved = next((
                     c for c in [*candidates, (review or {}).get("revisedRule")]
                     if c and c["ruleId"] == (review or {}).get("candidateForFurtherResearch")
                 ), None)
                 record = _sealed(path, {
                     "memoryDigest": digest(past), "rule": approved,
+                    **({"inferenceProvenance": provenance} if provenance else {}),
                     "candidateCount": len(candidates), "errors": errors, "review": review,
                 })
             rule = record["rule"]
@@ -226,16 +229,18 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
             if artifact["contextDigest"] != context or artifact["identity"] != identity:
                 raise ValueError("Forecast checkpoint context mismatch")
         else:
-            arms = {
-                "A": predict(client, args.model, packet),
-                "B": predict(client, args.model, packet, experience=related) if related else [],
-            }
-            if not related:
-                arms["B"] = arms["A"]
-            if rule:
-                arms["C"] = predict(client, args.model, packet, rule=rule)
+            with capture_inference() as provenance:
+                arms = {
+                    "A": predict(client, args.model, packet),
+                    "B": predict(client, args.model, packet, experience=related) if related else [],
+                }
+                if not related:
+                    arms["B"] = arms["A"]
+                if rule:
+                    arms["C"] = predict(client, args.model, packet, rule=rule)
             artifact = _sealed(path, {
                 "identity": identity, "model": args.model, "arms": arms,
+                **({"inferenceProvenance": provenance} if provenance else {}),
                 "generatedAt": datetime.now(UTC).isoformat(), "contextDigest": context,
                 "retrievedExperienceIds": [x["experienceId"] for x in related],
                 "historicalResearchOnly": True, "promotionAllowed": False,
@@ -256,9 +261,12 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
                 if item["outcome"] != row:
                     raise ValueError("Experience checkpoint mismatch")
             else:
+                with capture_inference() as provenance:
+                    reflection = reflect(client, args.model, row, source)
                 item = _sealed(path, {
                     "id": memory_key, "outcome": row,
-                    "reflection": reflect(client, args.model, row, source),
+                    "reflection": reflection,
+                    **({"inferenceProvenance": provenance} if provenance else {}),
                     "historicalResearchOnly": True, "promotionAllowed": False,
                     "trainingEligible": False,
                 })

@@ -142,6 +142,8 @@ class LocalAIAdapter:
             raise LocalInferenceFailure(code, uncertain=True) from exc
         except LocalAIError as exc:
             raise LocalInferenceFailure("LOCAL_AI_ERROR", uncertain=True) from exc
+        except OSError as exc:
+            raise LocalInferenceFailure("LOCAL_AI_PROVENANCE_IO_FAILURE", uncertain=True) from exc
         records = _CAPTURE.get()
         if records is not None:
             records.append(response_metadata(result))
@@ -191,7 +193,7 @@ class LocalAIAdapter:
             raise
         # Other exceptions and process termination preserve the pending receipt.
         # Durable metadata-only evidence, keyed by the actual coordinator request ID.
-        evidence_dir = directory.parent / "inference-provenance"
+        evidence_dir = directory / "provenance"
         evidence_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         evidence_key = hashlib.sha256(str(result.request_id).encode()).hexdigest()
         with (evidence_dir / (evidence_key + ".json")).open("x", encoding="utf-8") as stream:

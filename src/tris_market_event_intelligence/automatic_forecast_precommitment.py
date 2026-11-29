@@ -45,6 +45,19 @@ CREATE TABLE IF NOT EXISTS automatic_forecast_commitments (
     CHECK(external_timestamp_authenticated=0),
   PRIMARY KEY(article_id,body_sha256,model,impact_index,horizon_sessions)
 );
+CREATE TABLE IF NOT EXISTS automatic_forecast_provenance (
+  forecast_sha256 TEXT PRIMARY KEY,
+  provenance_json TEXT NOT NULL,
+  provenance_sha256 TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS no_forecast_provenance_update
+BEFORE UPDATE ON automatic_forecast_provenance BEGIN
+  SELECT RAISE(ABORT, 'FORECAST_PROVENANCE_IMMUTABLE');
+END;
+CREATE TRIGGER IF NOT EXISTS no_forecast_provenance_delete
+BEFORE DELETE ON automatic_forecast_provenance BEGIN
+  SELECT RAISE(ABORT, 'FORECAST_PROVENANCE_IMMUTABLE');
+END;
 CREATE TRIGGER IF NOT EXISTS no_forecast_commitment_update
 BEFORE UPDATE ON automatic_forecast_commitments BEGIN
   SELECT RAISE(ABORT, 'FORECAST_PRECOMMITMENT_IMMUTABLE');
@@ -176,6 +189,15 @@ def record_new_analysis(
                  data["benchmark"], data["mappingVerifiedAt"], CUTOFF,
                  status, digest, prior),
             )
+            if analysis.get("inferenceProvenance"):
+                provenance = _canonical({
+                    "forecastSha256": digest,
+                    "requests": analysis["inferenceProvenance"],
+                })
+                db.execute(
+                    "INSERT INTO automatic_forecast_provenance VALUES (?,?,?)",
+                    (digest, provenance, hashlib.sha256(provenance.encode()).hexdigest()),
+                )
             counts[status] = counts.get(status, 0) + 1
     return counts
 

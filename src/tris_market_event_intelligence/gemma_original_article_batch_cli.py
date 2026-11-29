@@ -16,7 +16,7 @@ from pathlib import Path
 
 import httpx
 
-from tris_market_event_intelligence.local_ai_adapter import local_chat
+from tris_market_event_intelligence.local_ai_adapter import capture_inference, local_chat
 from tris_market_event_intelligence.news_content_quality import classify
 from tris_market_event_intelligence.news_impact_target_policy import (
     target_error,
@@ -301,7 +301,8 @@ def analyze(
                 "warning": "Do not infer results from post-publication price movements",
             }
             try:
-                answer = ask_gemma(client, model, request)
+                with capture_inference() as provenance:
+                    answer = ask_gemma(client, model, request)
             except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
                 failed += 1
                 reason = result_error(exc)
@@ -317,6 +318,7 @@ def analyze(
                 "article": article, "bodyTruncated": truncated,
                 "bodyExcerptLength": len(excerpt),
                 "analysis": answer,
+                **({"inferenceProvenance": provenance} if provenance else {}),
                 "priceReturnsEvaluated": False,
                 "predictionSealedBeforeOutcome": False,
                 "researchOnly": True,

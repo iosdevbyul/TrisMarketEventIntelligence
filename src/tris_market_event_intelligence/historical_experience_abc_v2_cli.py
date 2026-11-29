@@ -37,7 +37,7 @@ from tris_market_event_intelligence.learning_rule_generator import (
 from tris_market_event_intelligence.learning_rule_generator import (
     SYSTEM as RULE_SYSTEM,
 )
-from tris_market_event_intelligence.local_ai_adapter import local_chat
+from tris_market_event_intelligence.local_ai_adapter import capture_inference, local_chat
 from tris_market_event_intelligence.rule_critic import critique_and_revise
 
 
@@ -434,19 +434,21 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
             artifacts.append(artifact)
             continue
         try:
-            arms = {
-                "A": predict(client, args.model, packet),
-                "B": predict(client, args.model, packet, experience=related),
-            }
-            if (approved_rule
-                    and identity["articleId"] not in approved_rule["trainingArticleIds"]
-                    and all(datetime.fromisoformat(x["outcome"]["exitDay"]).date()
-                            < _date(packet["publishedAt"]).date()
-                            for x in rule_training)):
-                arms["C"] = predict(client, args.model, packet, rule=approved_rule)
+            with capture_inference() as provenance:
+                arms = {
+                    "A": predict(client, args.model, packet),
+                    "B": predict(client, args.model, packet, experience=related),
+                }
+                if (approved_rule
+                        and identity["articleId"] not in approved_rule["trainingArticleIds"]
+                        and all(datetime.fromisoformat(x["outcome"]["exitDay"]).date()
+                                < _date(packet["publishedAt"]).date()
+                                for x in rule_training)):
+                    arms["C"] = predict(client, args.model, packet, rule=approved_rule)
             artifact = _sealed(path, {
                 "schemaVersion": "historical_experience_abc_v2",
                 "identity": identity, "model": args.model, "arms": arms,
+                **({"inferenceProvenance": provenance} if provenance else {}),
                 "retrievedExperienceIds": [x["experienceId"] for x in related],
                 "ruleId": approved_rule["ruleId"] if "C" in arms else None,
                 "generatedAt": datetime.now(UTC).isoformat(),
