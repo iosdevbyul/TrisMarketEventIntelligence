@@ -57,7 +57,7 @@ def test_provider_request_contains_trusted_risk_constraint() -> None:
         }}]})
 
     provider = OpenAICompatibleProvider(
-        base_url="http://127.0.0.1:11434/v1",
+        base_url="https://example.org/v1",
         api_key="local-placeholder", model="gemma2:latest",
         client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
@@ -66,7 +66,7 @@ def test_provider_request_contains_trusted_risk_constraint() -> None:
 
 def test_noncompliant_output_still_fails_instead_of_being_rewritten() -> None:
     provider = OpenAICompatibleProvider(
-        base_url="http://127.0.0.1:11434/v1",
+        base_url="https://example.org/v1",
         api_key="local-placeholder", model="gemma2:latest",
         client=httpx.Client(transport=httpx.MockTransport(
             lambda request: httpx.Response(200, json={"choices": [{"message": {
@@ -81,7 +81,7 @@ def test_noncompliant_output_still_fails_instead_of_being_rewritten() -> None:
 
 def test_empty_scenario_remains_valid() -> None:
     provider = OpenAICompatibleProvider(
-        base_url="http://127.0.0.1:11434/v1",
+        base_url="https://example.org/v1",
         api_key="local-placeholder", model="gemma2:latest",
         client=httpx.Client(transport=httpx.MockTransport(
             lambda request: httpx.Response(200, json={"choices": [{"message": {
