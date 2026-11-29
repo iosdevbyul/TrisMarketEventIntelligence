@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 LABELS = ("UP", "DOWN", "NEUTRAL")
 FIELDS = {
@@ -33,7 +33,7 @@ def matured_training(rows: list[dict], target: dict, label: str) -> list[dict]:
         and row["horizonSessions"] == target["horizonSessions"]
         and row[label] in LABELS
         and row["exitDay"] is not None
-        and date.fromisoformat(row["exitDay"]) < cutoff.date()
+        and date.fromisoformat(row["exitDay"]) + timedelta(days=2) <= cutoff.astimezone(UTC).date()
         and datetime.fromisoformat(row["publishedAt"]) < cutoff
     ]
 
@@ -41,7 +41,7 @@ def matured_training(rows: list[dict], target: dict, label: str) -> list[dict]:
 def fit_predict(training: list[dict], target: dict, label: str) -> dict:
     """Laplace-smoothed categorical naive Bayes; no hand-coded direction rule."""
     counts = Counter(row[label] for row in training)
-    if len(training) < 20 or len(counts) < 2:
+    if len({row["articleId"] for row in training}) < 20 or len(counts) < 2:
         return {"prediction": "UNCERTAIN", "probabilities": None,
                 "trainingRows": len(training)}
     vector = features(target)
