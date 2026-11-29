@@ -241,9 +241,8 @@ def test_infrastructure_failure_is_not_recorded_as_market_analysis(tmp_path):
     with patch(
         "tris_market_event_intelligence.automatic_news_pipeline.ask_gemma",
         side_effect=LocalInferenceFailure("LOCAL_AI_COORDINATOR_UNAVAILABLE", uncertain=True),
-    ) as ask:
-        with pytest.raises(LocalInferenceFailure, match="COORDINATOR_UNAVAILABLE"):
-            process(path, collect=False)
+    ) as ask, pytest.raises(LocalInferenceFailure, match="COORDINATOR_UNAVAILABLE"):
+        process(path, collect=False)
     assert ask.call_count == 1
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT COUNT(*) FROM automatic_news_analyses").fetchone()[0] == 0
