@@ -1,7 +1,11 @@
 """Protocol-v2 local inference adapter; no direct HTTP inference or automatic replay."""
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import os
+from pathlib import Path
 from typing import Any, Protocol
 
 from tris_local_ai import (
@@ -39,8 +43,14 @@ class LocalInferenceFailure(RuntimeError):
 
 
 class LocalAIAdapter:
-    def __init__(self, coordinator: Coordinator | None = None) -> None:
+    def __init__(
+        self, coordinator: Coordinator | None = None, *, pending_dir: Path | None = None,
+    ) -> None:
         self._coordinator = coordinator
+        self._pending_dir = pending_dir if pending_dir is not None else (
+            Path.home() / ".local/state/tris-market-event-intelligence/pending-inference"
+            if coordinator is None else None
+        )
 
     def _client(self) -> Coordinator:
         if self._coordinator is None:
@@ -62,7 +72,7 @@ class LocalAIAdapter:
                 format=payload.get("format"), options=payload.get("options"),
                 think=payload.get("think"),
             )
-            result = self._client().infer(request, require_response_metadata=True)
+            result = self._dispatch(request, payload)
         except InvalidRequest as exc:
             raise LocalInferenceFailure("LOCAL_AI_INVALID_REQUEST", uncertain=False) from exc
         except QueueFull as exc:
@@ -82,6 +92,34 @@ class LocalAIAdapter:
         )
         if result.done_reason not in {"stop", "length"}:
             raise LocalInferenceFailure("LOCAL_AI_UNRECOGNIZED_DONE_REASON", uncertain=False)
+        return result
+
+    def _dispatch(self, request: InferenceRequest, payload: dict[str, Any]) -> InferenceResponse:
+        """Keep a hash-only receipt when dispatch outcome is unknown, even after restart."""
+        coordinator = self._client()
+        if self._pending_dir is None:
+            return coordinator.infer(request, require_response_metadata=True)
+        directory = self._pending_dir
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fingerprint = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
+        ).hexdigest()
+        receipt = directory / (fingerprint + ".pending")
+        try:
+            fd = os.open(receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError as exc:
+            raise LocalInferenceFailure("LOCAL_AI_PENDING_RECONCILIATION", uncertain=True) from exc
+        with os.fdopen(fd, "w") as stream:
+            stream.write(fingerprint + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            result = coordinator.infer(request, require_response_metadata=True)
+        except (InvalidRequest, QueueFull, QueueExpired):
+            receipt.unlink()
+            raise
+        # Other exceptions and process termination preserve the pending receipt.
+        receipt.unlink()
         return result
 
     def chat(self, payload: dict[str, Any]) -> dict[str, Any]:
