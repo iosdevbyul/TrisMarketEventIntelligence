@@ -3,14 +3,19 @@
 import pytest
 from tris_local_ai import (
     CoordinatorUnavailable,
+    ExecutionTimedOut,
     InferenceResponse,
     InvalidRequest,
     LocalAIError,
+    ModelIdentityRejected,
+    ModelIdentityUnverified,
     QueueExpired,
     QueueFull,
 )
 
 from tris_market_event_intelligence.local_ai_adapter import (
+    APPROVED_MODEL_DIGESTS,
+    APPROVED_OLLAMA_VERSION,
     LocalAIAdapter,
     LocalInferenceFailure,
     local_chat,
@@ -32,6 +37,9 @@ class FakeCoordinator:
             prompt_tokens=120, completion_tokens=8,
             done_reason=self.done_reason, request_id="request-1",
             queue_duration_ms=20.0, inference_duration_ms=30.0,
+            model_digest=request.expected_model_digest, ollama_version=APPROVED_OLLAMA_VERSION,
+            provider_timings_ns={"eval_duration": 9000},
+            resource_telemetry={"scope": "host", "sample_count": 2},
         )
 
     def status(self):
@@ -64,6 +72,12 @@ def test_preserves_request_and_response():
     assert request.format == original["format"]
     assert dict(request.options) == original["options"]
     assert request.think is False
+    assert request.require_model_identity is True
+    assert request.expected_model_digest == APPROVED_MODEL_DIGESTS["gemma4:e2b"]
+    assert request.execution_timeout_seconds == 300
+    assert result["model_digest"] == request.expected_model_digest
+    assert result["provider_timings_ns"] == {"eval_duration": 9000}
+    assert result["resource_telemetry"]["scope"] == "host"
     assert result["message"]["content"] == '{"direction":"UP"}'
     assert result["done_reason"] == "stop"
     assert result["prompt_eval_count"] == 120
@@ -82,6 +96,9 @@ def test_preserves_request_and_response():
         (QueueExpired("expired"), "LOCAL_AI_QUEUE_EXPIRED", False),
         (CoordinatorUnavailable("unknown"), "LOCAL_AI_COORDINATOR_UNAVAILABLE", True),
         (LocalAIError("unknown"), "LOCAL_AI_ERROR", True),
+        (ExecutionTimedOut("deadline"), "LOCAL_AI_EXECUTION_TIMEOUT", True),
+        (ModelIdentityRejected("rejected"), "LOCAL_AI_MODEL_IDENTITY_REJECTED", False),
+        (ModelIdentityUnverified("unverified"), "LOCAL_AI_MODEL_IDENTITY_UNVERIFIED", True),
     ],
 )
 def test_error_and_persistent_receipt(tmp_path, error, code, uncertain):

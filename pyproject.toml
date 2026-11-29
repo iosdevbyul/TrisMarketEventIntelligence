@@ -15,7 +15,7 @@ dependencies = [
   "httpx>=0.27,<1",
   "pypdf>=5,<7",
   "fonttools>=4,<5",
-  "tris-local-ai @ git+https://github.com/iosdevbyul/TrisLocalAI.git@98117b208f6dae04a00f77536e24f36ecb0ec0ad",
+  "tris-local-ai @ git+https://github.com/iosdevbyul/TrisLocalAI.git@3596d6e6a89a79f6ae22ec2ed8149913d52ad281",
 ]
 
 [project.optional-dependencies]

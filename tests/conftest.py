@@ -47,6 +47,7 @@ class MockTransportCoordinator:
             data.get("prompt_eval_count"), data.get("eval_count"),
             # Legacy fixtures predating v2 represent completed inference.
             data.get("done_reason", "stop"), "fixture-request", 0.0, 0.0,
+            request.expected_model_digest, local_ai_adapter.APPROVED_OLLAMA_VERSION,
         )
 
 
@@ -60,3 +61,12 @@ def offline_coordinator(monkeypatch):
         raise AssertionError("Test inference requires an explicit Fake Coordinator or MockTransport")
 
     monkeypatch.setattr(local_ai_adapter, "adapter_for", select)
+    # Synthetic historical model IDs are explicitly approved only in legacy fixtures.
+    original_digest = local_ai_adapter.approved_digest
+
+    def fixture_digest(model):
+        if model == "gemma4:e2b":
+            return original_digest(model)
+        return "a" * 64
+
+    monkeypatch.setattr(local_ai_adapter, "approved_digest", fixture_digest)

@@ -215,7 +215,9 @@ class ConfiguredLLMProvider:
             if cfg.kind == "ollama":
                 if urlsplit(cfg.endpoint).port != 11434:
                     raise LocalInferenceFailure("LOCAL_AI_CUSTOM_ENDPOINT_UNSUPPORTED", uncertain=False)
-                result = local_chat(self.client, payload)
+                result = local_chat(
+                    self.client, payload, execution_timeout_seconds=cfg.timeout_seconds,
+                )
             else:
                 if urlsplit(cfg.endpoint).hostname in {"127.0.0.1", "localhost", "::1"}:
                     raise LocalInferenceFailure("LOCAL_AI_COMPATIBLE_ENDPOINT_UNSUPPORTED", uncertain=False)
@@ -226,6 +228,10 @@ class ConfiguredLLMProvider:
                 self._last_generation_diagnostics = {
                     "provider": "ollama",
                     "transport": "tris-local-ai-v2",
+                    "modelDigest": result.get("model_digest"),
+                    "ollamaVersion": result.get("ollama_version"),
+                    "resourceTelemetry": result.get("resource_telemetry"),
+                    "providerTimingsNs": result.get("provider_timings_ns"),
                     "requestId": result.get("request_id"),
                     "queueDurationMs": result.get("queue_duration_ms"),
                     "inferenceDurationMs": result.get("inference_duration_ms"),
