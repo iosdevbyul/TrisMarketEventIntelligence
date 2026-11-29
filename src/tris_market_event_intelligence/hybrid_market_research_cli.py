@@ -72,9 +72,10 @@ def extract(client: httpx.Client, model: str, packet: dict) -> list[dict]:
 MODELS = ("TRAINING_PRIOR", "NAIVE_BAYES", "LOGISTIC_REGRESSION")
 
 
-def evaluate(rows: list[dict]) -> dict:
+def evaluate(rows: list[dict], *, targets: list[dict] | None = None) -> dict:
     predictions = []
-    for row in sorted(rows, key=lambda x: datetime.fromisoformat(x["publishedAt"])):
+    population = rows if targets is None else targets
+    for row in sorted(population, key=lambda x: datetime.fromisoformat(x["publishedAt"])):
         for label in ("actualDirection", "relativeActualDirection"):
             if row[label] not in LABELS:
                 continue
@@ -126,6 +127,50 @@ def evaluate(rows: list[dict]) -> dict:
     return {"metrics": metrics, "predictions": predictions}
 
 
+def materialize_rows(
+    identities: list[dict], out: Path, prices: Path, model: str, client: httpx.Client,
+) -> list[dict]:
+    """Seal source-only features before attaching historical price observations."""
+    out.mkdir(parents=True, exist_ok=True)
+    records = []
+    feature_lookup = {}
+    for identity in identities:
+        key = digest(identity)
+        path = out / (key + ".features.json")
+        if path.exists():
+            artifact = read_sealed(path)
+            if artifact["identity"] != identity:
+                raise ValueError("Feature checkpoint identity mismatch")
+        else:
+            artifact = _sealed(path, {
+                "identity": identity, "features": extract(client, model, identity["packet"]),
+                "generatedAt": datetime.now(UTC).isoformat(),
+            })
+        for i, row in enumerate(artifact["features"]):
+            record_id = digest({"article": key, "index": i})
+            inst = row["instrument"]
+            feature_lookup[record_id] = {
+                **{name: row[name] for name in FIELDS},
+                "market": inst["market"], "mappingKind": inst["mappingKind"],
+            }
+            records.append({
+                "id": record_id, "identity": identity,
+                "generatedAt": artifact["generatedAt"], "recordSha256": artifact["recordSha256"],
+                "forecasts": [{
+                    "instrument": inst, "direction": "NEUTRAL", "mechanism": "",
+                    "counterargument": "", "evidenceQuote": row["evidenceQuote"],
+                }],
+            })
+        print(json.dumps({"event": "FEATURES_READY", "articleId": identity["articleId"]}),
+              flush=True)
+    return [
+        {**{k: v for k, v in row.items() if k not in {
+            "direction", "verdict", "relativeVerdict",
+        }}, **feature_lookup[row["forecastId"]]}
+        for row in publication_rows(records, prices)
+    ]
+
+
 def run(args: argparse.Namespace, client: httpx.Client) -> dict:
     identities = []
     seen = set()
@@ -152,43 +197,7 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
         "featurePolicy": digest({"system": SYSTEM, "fields": FIELDS}),
         "historicalResearchOnly": True,
     })
-    records = []
-    feature_lookup = {}
-    for identity in identities:
-        key = digest(identity)
-        path = out / (key + ".features.json")
-        if path.exists():
-            artifact = read_sealed(path)
-            if artifact["identity"] != identity:
-                raise ValueError("Feature checkpoint identity mismatch")
-        else:
-            artifact = _sealed(path, {
-                "identity": identity, "features": extract(client, args.model, identity["packet"]),
-                "generatedAt": datetime.now(UTC).isoformat(),
-            })
-        for i, row in enumerate(artifact["features"]):
-            record_id = digest({"article": key, "index": i})
-            inst = row["instrument"]
-            feature_lookup[record_id] = {
-                **{name: row[name] for name in FIELDS},
-                "market": inst["market"], "mappingKind": inst["mappingKind"],
-            }
-            records.append({
-                "id": record_id, "identity": identity,
-                "generatedAt": artifact["generatedAt"], "recordSha256": artifact["recordSha256"],
-                "forecasts": [{
-                    "instrument": inst, "direction": "NEUTRAL", "mechanism": "",
-                    "counterargument": "", "evidenceQuote": row["evidenceQuote"],
-                }],
-            })
-        print(json.dumps({"event": "FEATURES_READY", "articleId": identity["articleId"]}),
-              flush=True)
-    rows = [
-        {**{k: v for k, v in row.items() if k not in {
-            "direction", "verdict", "relativeVerdict",
-        }}, **feature_lookup[row["forecastId"]]}
-        for row in publication_rows(records, args.prices)
-    ]
+    rows = materialize_rows(identities, out, args.prices, args.model, client)
     result = {
         "status": "DEVELOPMENT_WALK_FORWARD_ONLY", "articles": len(identities),
         "featureRows": len(records), "historicalResearchOnly": True,
