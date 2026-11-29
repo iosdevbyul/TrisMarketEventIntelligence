@@ -18,6 +18,7 @@ from pathlib import Path
 
 import httpx
 
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 from tris_market_event_intelligence.automatic_forecast_precommitment import (
     initialize as initialize_forecasts,
 )
@@ -429,6 +430,15 @@ def main() -> None:
                              seal_forecasts=args.seal_forecasts,
                              mappings_path=args.mappings,
                              fresh_only_minutes=args.fresh_only_minutes, sec_only=args.sec_only)
+        except LocalInferenceFailure as exc:
+            result = {
+                "status": "AI_INFRASTRUCTURE_BLOCKED", "errorCode": exc.code,
+                "inferenceOutcomeUncertain": exc.uncertain,
+                "automaticRetryAllowed": False,
+            }
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+            # Do not let watch mode replay a multi-stage article after a partial call.
+            raise SystemExit(2) from exc
         except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
             result = {"status": "ERROR", "errorCode": type(exc).__name__}
         print(json.dumps(result, ensure_ascii=False), flush=True)
