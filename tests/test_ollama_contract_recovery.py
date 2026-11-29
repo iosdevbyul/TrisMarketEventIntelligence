@@ -5,8 +5,6 @@ import json
 import httpx
 import pytest
 
-from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
-
 from tris_market_event_intelligence.impact import (
     PROMPT_VERSION,
     EventInput,
@@ -14,6 +12,7 @@ from tris_market_event_intelligence.impact import (
     OpenAICompatibleProvider,
     ollama_native_schema,
 )
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 
 
 def event() -> EventInput:
