@@ -1,9 +1,11 @@
 """Offline coordinator fixtures for existing source/validator regression tests."""
 from contextlib import contextmanager
+from time import monotonic
 
 import httpx
 import pytest
 from tris_local_ai import (
+    ComputeLease,
     CoordinatorUnavailable,
     InferenceResponse,
     InvalidRequest,
@@ -66,8 +68,8 @@ def offline_coordinator(monkeypatch):
 
     class FakeCompute:
         @contextmanager
-        def reserve_compute(self, workload):
-            yield "fixture-reservation:" + workload
+        def reserve_compute_lease(self, workload):
+            yield ComputeLease("fixture-reservation:" + workload, workload, 3600, monotonic() + 3600)
 
     monkeypatch.setattr(compute_coordination, "compute_client", FakeCompute)
     # Synthetic historical model IDs are explicitly approved only in legacy fixtures.

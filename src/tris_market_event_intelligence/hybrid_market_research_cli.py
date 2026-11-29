@@ -12,7 +12,7 @@ from pathlib import Path
 import httpx
 
 from tris_market_event_intelligence.autonomous_market_experience_cli import read_sealed
-from tris_market_event_intelligence.compute_coordination import learning_reservation
+from tris_market_event_intelligence.compute_coordination import check_learning_budget, learning_reservation
 from tris_market_event_intelligence.experience_memory import digest
 from tris_market_event_intelligence.fresh_forecast_learning_cli import publication_rows
 from tris_market_event_intelligence.historical_experience_abc_v2_cli import _ask, _sealed
@@ -80,10 +80,12 @@ def evaluate(
 ) -> dict:
     if training_article_limit is not None and training_article_limit < 20:
         raise ValueError("Training article limit must be at least 20")
+    check_learning_budget()
     predictions = []
     population = rows if targets is None else targets
     for row in sorted(population, key=lambda x: datetime.fromisoformat(x["publishedAt"])):
         for label in ("actualDirection", "relativeActualDirection"):
+            check_learning_budget()
             if row[label] not in LABELS:
                 continue
             training = matured_training(rows, row, label)
@@ -118,6 +120,7 @@ def evaluate(
                     **row, **result, "label": label, "model": model,
                     "trainingArticles": len({t["articleId"] for t in training}),
                 })
+    check_learning_budget()
     metrics = {}
     for h in (1, 5):
         for label in ("actualDirection", "relativeActualDirection"):

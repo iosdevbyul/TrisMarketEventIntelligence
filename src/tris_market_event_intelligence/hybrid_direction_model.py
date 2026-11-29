@@ -5,6 +5,8 @@ import math
 from collections import Counter
 from datetime import UTC, date, datetime, timedelta
 
+from tris_market_event_intelligence.compute_coordination import check_learning_budget
+
 LABELS = ("UP", "DOWN", "NEUTRAL")
 FIELDS = {
     "event": ("MONETARY_POLICY", "INFLATION", "GROWTH", "LABOR", "EARNINGS",
@@ -40,6 +42,7 @@ def matured_training(rows: list[dict], target: dict, label: str) -> list[dict]:
 
 def fit_predict(training: list[dict], target: dict, label: str) -> dict:
     """Laplace-smoothed categorical naive Bayes; no hand-coded direction rule."""
+    check_learning_budget(max(0.1, len(training) * 0.0001))
     counts = Counter(row[label] for row in training)
     if len({row["articleId"] for row in training}) < 20 or len(counts) < 2:
         return {"prediction": "UNCERTAIN", "probabilities": None,
@@ -48,6 +51,7 @@ def fit_predict(training: list[dict], target: dict, label: str) -> dict:
     training_vectors = [(features(row), row[label]) for row in training]
     scores = {}
     for direction in LABELS:
+        check_learning_budget()
         n = counts[direction]
         score = math.log((n + 1) / (len(training) + len(LABELS)))
         for name, value in vector.items():

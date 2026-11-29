@@ -1,7 +1,7 @@
 # TrisLocalAI Protocol v2 integration
 
 Pinned dependency: `tris-local-ai` at
-`3596d6e6a89a79f6ae22ec2ed8149913d52ad281`. Client identifier:
+`ed22d3c04a3acf31d0d87dc791ea3cc3962c72fe`. Client identifier:
 `tris-market-event-intelligence`. The application does not own, restart, or
 recover the installed coordinator.
 
@@ -70,3 +70,29 @@ An exceptional reservation exit does not assert safe completion.
 Actual cross-project overlap must be measured from shared coordinator journal
 records while the other project performs real reserved work, not a sleep mock.
 No production service restart, model update, or automatic promotion is allowed.
+
+
+## Compute lease (upstream PR #15)
+
+The existing hybrid CPU phases require the `compute_reservation_lease`
+capability and call `reserve_compute_lease`. No fallback to the ID-only
+reservation is permitted. A server-issued monotonic deadline is used, with a
+15-second release margin. Each eligible Softmax fit receives an initial
+estimated budget (100 epochs times row count times 0.0001 seconds, minimum
+1 second), then checks the actual remaining budget at epoch and 64-row
+boundaries. Naive Bayes and evaluation/learning-curve boundaries also check
+the budget. These initial budgeting estimates are not measured guarantees;
+a complete phase may be interrupted without a research report. Model
+hyperparameters, predictions and scoring are unchanged.
+
+A cooperative stop before expiry unwinds the synchronous computation and
+returns the lease normally, then raises a budget error outside the context.
+No result is sealed on that path. Expiry, other exceptions, or unconfirmed
+release are propagated; no automatic restart/replay or coordinator recovery.
+No child workers are created. Lease time is not proof of ownership or health.
+
+For an existing installation at package version 0.1.0, explicitly reinstall
+the pinned dependency and verify the installed direct_url.json commit_id,
+rather than relying on version alone. Do not restart the shared service from
+this project. The running coordinator must advertise the lease capability
+before any real learning reservation is attempted.
