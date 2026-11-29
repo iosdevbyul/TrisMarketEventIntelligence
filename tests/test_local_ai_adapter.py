@@ -1,7 +1,6 @@
 """Protocol v2 contract and replay safety without an installed coordinator."""
 
 import pytest
-
 from tris_local_ai import (
     CoordinatorUnavailable,
     InferenceResponse,
