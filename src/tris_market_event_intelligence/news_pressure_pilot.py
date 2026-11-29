@@ -14,7 +14,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
-from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 from tris_market_event_intelligence.impact import (
     EventInput,
     Impact,
@@ -23,6 +22,7 @@ from tris_market_event_intelligence.impact import (
     is_eligible,
     validate_result,
 )
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 from tris_market_event_intelligence.news_impact_signal import NewsImpactSignal
 
 MAX_PILOT = 3
