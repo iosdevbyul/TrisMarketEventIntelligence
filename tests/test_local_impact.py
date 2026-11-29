@@ -77,11 +77,11 @@ def test_unsupported_entity_and_unearned_certainty_are_rejected() -> None:
         )
 
 
-def test_local_chat_completions_provider_uses_evidence_and_status() -> None:
+def test_remote_chat_completions_provider_uses_evidence_and_status() -> None:
     event = example_event()
 
     def handler(request: httpx.Request) -> httpx.Response:
-        assert str(request.url) == "http://127.0.0.1:11434/v1/chat/completions"
+        assert str(request.url) == "https://example.org/v1/chat/completions"
         payload = json.loads(request.content)
         message = json.loads(payload["messages"][2]["content"])
         assert message["status"] == "UNVERIFIED"
@@ -95,7 +95,7 @@ def test_local_chat_completions_provider_uses_evidence_and_status() -> None:
         )
 
     provider = OpenAICompatibleProvider(
-        base_url="http://127.0.0.1:11434/v1",
+        base_url="https://example.org/v1",
         api_key="local-placeholder",
         model="local-mock",
         client=httpx.Client(transport=httpx.MockTransport(handler)),
