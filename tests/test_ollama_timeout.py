@@ -22,7 +22,7 @@ def test_invalid_provider_timeout_is_rejected(timeout: int) -> None:
         )
 
 
-def test_default_provider_timeout_is_90_and_custom_timeout_supported() -> None:
+def test_remote_provider_custom_timeout_supported() -> None:
     # Inspect only HTTP client construction, no network call.
     from tris_market_event_intelligence.impact import EventInput
 
@@ -35,7 +35,7 @@ def test_default_provider_timeout_is_90_and_custom_timeout_supported() -> None:
         client = client_class.return_value
         client.post.side_effect = httpx.ReadTimeout("slow")
         provider = OpenAICompatibleProvider(
-            base_url="http://127.0.0.1:11434/v1", api_key="placeholder",
+            base_url="https://example.org/v1", api_key="placeholder",
             model="gemma2:latest", timeout_seconds=300,
         )
         with pytest.raises(httpx.ReadTimeout):

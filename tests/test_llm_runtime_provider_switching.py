@@ -200,3 +200,25 @@ def test_same_source_news_comparison_accepts_arbitrary_pair_only_explicitly(
         compare_news_models(
             db_path=tmp_path / "not-opened", models=(pair[0], pair[0]),
         )
+
+
+@pytest.mark.parametrize("endpoint", [
+    "https://LOCALHOST./v1", "https://[::ffff:127.0.0.1]/v1",
+    "https://0x7f000001/v1", "https://10.0.0.2/v1",
+    "https://local-model.local/v1",
+])
+def test_runtime_rejects_local_compatible_aliases(endpoint):
+    from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
+
+    def forbidden(request):
+        pytest.fail("Local compatible HTTP generation must not dispatch")
+
+    cfg = LLMSettings(kind="openai-compatible", model_id="remote-model",
+                      endpoint=endpoint, api_key="private")
+    with (
+        httpx.Client(transport=httpx.MockTransport(forbidden)) as client,
+        pytest.raises(LocalInferenceFailure, match="COMPATIBLE_ENDPOINT_UNSUPPORTED"),
+    ):
+        ConfiguredLLMProvider(cfg, client=client).generate_json(
+            system="system", user="article", schema=None,
+        )

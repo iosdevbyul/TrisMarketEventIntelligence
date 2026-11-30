@@ -16,6 +16,7 @@ import httpx
 from pydantic import ValidationError
 
 from tris_market_event_intelligence.llm_runtime import LLMProvider
+from tris_market_event_intelligence.local_ai_adapter import local_chat
 from tris_market_event_intelligence.news_importance_review import _cohort, _instant
 from tris_market_event_intelligence.news_materiality_hypothesis import (
     BANDS,
@@ -161,7 +162,7 @@ def _analyze_one(client: httpx.Client, article: dict[str, object],
             schema=(NEWS_HYPOTHESIS_OUTPUT_SCHEMA if runtime_json_schema else None),
         )
         return _parse_model_hypothesis(article, content)
-    response = client.post(MODEL_HOST + "/api/chat", json={
+    data = local_chat(client, {
         "model": model,
         "stream": False,
         "format": NEWS_HYPOTHESIS_OUTPUT_SCHEMA if structured else "json",
@@ -194,19 +195,14 @@ def _analyze_one(client: httpx.Client, article: dict[str, object],
             )},
         ],
     })
-    response.raise_for_status()
-    data = response.json()
+    if data.get("done_reason") == "length":
+        raise NewsModelGenerationError("MODEL_GENERATION_TRUNCATED")
     message = data.get("message")
     if not isinstance(message, dict) or not isinstance(message.get("content"), str):
         raise TypeError("Missing Ollama model response")
     content = message["content"]
-    if structured:
-        # Ollama reports done_reason=length when token budget truncates JSON.
-        # Refuse even a parseable partial completion: no automatic retries.
-        if data.get("done_reason") == "length":
-            raise NewsModelGenerationError("MODEL_GENERATION_TRUNCATED")
-        if not content.strip():
-            raise NewsModelGenerationError("MODEL_EMPTY_CONTENT")
+    if structured and not content.strip():
+        raise NewsModelGenerationError("MODEL_EMPTY_CONTENT")
     return _parse_model_hypothesis(article, content)
 
 

@@ -12,6 +12,7 @@ from tris_market_event_intelligence.impact import (
     OpenAICompatibleProvider,
     ollama_native_schema,
 )
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 
 
 def event() -> EventInput:
@@ -107,7 +108,7 @@ def test_http_503_never_retries_or_downgrades() -> None:
         calls.append(request)
         return httpx.Response(503, json={"error": "unavailable"})
 
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(LocalInferenceFailure, match="COORDINATOR_UNAVAILABLE"):
         provider(handler).analyze(event())
     assert len(calls) == 1
 

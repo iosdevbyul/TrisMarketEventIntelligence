@@ -14,6 +14,7 @@ from tris_market_event_intelligence.impact import (
     OpenAICompatibleProvider,
     ollama_native_schema,
 )
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 
 
 def sample_event() -> EventInput:
@@ -63,7 +64,7 @@ def test_native_chat_parses_response_and_uses_format() -> None:
     assert provider.analyze(sample_event()).impacts[0].uncertainty == "HIGH"
 
 
-def test_400_falls_back_once_to_json_and_keeps_validator() -> None:
+def test_400_rejected_before_retry() -> None:
     calls = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -78,12 +79,12 @@ def test_400_falls_back_once_to_json_and_keeps_validator() -> None:
         model="gemma2:latest", native_ollama=True,
         client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
-    assert provider.analyze(sample_event()).impacts
-    assert len(calls) == 2
-    assert calls[1] == "json"
+    with pytest.raises(LocalInferenceFailure, match="INVALID_REQUEST"):
+        provider.analyze(sample_event())
+    assert len(calls) == 1
 
 
-def test_fallback_does_not_accept_lower_risk() -> None:
+def test_completed_invalid_response_does_not_accept_lower_risk() -> None:
     bad = json.loads(good_result())
     bad["impacts"][0]["uncertainty"] = "LOW"
     calls = 0
@@ -91,8 +92,6 @@ def test_fallback_does_not_accept_lower_risk() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        if calls == 1:
-            return httpx.Response(422, json={"error": "unsupported"})
         return httpx.Response(200, json={"message": {"content": json.dumps(bad)}})
 
     provider = OpenAICompatibleProvider(
@@ -103,7 +102,7 @@ def test_fallback_does_not_accept_lower_risk() -> None:
     with pytest.raises(ImpactAnalysisError) as error:
         provider.analyze(sample_event())
     assert error.value.code == "UNCERTAINTY_MISMATCH"
-    assert calls == 3
+    assert calls == 2
 
 
 def test_other_http_errors_never_fallback() -> None:
@@ -119,6 +118,6 @@ def test_other_http_errors_never_fallback() -> None:
         model="gemma2:latest", native_ollama=True,
         client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(LocalInferenceFailure, match="COORDINATOR_UNAVAILABLE"):
         provider.analyze(sample_event())
     assert calls == 1

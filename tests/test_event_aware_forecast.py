@@ -117,9 +117,9 @@ def test_review_rejects_unsupported_future_mechanism():
 
 
 def test_truncated_review_has_stage_specific_error():
-    response = httpx.Response(200, json={
+    response = {
         "done_reason": "length", "message": {"content": '{"event_relation_supported":'},
-    })
+    }
     with pytest.raises(ValueError, match="REVIEW_GENERATION_TRUNCATED"):
         _response_content(response, "REVIEW")
 

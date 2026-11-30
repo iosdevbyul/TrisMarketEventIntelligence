@@ -16,6 +16,7 @@ from tris_market_event_intelligence.gemma_original_article_batch_cli import (
     result_error,
     validate_answer,
 )
+from tris_market_event_intelligence.local_ai_adapter import local_chat
 from tris_market_event_intelligence.news_content_quality import classify
 
 VERSION = "event_aware_dual_v1"
@@ -201,8 +202,7 @@ Return only complete schema JSON, no markdown or reasoning transcript.
                 "role": "system", "content": "Correct previous failure: " + last_error
                 + ". Return concise complete schema JSON.",
             })
-        response = client.post("http://127.0.0.1:11434/api/chat", json=settings)
-        response.raise_for_status()
+        response = local_chat(client, settings)
         try:
             answer = validate_dual(_response_content(response, "FORECAST"), evidence, context)
             review_dual(client, model, answer, passages, context)
@@ -221,10 +221,10 @@ Return only complete schema JSON, no markdown or reasoning transcript.
     raise AnswerError(last_error)
 
 
-def _response_content(response: httpx.Response, stage: str) -> str:
+def _response_content(response: dict, stage: str) -> str:
     """Diagnose incomplete responses without logging raw model/source text."""
     try:
-        payload = response.json()
+        payload = response
         content = payload["message"]["content"]
     except (ValueError, KeyError, TypeError) as exc:
         raise AnswerError(stage + "_RESPONSE_SHAPE") from exc
@@ -281,7 +281,7 @@ def review_dual(
     ]
     last_error = "REVIEW_JSON_INVALID"
     for attempt in range(2):
-        response = client.post("http://127.0.0.1:11434/api/chat", json={
+        response = local_chat(client, {
             "model": model, "stream": False, "think": False,
             "format": schema if attempt == 0 else "json",
             "options": {
@@ -291,7 +291,6 @@ def review_dual(
             },
             "messages": messages,
         })
-        response.raise_for_status()
         try:
             audit = json.loads(_response_content(response, "REVIEW"))
         except json.JSONDecodeError:

@@ -23,6 +23,7 @@ from tris_market_event_intelligence.gemma_original_article_batch_cli import (
     validate_answer,
     verified_articles,
 )
+from tris_market_event_intelligence.local_ai_adapter import capture_inference, local_chat
 from tris_market_event_intelligence.news_event_source_review import (
     assess_event,
     source_type_hints,
@@ -97,12 +98,9 @@ def _chat_json(client: httpx.Client, model: str, *,
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ],
     }
-    response = client.post("http://127.0.0.1:11434/api/chat", json=settings)
-    if response.status_code in {400, 422}:
-        settings["format"] = "json"
-        response = client.post("http://127.0.0.1:11434/api/chat", json=settings)
-    response.raise_for_status()
-    wrapper = response.json()
+    wrapper = local_chat(client, settings)
+    if wrapper.get("done_reason") == "length":
+        raise AnswerError("MODEL_GENERATION_TRUNCATED")
     content = wrapper["message"]["content"]
     if not isinstance(content, str) or not content.strip():
         raise AnswerError("MODEL_CONTENT_EMPTY")
@@ -264,10 +262,13 @@ def run_pilot(db_path: Path, output_dir: Path, *, model: str = "gemma4:e2b",
                 continue
             body = article.pop("body")
             try:
-                result = analyze_staged(client, model, {
-                    "article": article, "body": body[:12000],
-                    "bodyTruncated": len(body) > 12000,
-                })
+                with capture_inference(
+                    "staged-news", [article["articleId"], article["bodySha256"], model],
+                ) as provenance:
+                    result = analyze_staged(client, model, {
+                        "article": article, "body": body[:12000],
+                        "bodyTruncated": len(body) > 12000,
+                    })
                 report = {
                     "schemaVersion": "gemma_original_article_review_v2",
                     "reasoningSchema": "staged_event_impact_v1",
@@ -275,6 +276,7 @@ def run_pilot(db_path: Path, output_dir: Path, *, model: str = "gemma4:e2b",
                     "article": article, "bodyTruncated": len(body) > 12000,
                     "bodyExcerptLength": min(len(body), 12000),
                     **result,
+                    **({"inferenceProvenance": provenance} if provenance else {}),
                     "priceReturnsEvaluated": False,
                     "predictionSealedBeforeOutcome": False,
                     "researchOnly": True,

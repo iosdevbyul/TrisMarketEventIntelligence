@@ -23,6 +23,7 @@ from tris_market_event_intelligence.impact import (
     validate_result,
 )
 from tris_market_event_intelligence.impact_pilot import pilot_candidates
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 from tris_market_event_intelligence.news_impact_signal import NewsImpactSignal
 
 MAX_EVENTS = 3
@@ -155,6 +156,8 @@ def run_two_stage_pilot(
                         "status": "TWO_STAGE_OUTPUT_VALIDATED",
                         "signal": signal.model_dump(mode="json"),
                     })
+            except LocalInferenceFailure:
+                raise
             except Exception as exc:  # noqa: BLE001
                 # Keep model errors out of user-visible raw text or logs.
                 from tris_market_event_intelligence.impact import ImpactAnalysisError

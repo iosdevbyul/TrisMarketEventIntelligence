@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 
+from tris_market_event_intelligence.compute_coordination import check_learning_budget
 from tris_market_event_intelligence.hybrid_market_research_cli import MODELS, evaluate
 from tris_market_event_intelligence.prediction_failure_analysis_cli import LABELS, _matrix
 
@@ -17,12 +18,14 @@ def key(row: dict) -> tuple:
 def learning_curve(training: list[dict], targets: list[dict]) -> dict:
     runs = {}
     for budget in BUDGETS:
+        check_learning_budget()
         result = evaluate(training, targets=targets, training_article_limit=budget)
         scored = [r for r in result["predictions"] if r["probabilities"] is not None]
         index = {key(r): r for r in scored}
         if len(index) != len(scored):
             raise ValueError("Duplicate scored prediction key")
         runs[budget] = {"metrics": result["metrics"], "index": index}
+    check_learning_budget()
     comparisons = {}
     for h in (1, 5):
         for label in ("actualDirection", "relativeActualDirection"):

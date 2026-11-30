@@ -22,6 +22,7 @@ from tris_market_event_intelligence.impact import (
     is_eligible,
     validate_result,
 )
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 from tris_market_event_intelligence.news_impact_signal import NewsImpactSignal
 
 MAX_PILOT = 3
@@ -149,6 +150,8 @@ def run_pressure_pilot(
                         else "MODEL_OUTPUT_INVALID"
                     ),
                 })
+            except LocalInferenceFailure:
+                raise
             except Exception:  # noqa: BLE001
                 # A broken external model/provider must never abort the batch.
                 item.update({

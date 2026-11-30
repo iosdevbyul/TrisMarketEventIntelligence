@@ -50,7 +50,7 @@ def test_provider_response_codes(body: dict, code: str) -> None:
         lambda request: httpx.Response(200, json=body)
     ))
     model = OpenAICompatibleProvider(
-        base_url="http://127.0.0.1:11434/v1",
+        base_url="https://example.org/v1",
         api_key="local-placeholder", model="fixture", client=client,
     )
     with pytest.raises(ImpactAnalysisError) as error:
@@ -63,7 +63,7 @@ def test_invalid_outer_json_is_categorized() -> None:
         lambda request: httpx.Response(200, content=b"invalid-json")
     ))
     model = OpenAICompatibleProvider(
-        base_url="http://127.0.0.1:11434/v1",
+        base_url="https://example.org/v1",
         api_key="local-placeholder", model="fixture", client=client,
     )
     with pytest.raises(ImpactAnalysisError) as error:

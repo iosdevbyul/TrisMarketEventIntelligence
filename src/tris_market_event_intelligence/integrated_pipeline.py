@@ -28,6 +28,7 @@ from tris_market_event_intelligence.listing_news_validation import (
     _verified_bundle,
     validate_existing_listing_news,
 )
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 from tris_market_event_intelligence.operations import (
     OPERATIONAL_SOURCES,
     _write_status,
@@ -300,6 +301,12 @@ def run_integrated_pass(
                     report["status"] = "degraded"
                 if report["analysis"].get("already_running"):
                     report["status"] = "blocked"
+        except LocalInferenceFailure as exc:
+            report["status"] = "blocked"
+            report["error_code"] = exc.code
+            report["error_stage"] = failure_stage
+            report["inferenceOutcomeUncertain"] = exc.uncertain
+            report["automaticRetryAllowed"] = False
         except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
             report["status"] = "failed"
             # Static stage names and exception classes only; never expose

@@ -295,7 +295,7 @@ def test_openai_compatible_length_termination_does_not_return_partial_json() -> 
         })
     config = LLMSettings(
         kind="openai-compatible", model_id="test-model",
-        endpoint="http://127.0.0.1:9012/v1",
+        endpoint="https://example.org/v1",
         api_key="fake",
     )
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:

@@ -15,6 +15,7 @@ from tris_market_event_intelligence.gemma_original_article_batch_cli import (
     validate_answer,
     verified_articles,
 )
+from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 from tris_market_event_intelligence.source_article_content import initialize
 
 BODY = ("This report describes the regional market and company activity. " * 8)
@@ -186,7 +187,7 @@ def test_failed_twice_has_specific_diagnostic(tmp_path: Path, capsys: object) ->
     assert '"errorCode": "SUMMARY_MISSING"' in capsys.readouterr().out
 
 
-def test_ollama_schema_fallback(tmp_path: Path) -> None:
+def test_coordinator_schema_rejection_no_fallback(tmp_path: Path) -> None:
     db = database(tmp_path / "news.sqlite3")
     formats: list[object] = []
 
@@ -203,10 +204,13 @@ def test_ollama_schema_fallback(tmp_path: Path) -> None:
             })}},
         )
 
-    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        result = analyze(db, tmp_path / "reviews", client=client)
-    assert result["completed"] == 1
-    assert formats[1] == "json"
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler)) as client,
+        pytest.raises(LocalInferenceFailure, match="INVALID_REQUEST"),
+    ):
+        analyze(db, tmp_path / "reviews", client=client)
+    assert len(formats) == 1
+    assert isinstance(formats[0], dict)
 
 
 def test_source_quote_is_attached_by_python_not_generated_by_gemma() -> None:

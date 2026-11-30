@@ -10,6 +10,7 @@ from pathlib import Path
 import httpx
 
 from tris_market_event_intelligence.autonomous_market_experience_cli import cohort, read_sealed
+from tris_market_event_intelligence.compute_coordination import learning_reservation
 from tris_market_event_intelligence.experience_memory import digest
 from tris_market_event_intelligence.fresh_forecast_learning_cli import load_forecasts
 from tris_market_event_intelligence.historical_experience_abc_v2_cli import (
@@ -21,6 +22,7 @@ from tris_market_event_intelligence.hybrid_learning_curve import BUDGETS, learni
 from tris_market_event_intelligence.hybrid_market_research_cli import (
     SYSTEM,
     evaluate,
+    extraction_coverage,
     materialize_rows,
 )
 from tris_market_event_intelligence.hybrid_model_comparison import feature_quality
@@ -102,9 +104,18 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
     validation_rows = materialize_rows(
         validation, out / "validation", prices, args.model, client,
     )
+    with learning_reservation("hybrid-development") as development_reservation:
+        development_result = evaluate(train_rows)
+    with learning_reservation("hybrid-validation") as validation_reservation:
+        validation_result = evaluate(train_rows, targets=validation_rows)
+    with learning_reservation("hybrid-learning-curve") as curve_reservation:
+        curve_result = learning_curve(train_rows, validation_rows)
     report = {
+        "computeReservationIds": [development_reservation, validation_reservation, curve_reservation],
         "status": "INDEPENDENT_HISTORICAL_HYBRID_COMPARISON",
         "developmentArticles": len(dev), "validationArticles": len(validation),
+        "developmentFeatureExtraction": extraction_coverage(dev, out / "development"),
+        "validationFeatureExtraction": extraction_coverage(validation, out / "validation"),
         "developmentFeatureQuality": feature_quality(train_rows, len(dev)),
         "validationFeatureQuality": feature_quality(validation_rows, len(validation)),
         "historicalResearchOnly": True, "promotionAllowed": False,
@@ -115,9 +126,9 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
             "Only extracted targets are scored; feature coverage is reported separately.",
             "Validation outcomes never enter training in this comparison.",
         ],
-        "development": evaluate(train_rows),
-        "validation": evaluate(train_rows, targets=validation_rows),
-        "learningCurve": learning_curve(train_rows, validation_rows),
+        "development": development_result,
+        "validation": validation_result,
+        "learningCurve": curve_result,
     }
     _sealed(out / "report.json", report)
     return {**{k: v for k, v in report.items() if k not in {"development", "validation"}},

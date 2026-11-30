@@ -77,11 +77,11 @@ def test_unsupported_entity_and_unearned_certainty_are_rejected() -> None:
         )
 
 
-def test_local_chat_completions_provider_uses_evidence_and_status() -> None:
+def test_remote_chat_completions_provider_uses_evidence_and_status() -> None:
     event = example_event()
 
     def handler(request: httpx.Request) -> httpx.Response:
-        assert str(request.url) == "http://127.0.0.1:11434/v1/chat/completions"
+        assert str(request.url) == "https://example.org/v1/chat/completions"
         payload = json.loads(request.content)
         message = json.loads(payload["messages"][2]["content"])
         assert message["status"] == "UNVERIFIED"
@@ -95,7 +95,7 @@ def test_local_chat_completions_provider_uses_evidence_and_status() -> None:
         )
 
     provider = OpenAICompatibleProvider(
-        base_url="http://127.0.0.1:11434/v1",
+        base_url="https://example.org/v1",
         api_key="local-placeholder",
         model="local-mock",
         client=httpx.Client(transport=httpx.MockTransport(handler)),
@@ -183,3 +183,27 @@ def test_schema_migrates_legacy_impacts(tmp_path: Path) -> None:
     with sqlite3.connect(db) as conn:
         fields = [item[1] for item in conn.execute("PRAGMA table_info(market_impacts)")]
     assert "entities_json" in fields
+
+
+@pytest.mark.parametrize("endpoint", [
+    "http://127.0.0.1:11434/v1", "https://localhost:11434/v1",
+    "https://127.0.0.2/v1", "https://[::1]/v1", "https://127.1/v1",
+    "https://2130706433/v1", "https://ollama.local/v1", "https://192.168.1.5/v1",
+])
+def test_local_openai_compatible_endpoint_cannot_bypass_coordinator(endpoint):
+    from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
+
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        raise AssertionError("Direct inference is forbidden")
+
+    provider = OpenAICompatibleProvider(
+        base_url=endpoint, api_key="local-placeholder",
+        model="gemma4:e2b",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(LocalInferenceFailure, match="COMPATIBLE_ENDPOINT_UNSUPPORTED"):
+        provider.analyze(example_event())
+    assert not calls

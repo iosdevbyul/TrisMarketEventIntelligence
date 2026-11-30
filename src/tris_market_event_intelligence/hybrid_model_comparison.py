@@ -4,6 +4,10 @@ from __future__ import annotations
 import math
 from collections import Counter
 
+from tris_market_event_intelligence.compute_coordination import (
+    FIT_ROW_EPOCH_SECONDS,
+    check_learning_budget,
+)
 from tris_market_event_intelligence.hybrid_direction_model import LABELS, features
 
 
@@ -12,6 +16,9 @@ def fit_softmax(training: list[dict], target: dict, label: str) -> dict:
     if len({r["articleId"] for r in training}) < 20 or len({r[label] for r in training}) < 2:
         return {"prediction": "UNCERTAIN", "probabilities": None,
                 "trainingRows": len(training)}
+    # Reject a fit whose estimated cost cannot fit before the release margin.
+    # Continue to check during the fit: the estimate is not a hard runtime bound.
+    check_learning_budget(max(1.0, len(training) * 100 * FIT_ROW_EPOCH_SECONDS))
     vectors = [features(r) for r in training]
     vocabulary = sorted({(k, v) for vector in vectors for k, v in vector.items()})
     indices = {key: i + 1 for i, key in enumerate(vocabulary)}
@@ -33,8 +40,13 @@ def fit_softmax(training: list[dict], target: dict, label: str) -> dict:
         return [v / sum(exp) for v in exp]
 
     for _ in range(100):
+        check_learning_budget()
         gradient = [[0.0] * size for _ in LABELS]
-        for row, active, weight in zip(training, encoded, sample_weights, strict=True):
+        for index, (row, active, weight) in enumerate(
+            zip(training, encoded, sample_weights, strict=True),
+        ):
+            if index % 64 == 0:
+                check_learning_budget()
             probs = probability(active)
             for j, direction in enumerate(LABELS):
                 error = (probs[j] - (row[label] == direction)) * weight / total
@@ -43,6 +55,7 @@ def fit_softmax(training: list[dict], target: dict, label: str) -> dict:
         for j in range(len(LABELS)):
             for i in range(size):
                 weights[j][i] -= 0.2 * (gradient[j][i] + (0.05 * weights[j][i] if i else 0))
+    check_learning_budget()
     probabilities = dict(zip(LABELS, probability(encode(features(target))), strict=True))
     return {"prediction": max(LABELS, key=lambda key: probabilities[key]),
             "probabilities": probabilities, "trainingRows": len(training)}

@@ -45,6 +45,19 @@ CREATE TABLE IF NOT EXISTS automatic_forecast_commitments (
     CHECK(external_timestamp_authenticated=0),
   PRIMARY KEY(article_id,body_sha256,model,impact_index,horizon_sessions)
 );
+CREATE TABLE IF NOT EXISTS automatic_forecast_provenance (
+  forecast_sha256 TEXT PRIMARY KEY,
+  provenance_json TEXT NOT NULL,
+  provenance_sha256 TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS no_forecast_provenance_update
+BEFORE UPDATE ON automatic_forecast_provenance BEGIN
+  SELECT RAISE(ABORT, 'FORECAST_PROVENANCE_IMMUTABLE');
+END;
+CREATE TRIGGER IF NOT EXISTS no_forecast_provenance_delete
+BEFORE DELETE ON automatic_forecast_provenance BEGIN
+  SELECT RAISE(ABORT, 'FORECAST_PROVENANCE_IMMUTABLE');
+END;
 CREATE TRIGGER IF NOT EXISTS no_forecast_commitment_update
 BEFORE UPDATE ON automatic_forecast_commitments BEGIN
   SELECT RAISE(ABORT, 'FORECAST_PRECOMMITMENT_IMMUTABLE');
@@ -176,6 +189,15 @@ def record_new_analysis(
                  data["benchmark"], data["mappingVerifiedAt"], CUTOFF,
                  status, digest, prior),
             )
+            if analysis.get("inferenceProvenance"):
+                provenance = _canonical({
+                    "forecastSha256": digest,
+                    "requests": analysis["inferenceProvenance"],
+                })
+                db.execute(
+                    "INSERT INTO automatic_forecast_provenance VALUES (?,?,?)",
+                    (digest, provenance, hashlib.sha256(provenance.encode()).hexdigest()),
+                )
             counts[status] = counts.get(status, 0) + 1
     return counts
 
@@ -217,7 +239,24 @@ def verify_chain(db: sqlite3.Connection) -> dict:
                 or row["external_timestamp_authenticated"] != 0):
             raise ValueError("FORECAST_COMMITMENT_CONTENT_HASH_MISMATCH")
         previous = digest
+    # Older databases and commitments need not have provenance. Never backfill them.
+    provenance_count = 0
+    if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='automatic_forecast_provenance'"
+    ).fetchone():
+        for item in db.execute("SELECT * FROM automatic_forecast_provenance"):
+            text = item["provenance_json"]
+            envelope = json.loads(text)
+            if (hashlib.sha256(text.encode()).hexdigest() != item["provenance_sha256"]
+                    or envelope.get("forecastSha256") != item["forecast_sha256"]
+                    or not db.execute(
+                        "SELECT 1 FROM automatic_forecast_commitments WHERE forecast_sha256=?",
+                        (item["forecast_sha256"],),
+                    ).fetchone()):
+                raise ValueError("FORECAST_PROVENANCE_HASH_MISMATCH")
+            provenance_count += 1
     return {
+        **({"provenanceRecords": provenance_count} if provenance_count else {}),
         "integrity": "LOCAL_HASH_CHAIN_VALID",
         "records": len(rows), "chainHeadSha256": previous,
         "independentTimestampAuthority": False,

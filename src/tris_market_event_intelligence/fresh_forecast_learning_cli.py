@@ -13,6 +13,7 @@ import httpx
 
 from tris_market_event_intelligence.experience_memory import digest
 from tris_market_event_intelligence.learning_rule_generator import generate_rules
+from tris_market_event_intelligence.local_ai_adapter import capture_inference, local_chat
 from tris_market_event_intelligence.market_outcome_validation_cli import ZONES, _direction, _prices
 from tris_market_event_intelligence.rule_critic import critique_and_revise
 from tris_market_event_intelligence.self_reflection import (
@@ -127,7 +128,7 @@ def metrics(rows: list[dict]) -> dict:
 
 def reflect(client: httpx.Client, model: str, row: dict, record: dict) -> dict:
     passages = record["identity"]["packet"]["sourcePassages"]
-    response = client.post("http://127.0.0.1:11434/api/chat", json={
+    result = local_chat(client, {
         "model": model, "stream": False, "think": False, "format": reflection_schema(passages),
         "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 1024},
         "messages": [
@@ -140,8 +141,6 @@ def reflect(client: httpx.Client, model: str, row: dict, record: dict) -> dict:
             }, ensure_ascii=False)},
         ],
     })
-    response.raise_for_status()
-    result = response.json()
     if result.get("done_reason") == "length":
         raise ValueError("Truncated reflection")
     reflection = validate_reflection(
@@ -187,9 +186,14 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
                 if attempted >= args.limit:
                     continue
                 attempted += 1
+                with capture_inference(
+                    "forecast-reflection", [row["forecastId"], row["impactIndex"], args.model],
+                ) as provenance:
+                    reflection = reflect(client, args.model, row, by_id[row["forecastId"]])
                 experience = {
                     "id": key, "outcome": row,
-                    "reflection": reflect(client, args.model, row, by_id[row["forecastId"]]),
+                    "reflection": reflection,
+                    **({"inferenceProvenance": provenance} if provenance else {}),
                     "historicalResearchOnly": True, "trainingEligible": False,
                     "promotionAllowed": False,
                 }

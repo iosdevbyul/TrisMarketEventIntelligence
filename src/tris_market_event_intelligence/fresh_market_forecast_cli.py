@@ -22,6 +22,7 @@ from tris_market_event_intelligence.gemma_original_article_batch_cli import (
     evidence_passages,
     verified_articles,
 )
+from tris_market_event_intelligence.local_ai_adapter import capture_inference, local_chat
 from tris_market_event_intelligence.market_outcome_validation_cli import _mappings
 from tris_market_event_intelligence.meaning_first_resolution import substantive
 from tris_market_event_intelligence.semantic_market_targets import block_equity
@@ -121,7 +122,7 @@ def infer(client: httpx.Client, model: str, packet: dict) -> list[dict]:
     }
     error = ""
     for attempt in range(2):
-        response = client.post("http://127.0.0.1:11434/api/chat", json={
+        result = local_chat(client, {
             "model": model, "stream": False, "think": False, "format": schema,
             "options": {"temperature": 0, "seed": 20261127 + attempt,
                         "num_ctx": 8192, "num_predict": 1536},
@@ -132,8 +133,6 @@ def infer(client: httpx.Client, model: str, packet: dict) -> list[dict]:
                 }, ensure_ascii=False)},
             ],
         })
-        response.raise_for_status()
-        result = response.json()
         try:
             if result.get("done_reason") == "length":
                 raise ValueError("Truncated forecast")
@@ -189,10 +188,15 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
                     raise ValueError("Forecast cache integrity failure")
             else:
                 attempted += 1
-                forecasts = infer(client, args.model, packet)
+                with capture_inference(
+                    "fresh-forecast", [article["articleId"], article["bodySha256"], args.model],
+                ) as provenance:
+                    forecasts = infer(client, args.model, packet)
                 record = {"id": key, "identity": identity, "forecasts": forecasts,
                           "generatedAt": datetime.now(UTC).isoformat(),
                           "forecastSealedBeforeOutcomes": False, "historicalResearchOnly": True}
+                if provenance:
+                    record["inferenceProvenance"] = provenance
                 record["recordSha256"] = digest(record)
                 with path.open("x", encoding="utf-8") as stream:
                     json.dump(record, stream, ensure_ascii=False, indent=2)

@@ -28,7 +28,10 @@ class ExperienceMemory:
                 payload TEXT NOT NULL)"""
             )
 
-    def record(self, row: dict, report: dict, reflection: dict) -> str:
+    def record(
+        self, row: dict, report: dict, reflection: dict, *,
+        provenance: list[dict] | None = None,
+    ) -> str:
         if (
             report.get("schemaVersion") != "committed_forecast_daily_price_evaluation_v1"
             or report.get("commitmentChainVerifiedLocally") is not True
@@ -42,6 +45,7 @@ class ExperienceMemory:
             "outcome": row,
             "reportSha256": digest(report),
             "reflection": reflection,
+            **({"inferenceProvenance": provenance} if provenance else {}),
             "causalStatus": "UNVERIFIED",
             "trainingEligible": False,
             "promotionAllowed": False,
