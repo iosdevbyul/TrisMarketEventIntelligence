@@ -215,8 +215,10 @@ def test_runtime_rejects_local_compatible_aliases(endpoint):
 
     cfg = LLMSettings(kind="openai-compatible", model_id="remote-model",
                       endpoint=endpoint, api_key="private")
-    with httpx.Client(transport=httpx.MockTransport(forbidden)) as client:
-        with pytest.raises(LocalInferenceFailure, match="COMPATIBLE_ENDPOINT_UNSUPPORTED"):
-            ConfiguredLLMProvider(cfg, client=client).generate_json(
-                system="system", user="article", schema=None,
-            )
+    with (
+        httpx.Client(transport=httpx.MockTransport(forbidden)) as client,
+        pytest.raises(LocalInferenceFailure, match="COMPATIBLE_ENDPOINT_UNSUPPORTED"),
+    ):
+        ConfiguredLLMProvider(cfg, client=client).generate_json(
+            system="system", user="article", schema=None,
+        )
