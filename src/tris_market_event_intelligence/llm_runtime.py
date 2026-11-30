@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure, local_chat
+from tris_market_event_intelligence.remote_ai_endpoint import require_remote_https
 
 ProviderKind = Literal["ollama", "openai-compatible"]
 _MODEL = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}$")
@@ -219,9 +220,8 @@ class ConfiguredLLMProvider:
                     self.client, payload, execution_timeout_seconds=cfg.timeout_seconds,
                 )
             else:
-                if urlsplit(cfg.endpoint).hostname in {"127.0.0.1", "localhost", "::1"}:
-                    raise LocalInferenceFailure("LOCAL_AI_COMPATIBLE_ENDPOINT_UNSUPPORTED", uncertain=False)
-                response = session.post(endpoint, json=payload, headers=headers)
+                require_remote_https(cfg.endpoint)
+                response = session.post(endpoint, json=payload, headers=headers, follow_redirects=False)
                 response.raise_for_status()
                 result = response.json()
             if cfg.kind == "ollama":

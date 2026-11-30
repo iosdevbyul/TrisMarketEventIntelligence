@@ -1,6 +1,7 @@
 """Protocol-v2 local inference adapter; no direct HTTP inference or automatic replay."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
@@ -34,6 +35,7 @@ APPROVED_MODEL_DIGESTS = {
 }
 APPROVED_OLLAMA_VERSION = "0.32.15"
 DEFAULT_EXECUTION_TIMEOUT = 300.0
+_UNSCOPED_STAGE = hashlib.sha256(b"legacy-unscoped-v1").hexdigest()
 _CAPTURE: ContextVar[list[dict[str, Any]] | None] = ContextVar("inference_provenance", default=None)
 _STAGE: ContextVar[str | None] = ContextVar("inference_stage", default=None)
 
@@ -47,7 +49,7 @@ def capture_inference(
     token = _CAPTURE.set(records)
     stage_hash = (hashlib.sha256(json.dumps([stage, identity], sort_keys=True).encode()).hexdigest()
                   if stage is not None else None)
-    stage_token = _STAGE.set(stage_hash)
+    stage_token = _STAGE.set(stage_hash if stage is not None else _STAGE.get())
     try:
         yield records
     finally:
@@ -89,6 +91,35 @@ class LocalInferenceFailure(RuntimeError):
         self.code = code
         self.uncertain = uncertain
         super().__init__(code)
+
+
+@contextmanager
+def receipt_transaction(directory: Path) -> Iterator[None]:
+    """Serialize receipt bookkeeping only, never the coordinator queue or inference."""
+    with (directory / ".receipt.lock").open("a", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def check_pending_scope(directory: Path, stage: str) -> None:
+    """Unscoped work cannot safely be attributed to a different analysis."""
+    pending = list(directory.glob("*.pending"))
+    if not pending:
+        return
+    if stage == _UNSCOPED_STAGE or (directory / ("stage-" + _UNSCOPED_STAGE + ".pending")).exists():
+        raise LocalInferenceFailure("LOCAL_AI_PENDING_RECONCILIATION", uncertain=True)
+    # Pre-upgrade receipts without a stage are ambiguous. Never assume they
+    # refer to a different operation. Also fail closed on incomplete pairs.
+    stage_payloads = {
+        path.read_text(encoding="utf-8").strip()
+        for path in pending if path.name.startswith("stage-")
+    }
+    payloads = {path.stem for path in pending if not path.name.startswith("stage-")}
+    if payloads != stage_payloads:
+        raise LocalInferenceFailure("LOCAL_AI_PENDING_RECONCILIATION", uncertain=True)
 
 
 class LocalAIAdapter:
@@ -186,28 +217,32 @@ class LocalAIAdapter:
         fingerprint = hashlib.sha256(
             json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
         ).hexdigest()
-        receipts = [directory / (fingerprint + ".pending")]
-        stage = _STAGE.get()
-        if stage is not None:
-            receipts.append(directory / ("stage-" + stage + ".pending"))
+        stage = _STAGE.get() or _UNSCOPED_STAGE
+        receipts = [
+            directory / (fingerprint + ".pending"),
+            directory / ("stage-" + stage + ".pending"),
+        ]
         created: list[Path] = []
-        try:
-            for receipt in receipts:
-                fd = os.open(receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                created.append(receipt)
-                with os.fdopen(fd, "w") as stream:
-                    stream.write(fingerprint + "\n")
-                    stream.flush()
-                    os.fsync(stream.fileno())
-        except FileExistsError as exc:
-            for receipt in created:
-                receipt.unlink()
-            raise LocalInferenceFailure("LOCAL_AI_PENDING_RECONCILIATION", uncertain=True) from exc
+        with receipt_transaction(directory):
+            check_pending_scope(directory, stage)
+            try:
+                for receipt in receipts:
+                    fd = os.open(receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    created.append(receipt)
+                    with os.fdopen(fd, "w") as stream:
+                        stream.write(fingerprint + "\\n")
+                        stream.flush()
+                        os.fsync(stream.fileno())
+            except FileExistsError as exc:
+                for receipt in created:
+                    receipt.unlink()
+                raise LocalInferenceFailure("LOCAL_AI_PENDING_RECONCILIATION", uncertain=True) from exc
         try:
             result = dispatch()
         except (InvalidRequest, QueueFull, QueueExpired, ModelIdentityRejected):
-            for receipt in created:
-                receipt.unlink()
+            with receipt_transaction(directory):
+                for receipt in created:
+                    receipt.unlink()
             raise
         # Other exceptions and process termination preserve the pending receipt.
         # Durable metadata-only evidence, keyed by the actual coordinator request ID.
@@ -222,8 +257,9 @@ class LocalAIAdapter:
                       ensure_ascii=False, allow_nan=False)
             stream.flush()
             os.fsync(stream.fileno())
-        for receipt in created:
-            receipt.unlink()
+        with receipt_transaction(directory):
+            for receipt in created:
+                receipt.unlink()
         return result
 
     def chat(

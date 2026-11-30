@@ -110,7 +110,7 @@ def test_error_and_persistent_receipt(tmp_path, error, code, uncertain):
     assert first.value.uncertain is uncertain
     assert len(fake.calls) == 1
     receipts = list(tmp_path.glob("*.pending"))
-    assert len(receipts) == int(uncertain)
+    assert len(receipts) == 2 * int(uncertain)
     next_fake = FakeCoordinator()
     next_adapter = LocalAIAdapter(next_fake, pending_dir=tmp_path)
     if uncertain:
@@ -179,7 +179,7 @@ def test_postdispatch_wrong_identity_is_not_accepted(tmp_path):
 
     with pytest.raises(LocalInferenceFailure, match="MODEL_IDENTITY_UNVERIFIED"):
         local_chat(LocalAIAdapter(WrongIdentity(), pending_dir=tmp_path), payload())
-    assert len(list(tmp_path.glob("*.pending"))) == 1
+    assert len(list(tmp_path.glob("*.pending"))) == 2
     assert not list((tmp_path / "provenance").glob("*.json"))
 
 
@@ -188,3 +188,54 @@ def test_unsupported_timeout_is_rejected_before_dispatch():
     with pytest.raises(LocalInferenceFailure, match="EXECUTION_LIMIT_UNSUPPORTED"):
         local_chat(LocalAIAdapter(fake), payload(), execution_timeout_seconds=301)
     assert not fake.calls
+
+
+def test_unscoped_unknown_blocks_changed_payload_and_scoped_requests(tmp_path):
+    first = FakeCoordinator(error=ExecutionTimedOut("deadline"))
+    with pytest.raises(LocalInferenceFailure, match="EXECUTION_TIMEOUT"):
+        local_chat(LocalAIAdapter(first, pending_dir=tmp_path), payload())
+    other = FakeCoordinator()
+    adapter = LocalAIAdapter(other, pending_dir=tmp_path)
+    changed = {**payload(), "messages": [{"role": "user", "content": "changed"}]}
+    with pytest.raises(LocalInferenceFailure, match="PENDING_RECONCILIATION"):
+        local_chat(adapter, changed)
+    with capture_inference("article", 42), pytest.raises(
+        LocalInferenceFailure, match="PENDING_RECONCILIATION",
+    ):
+        local_chat(adapter, changed)
+    assert not other.calls
+
+
+def test_legacy_payload_only_receipt_blocks_unknown_identity(tmp_path):
+    (tmp_path / ("a" * 64 + ".pending")).write_text("a" * 64 + "\\n")
+    fake = FakeCoordinator()
+    with capture_inference("article", 42), pytest.raises(
+        LocalInferenceFailure, match="PENDING_RECONCILIATION",
+    ):
+        local_chat(LocalAIAdapter(fake, pending_dir=tmp_path), payload())
+    assert not fake.calls
+
+
+def test_scoped_pending_does_not_block_distinct_scoped_stage(tmp_path):
+    first = FakeCoordinator(error=ExecutionTimedOut("deadline"))
+    with capture_inference("article", 1), pytest.raises(LocalInferenceFailure):
+        local_chat(LocalAIAdapter(first, pending_dir=tmp_path), payload())
+    other = FakeCoordinator()
+    changed = {**payload(), "messages": [{"role": "user", "content": "different article"}]}
+    with capture_inference("article", 2):
+        local_chat(LocalAIAdapter(other, pending_dir=tmp_path), changed)
+    assert len(other.calls) == 1
+    assert len(list(tmp_path.glob("*.pending"))) == 2
+
+
+def test_nested_capture_keeps_outer_stage_guard(tmp_path):
+    first = FakeCoordinator(error=ExecutionTimedOut("deadline"))
+    with capture_inference("article", 1), capture_inference(), pytest.raises(LocalInferenceFailure):
+        local_chat(LocalAIAdapter(first, pending_dir=tmp_path), payload())
+    changed = {**payload(), "options": {"seed": 99}}
+    other = FakeCoordinator()
+    with capture_inference("article", 1), pytest.raises(
+        LocalInferenceFailure, match="PENDING_RECONCILIATION",
+    ):
+        local_chat(LocalAIAdapter(other, pending_dir=tmp_path), changed)
+    assert not other.calls

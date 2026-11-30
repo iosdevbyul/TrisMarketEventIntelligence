@@ -56,8 +56,11 @@ Request metadata-only receipts are create-only under
 New core research JSON includes scoped inferenceProvenance; automatic forecasts
 have a separate immutable provenance table linked to the existing commitment
 hash. Prior records without identity remain unverified, never backfilled.
-A stage hash protects core multi-request analyses against changed-payload replay;
-generic legacy routes still have the original exact-request receipt guard.
+A stage hash protects core multi-request analyses against changed-payload replay.
+Unscoped legacy requests use a shared conservative fallback stage, not a
+payload-only guard. Ambiguous pre-upgrade receipts block new inference until
+manual reconciliation; an unresolved unscoped request blocks scoped work too.
+Distinct scoped stages can still enter the shared queue concurrently.
 The receipts are conservative, not an exactly-once guarantee. No automatic
 clearance or recovery is implemented.
 
@@ -114,3 +117,19 @@ on the scored population; partial extraction is not a full-cohort result.
 Existing valid checkpoints are reused, and new checkpoints identify the repair
 policy. This is a bounded response-contract change, not a measured improvement
 in model quality. No production data or old prediction is rewritten.
+
+
+### Final integration hardening
+
+Explicit remote HTTPS providers are retained, but both compatible-provider
+paths reject local hostnames, loopback aliases, non-public literal IP addresses,
+credentials and redirects. This URL guard is not a network firewall and does
+not attest DNS resolution or defend against DNS rebinding. Native Ollama
+inference always goes through the coordinator.
+
+Receipt bookkeeping uses a short POSIX file lock, released before inference
+and queue waiting. Legacy unscoped work is conservatively mutually exclusive
+with other pending work; distinct scoped requests may still queue separately.
+Incomplete receipt pairs and old payload-only receipts fail closed. No receipt
+is automatically deleted on uncertain outcomes. Existing completed outputs
+and the generation contracts remain unchanged.
