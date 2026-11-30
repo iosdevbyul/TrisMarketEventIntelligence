@@ -40,7 +40,10 @@ Use the exact source evidence ID. Do not infer realized returns or predict price
 Do not invent a relevant instrument. Return JSON only."""
 
 
-def extract(client: httpx.Client, model: str, packet: dict) -> list[dict]:
+def extract(
+    client: httpx.Client, model: str, packet: dict, *, guidance: str = "",
+) -> list[dict]:
+    system = SYSTEM + ("\nResearch-only extraction checklist:\n" + guidance if guidance else "")
     options = {i["id"]: i for i in packet["instruments"]}
     evidence = {p["id"]: p["text"] for p in packet["sourcePassages"]}
     properties = {
@@ -57,7 +60,7 @@ def extract(client: httpx.Client, model: str, packet: dict) -> list[dict]:
     }
     # Preserve the original request; only the bounded repair contract changes.
     try:
-        answer = _ask(client, model, SYSTEM, packet, schema, strict_json=True)
+        answer = _ask(client, model, system, packet, schema, strict_json=True)
         return validate_features(answer, options, evidence, properties)
     except (FeatureValidationError, CompletedResponseError, json.JSONDecodeError) as exc:
         error = str(exc).split(":")[0] if not isinstance(exc, json.JSONDecodeError) else "INVALID_JSON"
@@ -81,7 +84,7 @@ def extract(client: httpx.Client, model: str, packet: dict) -> list[dict]:
     try:
         answer = _ask(
             client, model,
-            SYSTEM + "\\nReturn featuresByInstrument keyed by exact instrument ID. "
+            system + "\\nReturn featuresByInstrument keyed by exact instrument ID. "
             "Use at most three distinct keys; omit irrelevant instruments. "
             "Do not put instrument_id inside a feature object.",
             prompt, repair_schema, strict_json=True,
