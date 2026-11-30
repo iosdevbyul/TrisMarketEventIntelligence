@@ -12,15 +12,15 @@ from tris_market_event_intelligence.experience_memory import digest
 from tris_market_event_intelligence.historical_experience_abc_v2_cli import _sealed
 from tris_market_event_intelligence.hybrid_direction_model import FIELDS
 from tris_market_event_intelligence.hybrid_market_research_cli import MODELS, SYSTEM, evaluate
-from tris_market_event_intelligence.local_ai_adapter import (
-    APPROVED_OLLAMA_VERSION,
-    approved_digest,
-)
 from tris_market_event_intelligence.independent_hybrid_validation_cli import (
     check_exposed,
     freeze_training,
     selection_coverage,
     split_check,
+)
+from tris_market_event_intelligence.local_ai_adapter import (
+    APPROVED_OLLAMA_VERSION,
+    approved_digest,
 )
 
 
