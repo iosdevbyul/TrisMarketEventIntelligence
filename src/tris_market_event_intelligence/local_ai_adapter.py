@@ -230,7 +230,7 @@ class LocalAIAdapter:
                     fd = os.open(receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                     created.append(receipt)
                     with os.fdopen(fd, "w") as stream:
-                        stream.write(fingerprint + "\\n")
+                        stream.write(fingerprint + "\n")
                         stream.flush()
                         os.fsync(stream.fileno())
             except FileExistsError as exc:

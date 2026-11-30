@@ -207,7 +207,7 @@ def test_unscoped_unknown_blocks_changed_payload_and_scoped_requests(tmp_path):
 
 
 def test_legacy_payload_only_receipt_blocks_unknown_identity(tmp_path):
-    (tmp_path / ("a" * 64 + ".pending")).write_text("a" * 64 + "\\n")
+    (tmp_path / ("a" * 64 + ".pending")).write_text("a" * 64 + "\n")
     fake = FakeCoordinator()
     with capture_inference("article", 42), pytest.raises(
         LocalInferenceFailure, match="PENDING_RECONCILIATION",
