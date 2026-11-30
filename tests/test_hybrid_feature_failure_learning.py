@@ -1,4 +1,5 @@
 """Failure learning must never condition source audit on realized prices."""
+from datetime import UTC, datetime
 from unittest.mock import Mock
 
 import pytest
@@ -70,7 +71,7 @@ def test_reflection_cannot_cite_correct_or_other_instrument_prediction():
 def test_candidate_requires_distinct_support_and_blocks_exposed_articles():
     identity, feature = fixture()
     issues = learning.validate_issues({"issues": [issue()]}, learning.source_packet(identity, [feature]))
-    base = {"status": "REVIEWED", "articleId": 1, "bodySha256": "body", "issues": issues,
+    base = {"status": "REVIEWED", "articleId": 1, "bodySha256": "body", "publishedAt": identity["packet"]["publishedAt"], "issues": issues,
             "observations": [observation()], "hypotheses": [hypothesis()]}
     one = learning.learn_policy([base, base], "report", "cohort")
     assert one["status"] == "NO_SUPPORTED_CANDIDATE"
@@ -79,7 +80,8 @@ def test_candidate_requires_distinct_support_and_blocks_exposed_articles():
     assert policy["candidates"][0]["action"] == "channel"
     with pytest.raises(ValueError, match="Exposed"):
         learning.candidate_guidance(policy, identity)
-    new = {**identity, "articleId": 3, "bodySha256": "new"}
+    new = {**identity, "articleId": 3, "bodySha256": "new",
+           "packet": {**identity["packet"], "publishedAt": datetime(2025, 2, 1, tzinfo=UTC).isoformat()}}
     assert learning.candidate_guidance(policy, new) == learning.ACTIONS["channel"]
 
 
@@ -92,7 +94,7 @@ def test_review_separates_source_and_outcomes_and_reuses_checkpoints(tmp_path, m
     first = learning.review_case(Mock(), "gemma4:e2b", case, tmp_path)
     assert first["status"] == "REVIEWED"
     assert "observations" not in call.call_args_list[0].args[3]
-    assert call.call_args_list[1].args[3]["observations"] == case["observations"]
+    assert call.call_args_list[1].args[3]["observations"] == learning.compact_observations(case["observations"])
     assert learning.review_case(Mock(), "gemma4:e2b", case, tmp_path) == first
     assert call.call_count == 2
 
@@ -106,3 +108,55 @@ def test_uncertain_dispatch_is_not_recorded_as_semantic_failure(tmp_path, monkey
     with pytest.raises(LocalInferenceFailure):
         learning.review_case(Mock(), "gemma4:e2b", case, tmp_path)
     assert not (tmp_path / (digest(identity) + ".source-review.json")).exists()
+
+
+def test_candidate_hook_applies_only_sealed_static_guidance(tmp_path, monkeypatch):
+    identity, feature = fixture()
+    issues = learning.validate_issues({"issues": [issue()]}, learning.source_packet(identity, [feature]))
+    base = {
+        "status": "REVIEWED", "articleId": 1, "bodySha256": "body",
+        "publishedAt": identity["packet"]["publishedAt"], "issues": issues,
+        "observations": [observation(exitDay="2025-01-03")], "hypotheses": [hypothesis()],
+    }
+    policy = learning.learn_policy([base, {**base, "articleId": 2, "bodySha256": "other"}],
+                                   "report", "cohort")
+    path = tmp_path / "candidate-policy.json"
+    sealed = _sealed(path, policy)
+    new = {**identity, "articleId": 3, "bodySha256": "new",
+           "packet": {**identity["packet"], "publishedAt": "2025-02-01T12:00:00+00:00"}}
+    extract = Mock(return_value=[feature])
+    monkeypatch.setattr(learning, "extract", extract)
+    result = learning.extract_candidate(Mock(), "gemma4:e2b", new, path)
+    assert result["candidatePolicySha256"] == sealed["recordSha256"]
+    assert extract.call_args.kwargs["guidance"] == learning.ACTIONS["channel"]
+    assert "stockReturn" not in extract.call_args.args[2]
+    assert "previousFeatures" not in extract.call_args.args[2]
+    early = {**new, "packet": {**new["packet"], "publishedAt": "2025-01-04T12:00:00+00:00"}}
+    with pytest.raises(ValueError, match="matured"):
+        learning.extract_candidate(Mock(), "gemma4:e2b", early, path)
+    assert extract.call_count == 1
+
+
+def test_observations_bind_prediction_to_exact_feature_and_market_outcome(tmp_path):
+    identity, feature = fixture()
+    artifact = _sealed(tmp_path / "feature.json", {"identity": identity, "features": [feature]})
+    row = {
+        **{k: feature[k] for k in learning.FIELDS},
+        "forecastId": digest({"article": digest(identity), "index": 0}),
+        "forecastSha256": artifact["recordSha256"],
+        "articleId": identity["articleId"], "bodySha256": identity["bodySha256"],
+        "publishedAt": identity["packet"]["publishedAt"],
+        "horizonSessions": 1, "label": "actualDirection", "model": "NAIVE_BAYES",
+        "market": "XNYS", "symbol": "AAA", "prediction": "UP", "actualDirection": "DOWN",
+        "probabilities": {"UP": .6, "DOWN": .3, "NEUTRAL": .1},
+        "stockReturn": -.02, "benchmarkReturn": -.01, "excessReturn": -.01,
+        "entryDay": "2024-12-31", "exitDay": "2025-01-02",
+    }
+    rows = learning.bind_observations(identity, artifact, [row])
+    assert rows[0]["actual"] == "DOWN"
+    assert rows[0]["correct"] is False
+    assert rows[0]["stockReturn"] == -.02
+    with pytest.raises(ValueError, match="provenance"):
+        learning.bind_observations(identity, artifact, [{**row, "forecastSha256": "wrong"}])
+    with pytest.raises(ValueError, match="provenance"):
+        learning.bind_observations(identity, artifact, [row, row])

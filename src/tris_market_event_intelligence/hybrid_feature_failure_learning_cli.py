@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import Counter, defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -17,7 +17,7 @@ from tris_market_event_intelligence.historical_experience_abc_v2_cli import (
     _sealed,
 )
 from tris_market_event_intelligence.hybrid_direction_model import FIELDS
-from tris_market_event_intelligence.hybrid_market_research_cli import MODELS
+from tris_market_event_intelligence.hybrid_market_research_cli import MODELS, extract
 from tris_market_event_intelligence.local_ai_adapter import capture_inference
 
 LABELS = ("UP", "DOWN", "NEUTRAL")
@@ -213,6 +213,7 @@ def bind_observations(identity: dict, artifact: dict, predictions: list[dict]) -
             "stockReturn": row["stockReturn"], "benchmarkReturn": row["benchmarkReturn"],
             "excessReturn": row["excessReturn"], "entryDay": row["entryDay"], "exitDay": row["exitDay"],
             "forecastId": row["forecastId"], "featureSha256": artifact["recordSha256"],
+            "probabilities": row["probabilities"],
         })
     return result
 
@@ -241,7 +242,7 @@ def learn_policy(cases: list[dict], source_report: str, cohort_sha: str) -> dict
             if issue and wrong[h["observation_id"]]["model"] != "TRAINING_PRIOR":
                 supported[issue["field"]].add(aid)
     candidates = []
-    for field in ACTIONS:
+    for field, guidance in ACTIONS.items():
         # An omitted target has no original prediction, so count it separately.
         support = supported[field] | omissions[field]
         if len(support) >= 2:
@@ -249,12 +250,15 @@ def learn_policy(cases: list[dict], source_report: str, cohort_sha: str) -> dict
                 "action": field, "errorHypothesisArticleIds": sorted(supported[field]),
                 "omissionHypothesisArticleIds": sorted(omissions[field]),
                 "correctPredictionControlArticleIds": sorted(controls[field]),
-                "guidance": ACTIONS[field],
+                "guidance": guidance,
             })
     return {
         "policy": POLICY, "sourceReportSha256": source_report, "sourceCohortSha256": cohort_sha,
         "sourceArticleIds": sorted(c["articleId"] for c in cases),
         "sourceBodyHashes": sorted(c["bodySha256"] for c in cases),
+        "latestSourcePublication": max((c["publishedAt"] for c in cases), default=None),
+        "latestObservedExitDay": max((r["exitDay"] for c in cases for r in c["observations"]
+                                      if r.get("exitDay")), default=None),
         "candidates": candidates, "minimumDistinctArticleSupport": 2,
         "status": "CANDIDATE_ONLY" if candidates else "NO_SUPPORTED_CANDIDATE",
         "historicalResearchOnly": True, "promotionAllowed": False,
@@ -271,6 +275,13 @@ def candidate_guidance(policy: dict, identity: dict) -> str:
     if (identity["articleId"] in policy["sourceArticleIds"]
             or identity["bodySha256"] in policy["sourceBodyHashes"]):
         raise ValueError("Exposed article cannot test learned policy")
+    published = datetime.fromisoformat(identity["packet"]["publishedAt"])
+    cutoff = datetime.fromisoformat(policy["latestSourcePublication"])
+    if published.utcoffset() is None or cutoff.utcoffset() is None or published <= cutoff:
+        raise ValueError("Candidate research requires a later publication")
+    exit_day = policy["latestObservedExitDay"]
+    if exit_day and published.astimezone(UTC).date() < date.fromisoformat(exit_day) + timedelta(days=2):
+        raise ValueError("Candidate research requires matured source outcomes")
     actions = []
     for item in policy["candidates"]:
         action = item["action"]
@@ -282,6 +293,34 @@ def candidate_guidance(policy: dict, identity: dict) -> str:
     if not actions:
         raise ValueError("No supported candidate guidance")
     return "\n".join(ACTIONS[a] for a in ACTIONS if a in actions)
+
+
+def extract_candidate(
+    client: httpx.Client, model: str, identity: dict, policy_path: Path,
+) -> dict:
+    """Explicit research-only hook; attach the sealed policy identity to the result."""
+    policy = read_sealed(policy_path)
+    guidance = candidate_guidance(policy, identity)
+    packet = source_packet(identity, [])
+    packet = {k: v for k, v in packet.items() if k not in {
+        "previousFeatures", "allowedFeatureValues",
+    }}
+    with capture_inference(
+        "hybrid-candidate-extraction", [digest(identity), policy["recordSha256"], model],
+    ) as provenance:
+        features = extract(client, model, packet, guidance=guidance)
+    return {
+        "identity": identity, "features": features,
+        "candidatePolicySha256": policy["recordSha256"],
+        "inferenceProvenance": provenance, "historicalResearchOnly": True,
+        "promotionAllowed": False, "generatedAt": datetime.now(UTC).isoformat(),
+    }
+
+
+def compact_observations(observations: list[dict]) -> list[dict]:
+    fields = ("observationId", "instrumentId", "horizon", "label", "model",
+              "predicted", "actual", "correct", "stockReturn", "benchmarkReturn", "excessReturn")
+    return [{k: r[k] for k in fields if k in r} for r in observations]
 
 
 def review_case(client: httpx.Client, model: str, case: dict, out: Path) -> dict:
@@ -324,7 +363,7 @@ def review_case(client: httpx.Client, model: str, case: dict, out: Path) -> dict
                 hypotheses = validate_hypotheses(_ask(
                     client, model, REFLECTION_SYSTEM,
                     {"sourceReview": source["issues"], "article": packet,
-                     "observations": observations},
+                     "observations": compact_observations(observations)},
                     schema_array("hypotheses", reflection_properties(observations, source["issues"])),
                     strict_json=True,
                 ), observations, source["issues"])
@@ -376,6 +415,7 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
             if failure["identity"] != identity:
                 raise ValueError("Failed feature identity mismatch")
             missing.append({"articleId": identity["articleId"], "bodySha256": identity["bodySha256"],
+                            "publishedAt": identity["packet"]["publishedAt"],
                             "status": "FEATURE_FAILURE", "observations": [],
                             "issues": [], "hypotheses": []})
             continue

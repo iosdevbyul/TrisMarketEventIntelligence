@@ -18,7 +18,10 @@ To run, use hybrid_feature_failure_learning_cli --run <independent-hybrid-valida
 --output-dir <hybrid-feature-failure-learning-v1> --model gemma4:e2b.
 The full report contains original prediction observations, source issues and
 hypotheses, and candidate-policy.json contains bounded research-only guidance.
-The candidate_guidance helper and opt-in extract guidance parameter provide the
-source-only extraction hook. A later fresh-cohort experiment must pin the policy
+The extract_candidate helper reads a sealed candidate policy, rejects overlapping
+article IDs/body hashes and publications before the latest source outcome matures,
+then applies only static guidance to a source-only packet. It returns the policy
+hash and new inference provenance. Historical chronological eligibility is not
+proof that the policy existed on that earlier date. A later fresh-cohort experiment must pin the policy
 hash, exclude all exposed cohorts and compare unchanged and guided extraction.
 No new independent validation or predictive improvement is claimed by this PR.
