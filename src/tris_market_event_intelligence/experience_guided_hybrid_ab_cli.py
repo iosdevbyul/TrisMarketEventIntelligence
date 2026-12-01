@@ -15,7 +15,10 @@ from tris_market_event_intelligence.autonomous_market_experience_cli import coho
 from tris_market_event_intelligence.compute_coordination import learning_reservation
 from tris_market_event_intelligence.experience_memory import digest
 from tris_market_event_intelligence.fresh_forecast_learning_cli import load_forecasts
-from tris_market_event_intelligence.historical_experience_abc_v2_cli import _sealed, load_experiences
+from tris_market_event_intelligence.historical_experience_abc_v2_cli import (
+    _sealed,
+    load_experiences,
+)
 from tris_market_event_intelligence.hybrid_direction_model import FIELDS, LABELS
 from tris_market_event_intelligence.hybrid_feature_failure_learning_cli import (
     candidate_guidance,
@@ -276,7 +279,7 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
     # Reuse every exclusion actually pinned by the previous independent test, not
     # just a hardcoded subset. Never include reviewed articles in the training pool.
     exclusions = list(dict.fromkeys([
-        *( (root / item["path"]).resolve() for item in old_plan["config"]["exclusions"]),
+        *((root / item["path"]).resolve() for item in old_plan["config"]["exclusions"]),
         prior, review_dir, *(p.resolve() for p in args.exclude_run),
     ]))
     protected = [*exclusions, completed, mapping, forecasts, experiences]
