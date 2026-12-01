@@ -15,6 +15,7 @@ from tris_market_event_intelligence.autonomous_market_experience_cli import coho
 from tris_market_event_intelligence.compute_coordination import learning_reservation
 from tris_market_event_intelligence.experience_memory import digest
 from tris_market_event_intelligence.fresh_forecast_learning_cli import load_forecasts
+from tris_market_event_intelligence.fresh_market_forecast_cli import BASE
 from tris_market_event_intelligence.historical_experience_abc_v2_cli import (
     _sealed,
     load_experiences,
@@ -48,14 +49,53 @@ from tris_market_event_intelligence.local_ai_adapter import (
     approved_digest,
     capture_inference,
 )
+from tris_market_event_intelligence.market_outcome_validation_cli import _mappings
+from tris_market_event_intelligence.market_price_recovery_cli import _observations
 from tris_market_event_intelligence.prediction_failure_analysis_cli import _matrix
 
-POLICY = "experience-guided-matched-hybrid-ab-v1"
+POLICY = "experience-guided-matched-hybrid-ab-v2"
 PRIMARY = "1d:actualDirection:LOGISTIC_REGRESSION"
 
 
 def sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def evaluation_snapshot(path: Path, mappings: Path) -> str:
+    """Admit a separate, self-contained recent quote snapshot; never stitch prices."""
+    manifest_path = path.with_name(path.name + ".manifest.json")
+    if path.is_symlink() or manifest_path.is_symlink():
+        raise ValueError("Non-symlink evaluation snapshot required")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if (manifest.get("schemaVersion") != "market_price_collection_v1"
+            or manifest.get("provider") != "Yahoo Finance via yfinance"
+            or manifest.get("adjustment") != "yfinance history(auto_adjust=True) Close"
+            or manifest.get("pointInTimeArchive") is not False
+            or manifest.get("includesResearchUniverse") is not True
+            or manifest.get("outputSha256") != sha(path)
+            or manifest.get("mappingsSha256") != sha(mappings)):
+        raise ValueError("Evaluation price manifest or source mismatch")
+    start = date.fromisoformat(manifest["periodStartInclusive"])
+    end = date.fromisoformat(manifest["periodEndExclusive"])
+    retrieved = datetime.fromisoformat(manifest["retrievedAt"])
+    if (retrieved.utcoffset() is None or not start < end
+            or end > retrieved.astimezone(UTC).date() or end > datetime.now(UTC).date()):
+        raise ValueError("Invalid completed-date evaluation interval")
+    expected = {s for item in _mappings(mappings).values()
+                for s in (item["symbol"], item["benchmark"])}
+    expected.update(s for _, symbol, benchmark, _ in BASE.values() for s in (symbol, benchmark))
+    observed = _observations(path)
+    if (set(manifest["requestedSymbols"]) != expected
+            or set(observed) | set(manifest["missingSymbols"]) != expected
+            or set(observed) & set(manifest["missingSymbols"])
+            or sum(len(rows) for rows in observed.values()) != manifest["priceRows"]
+            or not observed):
+        raise ValueError("Evaluation price coverage manifest mismatch")
+    if any(not start <= date.fromisoformat(r["date"]) < end
+           or r["source"] != "Yahoo Finance via yfinance; daily auto_adjust=True"
+           for rows in observed.values() for r in rows):
+        raise ValueError("Evaluation price row outside declared source or interval")
+    return sha(manifest_path)
 
 
 def load_policy(review_dir: Path, prior: Path, model: str) -> tuple[dict, dict, dict]:
@@ -282,7 +322,9 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
         *((root / item["path"]).resolve() for item in old_plan["config"]["exclusions"]),
         prior, review_dir, *(p.resolve() for p in args.exclude_run),
     ]))
-    protected = [*exclusions, completed, mapping, forecasts, experiences]
+    evaluation_prices = args.evaluation_prices.resolve() if args.evaluation_prices else prices
+    protected = [*exclusions, completed, mapping, forecasts, experiences,
+                 evaluation_prices, evaluation_prices.with_name(evaluation_prices.name + ".manifest.json")]
     if args.output_dir.is_symlink() or out == root or any(
         out.is_relative_to(p) or p.is_relative_to(out) for p in protected
     ):
@@ -290,6 +332,8 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
     price_hash = sha(prices)
     if price_hash != old_plan["config"]["pricesSha256"] or sha(mappings) != old_plan["config"]["mappingsSha256"]:
         raise ValueError("Price or mapping snapshot changed; separate data extension protocol required")
+    eval_manifest_sha = evaluation_snapshot(evaluation_prices, mappings) if args.evaluation_prices else None
+    eval_price_hash = sha(evaluation_prices)
     dev = read_sealed(development / "cohort.json")["identities"]
     dev_report, records = completed_development(completed, dev, price_hash, args.model)
     if dev_report["recordSha256"] != old_plan["config"]["developmentReportSha256"]:
@@ -310,7 +354,8 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
     config = {
         "evaluationPolicy": POLICY, "primaryComparison": PRIMARY, "model": args.model,
         "modelDigest": approved_digest(args.model), "ollamaVersion": APPROVED_OLLAMA_VERSION,
-        "limit": args.limit, "pricesSha256": price_hash, "mappingsSha256": sha(mappings),
+        "limit": args.limit, "pricesSha256": eval_price_hash, "mappingsSha256": sha(mappings),
+        "developmentPricesSha256": price_hash, "evaluationPriceManifestSha256": eval_manifest_sha,
         "candidatePolicySha256": policy["recordSha256"], "reviewReportSha256": review["recordSha256"],
         "developmentReportSha256": dev_report["recordSha256"],
         "developmentFeatureDigest": digest([r["recordSha256"] for r in records]),
@@ -328,9 +373,11 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
             raise ValueError("Experiment inputs changed; use a new output")
         targets = manifest["identities"]
     else:
+        diagnostics = {}
         targets = cohort(argparse.Namespace(
-            db=root / "news.sqlite3", mappings=mappings, prices=prices, exclude_run=exclusions,
+            db=root / "news.sqlite3", mappings=mappings, prices=evaluation_prices, exclude_run=exclusions,
             model=args.model, limit=args.limit, published_after=cutoff,
+            scan_all_articles=True, coverage_diagnostics=diagnostics,
         ), originals, memories)
         split_check(dev, targets)
         check_exposed(targets, exposed)
@@ -338,7 +385,8 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
             candidate_guidance(policy, identity)
             if published(identity) <= cutoff:
                 raise ValueError("Candidate publication cutoff violation")
-        manifest = _sealed(manifest_path, {"config": config, "identities": targets})
+        manifest = _sealed(manifest_path, {"config": config, "identities": targets,
+                                           "selectionDiagnostics": diagnostics})
     split_check(dev, targets)
     check_exposed(targets, exposed)
     for identity in targets:
@@ -352,6 +400,9 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
         "guidance": [c["guidance"] for c in policy["candidates"]],
         "cohortSha256": manifest["recordSha256"], "primaryComparison": PRIMARY,
         "historicalResearchOnly": True, "promotionAllowed": False,
+        "developmentPricesSha256": price_hash, "evaluationPricesSha256": eval_price_hash,
+        "evaluationPriceManifestSha256": eval_manifest_sha,
+        "selectionDiagnostics": manifest["selectionDiagnostics"],
     }
     print(json.dumps({"event": "AB_COHORT_FROZEN", **preflight}, ensure_ascii=False), flush=True)
     if not targets or args.preflight:
@@ -367,7 +418,12 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
     # Seal both source-only arms before attaching their outcomes.
     for arm in ("A", "B"):
         seal_arm(client, args.model, targets, out / arm, policy, manifest["recordSha256"], arm)
-    rows = {arm: materialize_rows(targets, out / arm, prices, args.model, client) for arm in ("A", "B")}
+    if sha(prices) != price_hash or sha(evaluation_prices) != eval_price_hash:
+        raise ValueError("Price source changed during extraction")
+    rows = {arm: materialize_rows(targets, out / arm, evaluation_prices, args.model, client)
+            for arm in ("A", "B")}
+    if any(r["pricesSha256"] != eval_price_hash for arm_rows in rows.values() for r in arm_rows):
+        raise ValueError("Evaluation rows do not match frozen price snapshot")
     evaluations = {}
     reservations = []
     for arm in ("A", "B"):
@@ -406,6 +462,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--review-run", type=Path, required=True)
+    parser.add_argument("--evaluation-prices", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--model", default="gemma4:e2b")
     parser.add_argument("--limit", type=int, default=30)

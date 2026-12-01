@@ -191,7 +191,7 @@ def ask_gemma(client: httpx.Client, model: str, request: dict, *, recovery: bool
     raise AnswerError(last_error)
 
 
-def verified_articles(db_path: Path, limit: int) -> tuple[list[dict], dict]:
+def verified_articles(db_path: Path, limit: int | None) -> tuple[list[dict], dict]:
     if not db_path.is_file() or db_path.is_symlink():
         raise ValueError("Existing non-symlink source DB required")
     uri = db_path.resolve().as_uri() + "?mode=ro"
@@ -223,9 +223,10 @@ def verified_articles(db_path: Path, limit: int) -> tuple[list[dict], dict]:
             "body": body,
             "bodySha256": digest,
         })
-    return articles[:limit], {
+    selected = articles if limit is None else articles[:limit]
+    return selected, {
         "completeRows": len(rows), "validCompleteRows": len(articles),
-        "invalidRowsExcluded": invalid, "selected": min(limit, len(articles)),
+        "invalidRowsExcluded": invalid, "selected": len(selected),
     }
 
 

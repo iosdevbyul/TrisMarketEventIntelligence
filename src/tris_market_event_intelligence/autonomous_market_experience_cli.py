@@ -98,7 +98,20 @@ def covered_instruments(packet: dict, calendars: dict[str, list[date]]) -> list[
 
 
 def cohort(args: argparse.Namespace, originals: list[dict], memories: list[dict]) -> list[dict]:
-    articles, _ = verified_articles(args.db, 10000)
+    scan_all = getattr(args, "scan_all_articles", False)
+    articles, source_coverage = verified_articles(args.db, None if scan_all else 10000)
+    dated = dated_articles(articles)
+    diagnostics = getattr(args, "coverage_diagnostics", None)
+    if diagnostics is None:
+        diagnostics = {}
+    diagnostics.update(source_coverage)
+    diagnostics.update({
+        "scanAllArticles": scan_all, "validDatedArticles": len(dated),
+        "latestValidPublication": dated[-1]["publishedAt"] if dated else None,
+        "afterPublicationCutoff": 0, "excludedIdentity": 0, "noSubstantivePassages": 0,
+        "noFullPriceWindow": 0, "storyOverlap": 0, "selectedArticles": 0,
+        "selectionStoppedAtLimit": False,
+    })
     mappings = _mappings(args.mappings)
     calendars: dict[str, list[date]] = {}
     for bar in _prices(args.prices):
@@ -107,6 +120,9 @@ def cohort(args: argparse.Namespace, originals: list[dict], memories: list[dict]
         days.sort()
         if len(set(days)) != len(days):
             raise ValueError("Duplicate price date")
+    diagnostics["priceSymbols"] = len(calendars)
+    diagnostics["latestPriceDay"] = max((days[-1] for days in calendars.values()), default=date.min).isoformat() if calendars else None
+    diagnostics["priceLastDayBySymbol"] = {s: days[-1].isoformat() for s, days in sorted(calendars.items())}
     ids = {r["identity"]["articleId"] for r in originals}
     ids.update(x["outcome"]["articleId"] for x in memories)
     hashes = {r["identity"]["bodySha256"] for r in originals}
@@ -117,19 +133,23 @@ def cohort(args: argparse.Namespace, originals: list[dict], memories: list[dict]
             hashes.add(identity["bodySha256"])
     selected = []
     with closing(sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        for article in dated_articles(articles):
+        for article in dated:
             if len(selected) >= args.limit:
+                diagnostics["selectionStoppedAtLimit"] = True
                 break
             published_after = getattr(args, "published_after", None)
             if published_after is not None and _date(article["publishedAt"]) <= published_after:
                 continue
+            diagnostics["afterPublicationCutoff"] += 1
             key, body_hash = article["articleId"], article["bodySha256"]
             if key in ids or body_hash in hashes:
+                diagnostics["excludedIdentity"] += 1
                 continue
             passages = [
                 p for p in evidence_passages(article["body"]) if substantive(p["text"])
             ]
             if not passages:
+                diagnostics["noSubstantivePassages"] += 1
                 continue
             packet = {
                 "title": article["title"], "publishedAt": article["publishedAt"],
@@ -137,7 +157,11 @@ def cohort(args: argparse.Namespace, originals: list[dict], memories: list[dict]
                 "bodyTruncated": len(article["body"]) > 12000,
             }
             packet["instruments"] = covered_instruments(packet, calendars)
-            if not packet["instruments"] or story_overlap(db, key, sorted(ids)):
+            if not packet["instruments"]:
+                diagnostics["noFullPriceWindow"] += 1
+                continue
+            if story_overlap(db, key, sorted(ids)):
+                diagnostics["storyOverlap"] += 1
                 continue
             selected.append({
                 "articleId": key, "bodySha256": body_hash, "model": args.model,
@@ -145,6 +169,7 @@ def cohort(args: argparse.Namespace, originals: list[dict], memories: list[dict]
             })
             ids.add(key)
             hashes.add(body_hash)
+    diagnostics["selectedArticles"] = len(selected)
     return selected
 
 

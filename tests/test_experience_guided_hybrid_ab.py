@@ -1,4 +1,5 @@
 """Matched A/B research must preserve identity, labels and training populations."""
+import json
 from datetime import UTC, datetime
 from unittest.mock import Mock
 
@@ -124,3 +125,67 @@ def test_real_model_fits_hold_training_fixed_and_prior_invariant():
     for model in MODELS:
         assert result[f"1d:actualDirection:{model}"]["matchedCount"] == 1
     assert result["1d:actualDirection:TRAINING_PRIOR"]["accuracyDelta"] == 0
+
+
+def test_separate_price_snapshot_is_source_bound(tmp_path, monkeypatch):
+    mappings = tmp_path / "mappings.csv"
+    mappings.write_text("reviewed mapping")
+    monkeypatch.setattr(ab, "_mappings", lambda path: {"Issuer": {"symbol": "ABC", "benchmark": "SPY"}})
+    prices = tmp_path / "evaluation.csv"
+    expected = {s for _, symbol, benchmark, _ in ab.BASE.values() for s in (symbol, benchmark)} | {"ABC"}
+    prices.write_text("symbol,date,adjusted_close,source\n"
+                      "ABC,2025-01-21,100,Yahoo Finance via yfinance; daily auto_adjust=True\n")
+    manifest_path = prices.with_name(prices.name + ".manifest.json")
+    manifest = {
+        "schemaVersion": "market_price_collection_v1", "provider": "Yahoo Finance via yfinance",
+        "adjustment": "yfinance history(auto_adjust=True) Close", "pointInTimeArchive": False,
+        "includesResearchUniverse": True, "outputSha256": ab.sha(prices),
+        "mappingsSha256": ab.sha(mappings), "requestedSymbols": sorted(expected),
+        "missingSymbols": sorted(expected - {"ABC"}), "priceRows": 1,
+        "periodStartInclusive": "2025-01-15", "periodEndExclusive": "2025-02-01",
+        "retrievedAt": "2025-02-01T12:00:00+00:00",
+    }
+    manifest_path.write_text(json.dumps(manifest))
+    assert ab.evaluation_snapshot(prices, mappings) == ab.sha(manifest_path)
+    prices.write_text(prices.read_text().replace("100", "101"))
+    with pytest.raises(ValueError, match="manifest or source"):
+        ab.evaluation_snapshot(prices, mappings)
+    manifest["outputSha256"] = ab.sha(prices)
+    manifest["missingSymbols"] = []
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="coverage"):
+        ab.evaluation_snapshot(prices, mappings)
+
+
+def test_later_cohort_scans_all_verified_articles_and_reports_price_gap(tmp_path, monkeypatch):
+    import argparse
+    import sqlite3
+
+    from tris_market_event_intelligence import autonomous_market_experience_cli as autonomous
+
+    db = tmp_path / "news.sqlite3"
+    with sqlite3.connect(db):
+        pass
+    early = {"articleId": 1, "bodySha256": "early", "title": "Early", "body": "Early",
+             "publishedAt": "2025-01-01T00:00:00+00:00", "detectedAt": "2025-01-02T00:00:00+00:00"}
+    late = {**early, "articleId": 10001, "bodySha256": "late",
+            "publishedAt": "2025-02-01T00:00:00+00:00", "detectedAt": "2025-02-02T00:00:00+00:00"}
+    fetch = Mock(return_value=([early, late], {"selected": 2, "validCompleteRows": 2}))
+    monkeypatch.setattr(autonomous, "verified_articles", fetch)
+    monkeypatch.setattr(autonomous, "_mappings", lambda path: {})
+    monkeypatch.setattr(autonomous, "_prices", lambda path: [])
+    monkeypatch.setattr(autonomous, "evidence_passages", lambda body: [{"id": "E1", "text": "source"}])
+    monkeypatch.setattr(autonomous, "substantive", lambda text: True)
+    monkeypatch.setattr(autonomous, "universe", lambda article, mappings: [
+        {"market": "XNYS", "symbol": "ABC", "benchmark": "SPY"},
+    ])
+    diagnostics = {}
+    args = argparse.Namespace(db=db, mappings=tmp_path, prices=tmp_path, exclude_run=[],
+                              model="gemma4:e2b", limit=30, scan_all_articles=True,
+                              published_after=datetime(2025, 1, 20, tzinfo=UTC),
+                              coverage_diagnostics=diagnostics)
+    assert autonomous.cohort(args, [], []) == []
+    fetch.assert_called_once_with(db, None)
+    assert diagnostics["afterPublicationCutoff"] == 1
+    assert diagnostics["noFullPriceWindow"] == 1
+    assert diagnostics["latestValidPublication"] == late["publishedAt"]
