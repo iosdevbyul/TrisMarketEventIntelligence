@@ -119,7 +119,7 @@ def test_research_screen_does_not_count_repeated_article_as_independent():
 def test_reconstructed_rows_reject_missing_prediction_or_changed_outcome():
     from tris_market_event_intelligence.hybrid_market_research_cli import evaluate
 
-    target = row()
+    target = {k: v for k, v in row().items() if k not in {"label", "model", "trainingArticles"}}
     predictions = evaluate([], targets=[target])["predictions"]
     attr.verify_rows([target], predictions)
     with pytest.raises(ValueError, match="population"):
@@ -127,3 +127,151 @@ def test_reconstructed_rows_reject_missing_prediction_or_changed_outcome():
     altered = [{**r, "stockReturn": .03} for r in predictions]
     with pytest.raises(ValueError, match="source/outcome"):
         attr.verify_rows([target], altered)
+
+
+def test_actual_report_reconstruction_and_read_only_replay(tmp_path, monkeypatch):
+    """Exercise the CLI with sealed fixture artifacts and real price/model arithmetic."""
+    import argparse
+    import csv
+    import json
+    from contextlib import contextmanager
+
+    from tris_market_event_intelligence.autonomous_market_experience_cli import read_sealed
+    from tris_market_event_intelligence.experience_guided_hybrid_ab_cli import BASE
+    from tris_market_event_intelligence.experience_memory import digest
+    from tris_market_event_intelligence.historical_experience_abc_v2_cli import _sealed
+    from tris_market_event_intelligence.hybrid_market_research_cli import evaluate, extraction_coverage
+
+    model = "gemma4:e2b"
+    root = tmp_path
+    mapping = root / "semantic-market-resolution-v2"
+    mapping.mkdir()
+    mappings = mapping / "reviewed-alias-mappings.csv"
+    mappings.write_text("target,market,symbol,benchmark,verified_at\n"
+                        "Issuer A,XNYS,ABC,SPY,2025-01-01T00:00:00+00:00\n"
+                        "Issuer B,XNYS,DEF,SPY,2025-01-01T00:00:00+00:00\n")
+    prices = mapping / "expanded-adjusted-daily.csv"
+    eval_prices = root / "evaluation.csv"
+
+    def write_prices(path, days):
+        with path.open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["symbol", "date", "adjusted_close", "source"])
+            for symbol, change in (("ABC", 1), ("DEF", -1), ("SPY", 0)):
+                for i, day in enumerate(days):
+                    writer.writerow([symbol, f"2025-01-{day:02d}", 100 + i * change,
+                                     "Yahoo Finance via yfinance; daily auto_adjust=True"])
+
+    write_prices(prices, [3, 7, 8, 9, 10, 13])
+    write_prices(eval_prices, [17, 21, 22, 23, 24, 27])
+    symbols = {"ABC", "DEF", "SPY"} | {
+        s for _, symbol, benchmark, _ in BASE.values() for s in (symbol, benchmark)
+    }
+    eval_manifest = eval_prices.with_name(eval_prices.name + ".manifest.json")
+    eval_manifest.write_text(json.dumps({
+        "schemaVersion": "market_price_collection_v1", "provider": "Yahoo Finance via yfinance",
+        "adjustment": "yfinance history(auto_adjust=True) Close", "pointInTimeArchive": False,
+        "includesResearchUniverse": True, "outputSha256": attr.sha(eval_prices),
+        "mappingsSha256": attr.sha(mappings), "requestedSymbols": sorted(symbols),
+        "missingSymbols": sorted(symbols - {"ABC", "DEF", "SPY"}), "priceRows": 18,
+        "periodStartInclusive": "2025-01-15", "periodEndExclusive": "2025-02-01",
+        "retrievedAt": "2025-02-01T12:00:00+00:00",
+    }))
+    provenance = [{"model": model, "model_digest": attr.approved_digest(model),
+                   "ollama_version": attr.APPROVED_OLLAMA_VERSION, "request_id": "fixture"}]
+
+    def identity(i, day, symbol):
+        return {
+            "articleId": i, "bodySha256": str(i), "model": model, "version": 1,
+            "packet": {
+                "title": "Economic article", "publishedAt": f"2025-01-{day:02d}T12:00:00+00:00",
+                "sourcePassages": [{"id": "E1", "text": "Economic facts."}],
+                "instruments": [{"id": "M1", "name": "Issuer", "market": "XNYS",
+                                 "symbol": symbol, "benchmark": "SPY", "mappingKind": "DIRECT_EQUITY"}],
+            },
+        }
+
+    def artifact(directory, item, pressure, **extra):
+        return _sealed(directory / (digest(item) + ".features.json"), {
+            "identity": item, "generatedAt": "2025-02-01T12:00:00+00:00",
+            "repairPolicy": "keyed-instrument-v1", "inferenceProvenance": provenance,
+            "features": [{**{f: allowed[0] for f, allowed in FIELDS.items()},
+                          "economicPressure": pressure, "instrument": item["packet"]["instruments"][0],
+                          "evidenceQuote": "Economic facts."}], **extra,
+        })
+
+    dev = [identity(i, 6, "ABC" if i % 2 else "DEF") for i in range(1, 21)]
+    dev_dir = root / "autonomous-market-experience-v2"
+    dev_dir.mkdir()
+    _sealed(dev_dir / "cohort.json", {"identities": dev})
+    completed = root / "hybrid-compute-lease-validation-v1"
+    completed.mkdir()
+    feature_policy = digest({"system": attr.SYSTEM, "fields": FIELDS})
+    _sealed(completed / "cohort.json", {
+        "identities": dev, "pricesSha256": attr.sha(prices),
+        "model": model, "featurePolicy": feature_policy,
+    })
+    records = [artifact(completed, item, "POSITIVE" if item["articleId"] % 2 else "NEGATIVE")
+               for item in dev]
+    dev_report = _sealed(completed / "report.json", {
+        "status": "DEVELOPMENT_WALK_FORWARD_ONLY", "articles": 20, "trainingPerformed": True,
+        "featureExtraction": {"failedArticles": 0}, "promotionAllowed": False, "featureRows": 20,
+        "predictions": [{"forecastSha256": r["recordSha256"]} for r in records],
+    })
+    source = root / "ab"
+    source.mkdir()
+    target = identity(100, 20, "ABC")
+    guidance = "Assess pressure for the particular instrument, not generic sentiment."
+    manifest = _sealed(source / "cohort.json", {
+        "identities": [target], "config": {
+            "evaluationPolicy": attr.AB_POLICY, "model": model,
+            "modelDigest": attr.approved_digest(model), "ollamaVersion": attr.APPROVED_OLLAMA_VERSION,
+            "featurePolicy": feature_policy, "candidatePolicySha256": "candidate",
+            "developmentPricesSha256": attr.sha(prices), "mappingsSha256": attr.sha(mappings),
+            "pricesSha256": attr.sha(eval_prices),
+            "evaluationPriceManifestSha256": attr.sha(eval_manifest),
+            "developmentReportSha256": dev_report["recordSha256"],
+            "developmentFeatureDigest": digest([r["recordSha256"] for r in records]),
+        },
+    })
+    fixed = attr.freeze_training(
+        materialize_rows(dev, completed, prices, model, None, require_checkpoints=True),
+        attr.published(target),
+    )
+    arms, coverage = {}, {}
+    for arm, pressure in (("A", "NEGATIVE"), ("B", "POSITIVE")):
+        directory = source / arm
+        directory.mkdir()
+        artifact(directory, target, pressure, arm=arm, candidatePolicySha256="candidate",
+                 experimentBinding=digest([manifest["recordSha256"], arm,
+                                           guidance if arm == "B" else "", digest(target), model]))
+        rows = materialize_rows([target], directory, eval_prices, model, None, require_checkpoints=True)
+        arms[arm] = evaluate(fixed, targets=rows)
+        coverage[arm] = extraction_coverage([target], directory)
+    matched = attr.compare([target], arms["A"]["predictions"], arms["B"]["predictions"])
+    report = _sealed(source / "report.json", {
+        "status": "HISTORICAL_AB_COMPARISON", "promotionAllowed": False,
+        "cohortSha256": manifest["recordSha256"], "candidatePolicySha256": "candidate",
+        "primaryComparison": attr.PRIMARY, "guidance": [guidance],
+        "trainingCutoff": attr.published(target).isoformat(), "fixedTrainingDigest": digest(fixed),
+        "fixedMaturedRows": len(fixed), "fixedMaturedArticles": 20,
+        "arms": arms, "featureExtraction": coverage, "matchedComparisons": matched,
+    })
+
+    @contextmanager
+    def reservation(_workload):
+        yield "fixture-reservation"
+
+    monkeypatch.setattr(attr, "learning_reservation", reservation)
+    args = argparse.Namespace(data_dir=root, run=source, evaluation_prices=eval_prices,
+                              output_dir=root / "attribution")
+    before = {p: p.read_bytes() for p in [*source.rglob("*.json"), *completed.rglob("*.json"), prices, eval_prices]}
+    result = attr.run(args)
+    assert result["status"] == "RETROSPECTIVE_ATTRIBUTION_COMPLETE"
+    assert result["gemmaRequests"] == 0
+    assert result["compute"]["logisticFits"] == 4
+    assert result["sourceReportSha256"] == report["recordSha256"]
+    assert result["comparisons"][attr.PRIMARY]["matchedCount"] == 1
+    assert read_sealed(args.output_dir / "attribution-experience.json")["executablePolicy"] is False
+    assert attr.run(args) == result
+    assert all(p.read_bytes() == content for p, content in before.items())
