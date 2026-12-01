@@ -25,3 +25,21 @@ hash and new inference provenance. Historical chronological eligibility is not
 proof that the policy existed on that earlier date. A later fresh-cohort experiment must pin the policy
 hash, exclude all exposed cohorts and compare unchanged and guided extraction.
 No new independent validation or predictive improvement is claimed by this PR.
+
+
+## Recovery after actual v1 review
+
+The first Mac review completed only 6/30 articles: 21 invalid proposed correction
+combinations and 3 invalid observation/issue links. v2 enumerates legal triples
+and same-instrument incorrect-observation links as exact IDs, then retains the
+original local validation after decoding. One bounded repair is permitted only
+for known completed invalid responses. Unknown inference outcomes still stop.
+
+Use --previous-run <hybrid-feature-failure-learning-v1> with a new output
+directory. Input manifest, report, checkpoint bindings and successful stage
+semantics must match. Copy valid source reviews and complete reviews without
+inference; retry only failed stages. Original files remain immutable. The new
+report includes error counts, stage errors, reused counts and protocol identity.
+A partial review may report research candidates but its policy status prevents
+candidate extraction until a complete review is available. Completion is not
+proof of predictive or semantic validity.

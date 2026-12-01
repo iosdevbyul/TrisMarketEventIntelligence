@@ -89,7 +89,14 @@ def test_review_separates_source_and_outcomes_and_reuses_checkpoints(tmp_path, m
     identity, feature = fixture()
     artifact = _sealed(tmp_path / "feature.json", {"identity": identity, "features": [feature]})
     case = {"identity": identity, "artifact": artifact, "observations": [observation()]}
-    call = Mock(side_effect=[{"issues": [issue()]}, {"hypotheses": [hypothesis()]}])
+    packet = learning.source_packet(identity, [feature])
+    cid = next(k for k, v in learning.correction_options(packet).items()
+               if v == ("I1", "channel", "DEMAND"))
+    call = Mock(side_effect=[
+        {"issues": [{"correction_id": cid, "evidence_id": "E1", "reason": "Demand is explicit."}]},
+        {"hypotheses": [{"link_id": "L2", **{k: hypothesis()[k]
+                        for k in ("hypothesis", "alternative", "falsification_test")}}]},
+    ])
     monkeypatch.setattr(learning, "_ask", call)
     first = learning.review_case(Mock(), "gemma4:e2b", case, tmp_path)
     assert first["status"] == "REVIEWED"
@@ -160,3 +167,85 @@ def test_observations_bind_prediction_to_exact_feature_and_market_outcome(tmp_pa
         learning.bind_observations(identity, artifact, [{**row, "forecastSha256": "wrong"}])
     with pytest.raises(ValueError, match="provenance"):
         learning.bind_observations(identity, artifact, [row, row])
+
+
+def test_aliases_exclude_invalid_correction_triples():
+    identity, feature = fixture()
+    packet = learning.source_packet(identity, [feature])
+    _, props, options = learning.source_alias_request(packet)
+    assert ("I1", "channel", "SUPPLY") not in options.values()
+    assert ("I1", "channel", "UP") not in options.values()
+    assert ("I1", "TARGET_ADD", "") not in options.values()
+    assert ("I2", "TARGET_ADD", "") in options.values()
+    assert all(v[1] == "TARGET_ADD" for v in options.values() if v[0] == "I2")
+    for key in options:
+        result = learning.decode_source_aliases(
+            {"issues": [{"correction_id": key, "evidence_id": "E1", "reason": "Review."}]},
+            packet, props, options,
+        )
+        assert (result[0]["instrument_id"], result[0]["field"], result[0]["proposed_value"]) == options[key]
+
+
+def test_alias_links_only_wrong_observations_and_same_instrument():
+    identity, feature = fixture()
+    packet = learning.source_packet(identity, [feature])
+    issues = learning.validate_issues({"issues": [issue()]}, packet)
+    obs = [observation(), observation(observationId="O2", instrumentId="I2"),
+           observation(observationId="O3", correct=True)]
+    _, props, options = learning.reflection_alias_request(packet, obs, issues)
+    assert set(options.values()) == {("O1", "NONE"), ("O1", "I1"), ("O2", "NONE")}
+    answer = {"hypotheses": [{"link_id": "L2", **{k: hypothesis()[k]
+                               for k in ("hypothesis", "alternative", "falsification_test")}}]}
+    assert learning.decode_reflection_aliases(answer, obs, issues, props, options)[0]["issue_id"] == "I1"
+
+
+def test_completed_invalid_alias_gets_one_repair_but_unknown_outcome_escapes(monkeypatch):
+    call = Mock(side_effect=[{"bad": True}, {"issues": []}])
+    monkeypatch.setattr(learning, "_ask", call)
+
+    def decode(answer):
+        return learning.objects(answer, "issues", {})
+
+    result, error, errors = learning.ask_review(Mock(), "gemma4:e2b", "review", {},
+                                               "issues", {}, decode)
+    assert result == [] and error is None and errors == ["INVALID_ENVELOPE"]
+    assert call.call_count == 2
+    assert call.call_args_list[1].args[3]["previousValidationError"] == "INVALID_ENVELOPE"
+    call = Mock(side_effect=LocalInferenceFailure("TIMEOUT", uncertain=True))
+    monkeypatch.setattr(learning, "_ask", call)
+    with pytest.raises(LocalInferenceFailure):
+        learning.ask_review(Mock(), "gemma4:e2b", "review", {}, "issues", {}, decode)
+    assert call.call_count == 1
+
+
+@pytest.mark.parametrize("source_error,reflection_error,expected", [
+    (None, None, (True, True)),
+    (None, "INVALID_ISSUE_LINK", (True, False)),
+    ("INVALID_PROPOSED_CORRECTION", "INVALID_PROPOSED_CORRECTION", (False, False)),
+])
+def test_recovery_reuses_only_verified_successful_stages(tmp_path, source_error, reflection_error, expected):
+    identity, feature = fixture()
+    artifact = _sealed(tmp_path / "feature.json", {"identity": identity, "features": [feature]})
+    obs = [observation()]
+    case = {"identity": identity, "artifact": artifact, "observations": obs}
+    key = digest(identity)
+    binding = digest({"identity": identity, "feature": artifact["recordSha256"],
+                      "model": "gemma4:e2b", "policy": learning.POLICY})
+    packet = learning.source_packet(identity, [feature])
+    issues = [] if source_error else learning.validate_issues({"issues": [issue()]}, packet)
+    source = _sealed(tmp_path / (key + ".source-review.json"), {
+        "binding": binding, "issues": issues, "error": source_error, "priceOutcomesProvided": False,
+    })
+    review = _sealed(tmp_path / (key + ".failure-review.json"), {
+        "binding": digest([binding, source["recordSha256"], obs]),
+        "sourceReviewSha256": source["recordSha256"], "observations": obs, "issues": issues,
+        "articleId": identity["articleId"], "bodySha256": identity["bodySha256"],
+        "featureSha256": artifact["recordSha256"], "error": reflection_error,
+        "status": "REVIEW_FAILED" if reflection_error else "REVIEWED",
+        "hypotheses": [] if reflection_error else [hypothesis()],
+    })
+    reused = learning.reusable_reviews(tmp_path, case, "gemma4:e2b", {1: review})
+    assert tuple(x is not None for x in reused) == expected
+    with pytest.raises(ValueError, match="binding"):
+        learning.reusable_reviews(tmp_path, case, "gemma4:e2b", {1: {**review, "issues": []}} if issues
+                                  else {1: {**review, "articleId": 99}})
