@@ -249,3 +249,24 @@ def test_recovery_reuses_only_verified_successful_stages(tmp_path, source_error,
     with pytest.raises(ValueError, match="binding"):
         learning.reusable_reviews(tmp_path, case, "gemma4:e2b", {1: {**review, "issues": []}} if issues
                                   else {1: {**review, "articleId": 99}})
+
+
+def test_partial_or_legacy_candidate_policy_cannot_drive_extraction():
+    identity, feature = fixture()
+    issues = learning.validate_issues({"issues": [issue()]}, learning.source_packet(identity, [feature]))
+    base = {"status": "REVIEWED", "articleId": 1, "bodySha256": "body",
+            "publishedAt": identity["packet"]["publishedAt"], "issues": issues,
+            "observations": [observation()], "hypotheses": [hypothesis()]}
+    second = {**base, "articleId": 2, "bodySha256": "other"}
+    failed = {**base, "articleId": 3, "bodySha256": "failed", "status": "REVIEW_FAILED"}
+    policy = learning.learn_policy([base, second, failed], "report", "cohort")
+    assert policy["candidates"]
+    assert policy["status"] == "PARTIAL_REVIEW_ONLY"
+    new = {**identity, "articleId": 4, "bodySha256": "new",
+           "packet": {**identity["packet"], "publishedAt": "2025-02-01T12:00:00+00:00"}}
+    with pytest.raises(ValueError, match="Research-only"):
+        learning.candidate_guidance(policy, new)
+    legacy = {k: v for k, v in policy.items() if k != "reviewCoverage"}
+    legacy["status"] = "CANDIDATE_ONLY"
+    with pytest.raises(ValueError, match="Research-only"):
+        learning.candidate_guidance(legacy, new)

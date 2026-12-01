@@ -381,6 +381,7 @@ def learn_policy(cases: list[dict], source_report: str, cohort_sha: str) -> dict
                 "correctPredictionControlArticleIds": sorted(controls[field]),
                 "guidance": guidance,
             })
+    reviewed = sum(c["status"] == "REVIEWED" for c in cases)
     return {
         "policy": POLICY, "sourceReportSha256": source_report, "sourceCohortSha256": cohort_sha,
         "sourceArticleIds": sorted(c["articleId"] for c in cases),
@@ -389,7 +390,9 @@ def learn_policy(cases: list[dict], source_report: str, cohort_sha: str) -> dict
         "latestObservedExitDay": max((r["exitDay"] for c in cases for r in c["observations"]
                                       if r.get("exitDay")), default=None),
         "candidates": candidates, "minimumDistinctArticleSupport": 2,
-        "status": "CANDIDATE_ONLY" if candidates else "NO_SUPPORTED_CANDIDATE",
+        "reviewCoverage": {"reviewed": reviewed, "total": len(cases)},
+        "status": ("PARTIAL_REVIEW_ONLY" if reviewed != len(cases) else
+                   "CANDIDATE_ONLY" if candidates else "NO_SUPPORTED_CANDIDATE"),
         "historicalResearchOnly": True, "promotionAllowed": False,
         "independentlyVerified": False,
     }
@@ -397,7 +400,9 @@ def learn_policy(cases: list[dict], source_report: str, cohort_sha: str) -> dict
 
 def candidate_guidance(policy: dict, identity: dict) -> str:
     """Only fixed, outcome-free guidance may enter a NEW source-only analysis."""
-    if (policy.get("policy") != POLICY or policy.get("promotionAllowed") is not False
+    coverage = policy.get("reviewCoverage") or {}
+    if (not coverage.get("total") or coverage.get("reviewed") != coverage["total"]
+            or policy.get("policy") != POLICY or policy.get("promotionAllowed") is not False
             or policy.get("independentlyVerified") is not False
             or policy.get("status") != "CANDIDATE_ONLY"):
         raise ValueError("Research-only candidate policy required")
@@ -618,7 +623,9 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
         **config, "reviewProtocol": REVIEW_PROTOCOL, "previousReviewReportSha256": previous_report_hash,
     })
     reuse_sources = reuse_reviews = 0
-    for case, (source, review) in zip(cases, reuse, strict=True) if previous is not None else []:
+    if previous is None:
+        reuse = [(None, None)] * len(cases)
+    for case, (source, review) in zip(cases, reuse, strict=True):
         key = digest(case["identity"])
         if source is not None:
             copy_sealed(out / (key + ".source-review.json"), source)
@@ -639,11 +646,6 @@ def run(args: argparse.Namespace, client: httpx.Client) -> dict:
     all_cases = reviewed + missing
     counts = Counter(c["status"] for c in all_cases)
     policy_payload = learn_policy(all_cases, report["recordSha256"], manifest["recordSha256"])
-    policy_payload["reviewCoverage"] = {
-        "reviewed": counts["REVIEWED"], "total": len(identities),
-    }
-    if counts["REVIEWED"] != len(identities):
-        policy_payload["status"] = "PARTIAL_REVIEW_ONLY"
     policy = _sealed(out / "candidate-policy.json", policy_payload)
     observations = [r for c in all_cases for r in c["observations"]]
     result = _sealed(out / "report.json", {
