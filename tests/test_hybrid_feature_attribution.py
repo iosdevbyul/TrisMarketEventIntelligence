@@ -6,7 +6,10 @@ import pytest
 from tris_market_event_intelligence import hybrid_feature_attribution_cli as attr
 from tris_market_event_intelligence.hybrid_direction_model import FIELDS, LABELS
 from tris_market_event_intelligence.hybrid_market_research_cli import materialize_rows
-from tris_market_event_intelligence.hybrid_model_comparison import fit_softmax, fit_softmax_predictor
+from tris_market_event_intelligence.hybrid_model_comparison import (
+    fit_softmax,
+    fit_softmax_predictor,
+)
 
 
 def row(article=1, **kwargs):
@@ -140,7 +143,10 @@ def test_actual_report_reconstruction_and_read_only_replay(tmp_path, monkeypatch
     from tris_market_event_intelligence.experience_guided_hybrid_ab_cli import BASE
     from tris_market_event_intelligence.experience_memory import digest
     from tris_market_event_intelligence.historical_experience_abc_v2_cli import _sealed
-    from tris_market_event_intelligence.hybrid_market_research_cli import evaluate, extraction_coverage
+    from tris_market_event_intelligence.hybrid_market_research_cli import (
+        evaluate,
+        extraction_coverage,
+    )
 
     model = "gemma4:e2b"
     root = tmp_path
