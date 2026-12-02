@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import importlib
 import json
 from datetime import UTC, date, datetime
@@ -19,6 +20,7 @@ from tris_market_event_intelligence.market_outcome_validation_cli import _mappin
 
 def collect_prices(
     mappings_csv: Path, *, start: date, end: date, client: object,
+    extra_symbols: set[str] | None = None,
 ) -> tuple[list[dict[str, str]], dict]:
     if start >= end:
         raise ValueError("Price collection interval must have start < end (exclusive)")
@@ -28,7 +30,7 @@ def collect_prices(
     symbols = sorted({
         instrument for entry in mappings.values()
         for instrument in (entry["symbol"], entry["benchmark"])
-    })
+    } | (extra_symbols or set()))
     observations: dict[tuple[str, str], dict[str, str]] = {}
     missing: list[str] = []
     rejected: list[dict[str, str]] = []
@@ -101,6 +103,7 @@ def main() -> None:
     parser.add_argument("--start", type=date.fromisoformat, required=True)
     parser.add_argument("--end", type=date.fromisoformat, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--include-research-universe", action="store_true")
     args = parser.parse_args()
     manifest_path = args.output.with_name(args.output.name + ".manifest.json")
     if any(path.exists() or path.is_symlink() for path in (args.output, manifest_path)):
@@ -110,8 +113,17 @@ def main() -> None:
     except ImportError:
         parser.error("Optional dependency missing: python -m pip install yfinance")
     try:
+        if args.end > datetime.now(UTC).date():
+            raise ValueError("End exclusive must not include an unfinished UTC day")
+        extra_symbols = set()
+        if args.include_research_universe:
+            from tris_market_event_intelligence.fresh_market_forecast_cli import BASE
+
+            extra_symbols = {s for _, symbol, benchmark, _ in BASE.values()
+                             for s in (symbol, benchmark)}
         rows, manifest = collect_prices(
             args.mappings, start=args.start, end=args.end, client=yfinance,
+            extra_symbols=extra_symbols,
         )
         if not rows:
             parser.error("No observations available; no file created")
@@ -122,6 +134,9 @@ def main() -> None:
             )
             writer.writeheader()
             writer.writerows(rows)
+        manifest["outputSha256"] = hashlib.sha256(args.output.read_bytes()).hexdigest()
+        manifest["mappingsSha256"] = hashlib.sha256(args.mappings.read_bytes()).hexdigest()
+        manifest["includesResearchUniverse"] = args.include_research_universe
         with manifest_path.open("x", encoding="utf-8") as output:
             json.dump(manifest, output, indent=2, ensure_ascii=False)
             output.write("\n")
