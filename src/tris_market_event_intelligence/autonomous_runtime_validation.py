@@ -166,9 +166,9 @@ def compare(before: dict, after: dict, result: dict) -> dict:
     if (result["forecast"]["status"] == "NO_RECENT_ELIGIBLE_ARTICLES"
             and (new_forecasts or new_checkpoints)):
         issues.add("UNEXPECTED_EMPTY_CYCLE_WORK")
-    if result["forecast"]["status"] == "LOCAL_FORWARD_FORECASTS_SEALED":
-        if result["forecast"]["recordSha256"] not in after["forecasts"]:
-            issues.add("UNBOUND_CYCLE_FORECAST")
+    if (result["forecast"]["status"] == "LOCAL_FORWARD_FORECASTS_SEALED"
+            and result["forecast"]["recordSha256"] not in after["forecasts"]):
+        issues.add("UNBOUND_CYCLE_FORECAST")
     if result["promotionAllowed"] or result["continuousServiceActivated"]:
         issues.add("UNAUTHORIZED_ACTIVATION")
     return {
