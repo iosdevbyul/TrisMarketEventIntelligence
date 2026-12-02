@@ -507,6 +507,7 @@ def cycle(args: argparse.Namespace, state: Path, client: httpx.Client) -> dict:
     result = forward.forecast(argparse.Namespace(
         data_dir=root, output_dir=path, model=args.model, limit=args.limit,
         exclude_run=[Path(p) for p in batch["exclusions"]], evaluation_prices=None,
+        pause_after_baseline=getattr(args, "pause_after_baseline", False),
     ), client)
     if (path / "forecast.json").exists():
         plan, f = verify_run(path)
@@ -534,9 +535,12 @@ def main() -> None:
     parser.add_argument("--interval", type=int, default=900)
     parser.add_argument("--runtime-validation", action="store_true")
     parser.add_argument("--evaluation-only", action="store_true")
+    parser.add_argument("--pause-after-baseline", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.cycles <= 10 or not 1 <= args.limit <= 30 or args.interval < 300:
         parser.error("Bounded runs only: 1..10 cycles, 1..30 articles, interval >= 300 seconds")
+    if args.pause_after_baseline and (args.evaluation_only or args.cycles != 1):
+        parser.error("Controlled baseline pause requires one forecast cycle")
     root = args.data_dir.resolve()
     state = root / ENGINE
     args.exclude_run = [p.resolve() for p in args.exclude_run]
