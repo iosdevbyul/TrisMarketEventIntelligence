@@ -57,6 +57,7 @@ from tris_market_event_intelligence.hybrid_market_research_cli import (
 )
 from tris_market_event_intelligence.hybrid_model_comparison import fit_softmax_predictor
 from tris_market_event_intelligence.independent_hybrid_validation_cli import (
+    check_exposed,
     completed_development,
     freeze_training,
     published,
@@ -411,7 +412,8 @@ def forecast(args: argparse.Namespace, client: httpx.Client) -> dict:
            or aware(i["detectedAt"]) > selected_at or published(i) > aware(i["detectedAt"])
            for i in identities):
         raise ValueError("Frozen source timestamp mismatch")
-    split_check(exposed, identities)
+    split_check([], identities)
+    check_exposed(identities, exposed)
     result_path = out / "forecast.json"
     if result_path.exists():
         result = read_sealed(result_path)
