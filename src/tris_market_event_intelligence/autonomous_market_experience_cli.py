@@ -120,6 +120,9 @@ def cohort(args: argparse.Namespace, originals: list[dict], memories: list[dict]
         for article in dated_articles(articles):
             if len(selected) >= args.limit:
                 break
+            published_after = getattr(args, "published_after", None)
+            if published_after is not None and _date(article["publishedAt"]) <= published_after:
+                continue
             key, body_hash = article["articleId"], article["bodySha256"]
             if key in ids or body_hash in hashes:
                 continue
