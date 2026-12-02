@@ -219,10 +219,15 @@ def evaluate(
 
 
 def materialize_rows(
-    identities: list[dict], out: Path, prices: Path, model: str, client: httpx.Client,
+    identities: list[dict], out: Path, prices: Path, model: str, client: httpx.Client | None,
+    *, require_checkpoints: bool = False,
 ) -> list[dict]:
     """Seal source-only features before attaching historical price observations."""
-    out.mkdir(parents=True, exist_ok=True)
+    if require_checkpoints:
+        if not out.is_dir() or out.is_symlink():
+            raise ValueError("Existing feature directory required")
+    else:
+        out.mkdir(parents=True, exist_ok=True)
     records = []
     feature_lookup = {}
     for identity in identities:
@@ -243,6 +248,8 @@ def materialize_rows(
             if artifact["identity"] != identity:
                 raise ValueError("Feature checkpoint identity mismatch")
         else:
+            if require_checkpoints or client is None:
+                raise ValueError("Missing sealed feature checkpoint; inference prohibited")
             with capture_inference(
                 "hybrid-features", [identity["articleId"], identity["bodySha256"], model],
             ) as provenance:

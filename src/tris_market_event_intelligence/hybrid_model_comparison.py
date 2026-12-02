@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from collections.abc import Callable
 
 from tris_market_event_intelligence.compute_coordination import (
     FIT_ROW_EPOCH_SECONDS,
@@ -11,11 +12,13 @@ from tris_market_event_intelligence.compute_coordination import (
 from tris_market_event_intelligence.hybrid_direction_model import LABELS, features
 
 
-def fit_softmax(training: list[dict], target: dict, label: str) -> dict:
-    """Regularized multinomial logistic regression with fixed hyperparameters."""
+def fit_softmax_predictor(training: list[dict], label: str) -> Callable[[dict], dict]:
+    """Fit the unchanged regularized softmax model once for a fixed population."""
     if len({r["articleId"] for r in training}) < 20 or len({r[label] for r in training}) < 2:
-        return {"prediction": "UNCERTAIN", "probabilities": None,
-                "trainingRows": len(training)}
+        def uncertain(_target: dict) -> dict:
+            return {"prediction": "UNCERTAIN", "probabilities": None,
+                    "trainingRows": len(training)}
+        return uncertain
     # Reject a fit whose estimated cost cannot fit before the release margin.
     # Continue to check during the fit: the estimate is not a hard runtime bound.
     check_learning_budget(max(1.0, len(training) * 100 * FIT_ROW_EPOCH_SECONDS))
@@ -56,9 +59,18 @@ def fit_softmax(training: list[dict], target: dict, label: str) -> dict:
             for i in range(size):
                 weights[j][i] -= 0.2 * (gradient[j][i] + (0.05 * weights[j][i] if i else 0))
     check_learning_budget()
-    probabilities = dict(zip(LABELS, probability(encode(features(target))), strict=True))
-    return {"prediction": max(LABELS, key=lambda key: probabilities[key]),
-            "probabilities": probabilities, "trainingRows": len(training)}
+    def predict(target: dict) -> dict:
+        check_learning_budget()
+        probabilities = dict(zip(LABELS, probability(encode(features(target))), strict=True))
+        return {"prediction": max(LABELS, key=lambda key: probabilities[key]),
+                "probabilities": probabilities, "trainingRows": len(training)}
+
+    return predict
+
+
+def fit_softmax(training: list[dict], target: dict, label: str) -> dict:
+    """Regularized multinomial logistic regression with fixed hyperparameters."""
+    return fit_softmax_predictor(training, label)(target)
 
 
 def feature_quality(rows: list[dict], article_count: int) -> dict:
