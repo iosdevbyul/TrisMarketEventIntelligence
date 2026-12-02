@@ -17,6 +17,7 @@ import httpx
 
 from tris_market_event_intelligence import prospective_channel_validation_cli as forward
 from tris_market_event_intelligence.autonomous_market_experience_cli import read_sealed
+from tris_market_event_intelligence.autonomous_runtime_validation import compare, snapshot
 from tris_market_event_intelligence.experience_guided_hybrid_ab_cli import (
     PRIMARY,
     matched_metrics,
@@ -450,6 +451,7 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--cycles", type=int, default=1)
     parser.add_argument("--interval", type=int, default=900)
+    parser.add_argument("--runtime-validation", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.cycles <= 10 or not 1 <= args.limit <= 30 or args.interval < 300:
         parser.error("Bounded runs only: 1..10 cycles, 1..30 articles, interval >= 300 seconds")
@@ -476,10 +478,35 @@ def main() -> None:
             for i in range(args.cycles):
                 if i:
                     time.sleep(args.interval)
-                result = cycle(args, state, client)
-                seal(state / "cycles" / (datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f") + ".json"),
-                     result)
+                stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
+                before = snapshot(root, state) if args.runtime_validation else None
+                started = time.monotonic()
+                if before is not None:
+                    seal(state / "runtime-validation" / (stamp + "-start.json"), {
+                        "status": "CYCLE_STARTED", "before": before,
+                        "promotionAllowed": False,
+                    })
+                try:
+                    result = cycle(args, state, client)
+                    record = seal(state / "cycles" / (stamp + ".json"), result)
+                except Exception as exc:
+                    if before is not None:
+                        seal(state / "runtime-validation" / (stamp + "-failure.json"), {
+                            "status": "CYCLE_FAILED", "errorType": type(exc).__name__,
+                            "elapsedSeconds": round(time.monotonic() - started, 3),
+                            "promotionAllowed": False,
+                        })
+                    raise
                 print(json.dumps(result, ensure_ascii=False), flush=True)
+                if before is not None:
+                    audit = compare(before, snapshot(root, state), result)
+                    audit["cycleSha256"] = record["recordSha256"]
+                    audit["elapsedSeconds"] = round(time.monotonic() - started, 3)
+                    saved = seal(state / "runtime-validation" / (stamp + "-result.json"), audit)
+                    print(json.dumps({"event": "RUNTIME_VALIDATION", **saved},
+                                     ensure_ascii=False), flush=True)
+                    if audit["status"] != "RUNTIME_CHECKS_PASSED":
+                        raise ValueError("Runtime validation failed; inspect sealed report")
 
 
 if __name__ == "__main__":
