@@ -16,6 +16,7 @@ def snapshot(root: Path, state: Path) -> dict:
     forecasts = {}
     evaluations = {}
     memories = {}
+    feedback = {}
     reservations = []
     checkpoints = []
     issues = []
@@ -133,6 +134,22 @@ def snapshot(root: Path, state: Path) -> dict:
                 or memory["promotionAllowed"] is not False):
             raise ValueError("Experience evaluation mismatch")
         memories[sha] = len(memory["rows"])
+    for path in sorted((state / "feedback").glob("*/*.json")):
+        record = load(path)
+        sha = record["forecastSha256"]
+        evaluation = evaluations.get(record["evaluationSha256"])
+        horizon = record["horizonSessions"]
+        if (sha not in forecasts or path.parent.name != sha or not evaluation
+                or evaluation["forecastSha256"] != sha or horizon not in (1, 5)
+                or len(record["rows"]) != 1 or record["promotionAllowed"] is not False):
+            raise ValueError("Horizon feedback binding mismatch")
+        row = record["rows"][0]
+        key = digest([row["articleId"], row["symbol"], row["market"]])
+        if path.name != f"h{horizon}-{key}.json":
+            raise ValueError("Horizon feedback identity mismatch")
+        feedback[str(path.relative_to(root))] = horizon
+    for path in sorted((state / "feedback-prices").glob("*/attempt.json")):
+        load(path)
     for path in sorted((state / "hypotheses").glob("*.json")):
         record = load(path)
         provenance(record, "inferenceProvenance", str(path.relative_to(root)))
@@ -144,6 +161,7 @@ def snapshot(root: Path, state: Path) -> dict:
         "artifacts": artifacts, "identities": identities, "requestIds": request_ids,
         "forecasts": forecasts, "evaluations": evaluations, "memories": memories,
         "reservations": reservations, "checkpoints": checkpoints, "activeBatches": active,
+        "feedback": feedback,
         "issues": sorted(set(issues)),
     }
 
@@ -161,6 +179,7 @@ def compare(before: dict, after: dict, result: dict) -> dict:
     new_forecasts = sorted(set(after["forecasts"]) - set(before["forecasts"]))
     new_checkpoints = sorted(set(after["checkpoints"]) - set(before["checkpoints"]))
     new_memories = sorted(set(after["memories"]) - set(before["memories"]))
+    new_feedback = set(after["feedback"]) - set(before["feedback"])
     if len(new_forecasts) > 1:
         issues.add("MULTIPLE_NEW_FORECASTS")
     if (result["forecast"]["status"] == "NO_RECENT_ELIGIBLE_ARTICLES"
@@ -189,6 +208,10 @@ def compare(before: dict, after: dict, result: dict) -> dict:
         "newExperienceCohorts": len(new_memories),
         "newExperienceRows": sum(after["memories"][sha] for sha in new_memories),
         "pendingForecastCohorts": len(set(after["forecasts"]) - set(after["memories"])),
+        "newHorizonFeedbackRows": {str(h): sum(after["feedback"][p] == h for p in new_feedback)
+                                   for h in (1, 5)},
+        "totalHorizonFeedbackRows": {str(h): sum(v == h for v in after["feedback"].values())
+                                     for h in (1, 5)},
         "activeBatches": after["activeBatches"],
         "collection": result["collection"]["jobs"], "evaluation": result["evaluation"],
         "forecastStatus": result["forecast"]["status"],

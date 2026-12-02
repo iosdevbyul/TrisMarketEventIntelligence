@@ -145,7 +145,7 @@ def first_local_day(forecast: dict):
     return min(stamp.astimezone(ZoneInfo(z)).date() for z in ZONES.values())
 
 
-def experience(forecast: dict, report: dict) -> list[dict]:
+def experience(forecast: dict, report: dict, horizon: int = 1) -> list[dict]:
     """Only actual scored primary pairs; no invented causal labels."""
     features = {}
     for article in forecast["articles"]:
@@ -160,7 +160,8 @@ def experience(forecast: dict, report: dict) -> list[dict]:
     for row in report["rows"]:
         key = (row["articleId"], row["symbol"], row["market"])
         if (
-            f'{row["horizonSessions"]}d:{row["label"]}:{row["model"]}' != PRIMARY
+            f'{row["horizonSessions"]}d:{row["label"]}:{row["model"]}'
+            != f"{horizon}d:actualDirection:LOGISTIC_REGRESSION"
             or row["status"] != "SCORED"
             or row[row["label"]] not in LABELS
             or row["A"]["probabilities"] is None
@@ -316,6 +317,78 @@ def memory_path(state: Path, forecast: dict) -> Path:
     return state / "experiences" / (forecast["recordSha256"] + ".json")
 
 
+def feedback_key(row: dict) -> str:
+    return digest([row["articleId"], row["symbol"], row["market"]])
+
+
+def save_feedback(state: Path, forecast: dict, report: dict) -> dict:
+    """First scored pair per horizon is immutable; later price revisions are reported."""
+    if (report["forecastSha256"] != forecast["recordSha256"]
+            or report.get("evaluationPolicy") != "retryable-market-feedback-v2"):
+        raise ValueError("Invalid feedback report binding")
+    output = {}
+    for horizon in (1, 5):
+        new = reused = revised = 0
+        for row in experience(forecast, report, horizon):
+            path = (state / "feedback" / forecast["recordSha256"]
+                    / (f"h{horizon}-" + feedback_key(row) + ".json"))
+            if path.exists():
+                old = read(path)
+                if (old["forecastSha256"] != forecast["recordSha256"]
+                        or old["horizonSessions"] != horizon
+                        or feedback_key(old["rows"][0]) != feedback_key(row)):
+                    raise ValueError("Feedback checkpoint binding mismatch")
+                reused += 1
+                revised += int(old["rows"] != [row])
+                continue
+            seal(path, {
+                "forecastSha256": forecast["recordSha256"],
+                "evaluationSha256": report["recordSha256"],
+                "horizonSessions": horizon, "rows": [row], "promotionAllowed": False,
+            })
+            new += 1
+        output[str(horizon)] = {
+            "newRows": new, "reusedRows": reused, "revisedObservedRows": revised,
+        }
+    return output
+
+
+def feedback_memories(state: Path) -> list[dict]:
+    """Only H1 enters the existing primary hypothesis; H5 stays independently recorded."""
+    primary = [read(p) for p in sorted((state / "feedback").glob("*/h1-*.json"))]
+    covered = {m["forecastSha256"] for m in primary}
+    legacy = [read(p) for p in sorted((state / "experiences").glob("*.json"))]
+    return primary + [m for m in legacy if m["forecastSha256"] not in covered]
+
+
+def feedback_prices(root: Path, state: Path, start, today) -> tuple[Path | None, dict]:
+    """One immutable retrieval attempt per UTC hour; incomplete attempts never overwrite."""
+    hour = datetime.now(UTC).strftime("%Y%m%dT%H")
+    directory = state / "feedback-prices" / (start.isoformat() + "_" + hour)
+    prices = directory / "prices.csv"
+    manifest = prices.with_name(prices.name + ".manifest.json")
+    attempt = directory / "attempt.json"
+    if not directory.exists():
+        directory.mkdir(parents=True)
+        try:
+            result = run_module("market_price_collection_cli", [
+                "--mappings", str(root / "semantic-market-resolution-v2"
+                                  / "reviewed-alias-mappings.csv"),
+                "--start", start.isoformat(), "--end", today.isoformat(),
+                "--output", str(prices), "--include-research-universe",
+            ], 7200)
+        except (OSError, subprocess.SubprocessError) as exc:
+            result = {"exitCode": None, "errorType": type(exc).__name__}
+        seal(attempt, result)
+    if not attempt.is_file():
+        return None, {"status": "PRICE_ATTEMPT_INTERRUPTED", "retryNextUtcHour": True}
+    result = read(attempt)
+    if result["exitCode"] != 0 or not prices.is_file() or not manifest.is_file():
+        return None, {"status": "PRICE_COLLECTION_RETRY_PENDING", "retryNextUtcHour": True,
+                      "attempt": result}
+    return prices, {"status": "PRICE_SNAPSHOT_READY"}
+
+
 def evaluate(root: Path, state: Path, runs: list[Path]) -> list[dict]:
     today = datetime.now(UTC).date()
     pending = []
@@ -335,32 +408,26 @@ def evaluate(root: Path, state: Path, runs: list[Path]) -> list[dict]:
     if not pending:
         return summaries
     start = min(first_local_day(f) for _, f in pending)
-    prices = state / "prices" / (start.isoformat() + "_" + today.isoformat() + ".csv")
-    prices.parent.mkdir(parents=True, exist_ok=True)
-    manifest = prices.with_name(prices.name + ".manifest.json")
-    if not prices.exists() and not manifest.exists():
-        result = run_module("market_price_collection_cli", [
-            "--mappings", str(root / "semantic-market-resolution-v2" / "reviewed-alias-mappings.csv"),
-            "--start", start.isoformat(), "--end", today.isoformat(),
-            "--output", str(prices), "--include-research-universe",
-        ], 7200)
-        if result["exitCode"]:
-            return summaries + [{"status": "PRICE_COLLECTION_FAILED", **result}]
-    if not prices.is_file() or not manifest.is_file():
-        raise ValueError("Incomplete price snapshot; preserve and inspect before retry")
+    prices, retrieval = feedback_prices(root, state, start, today)
+    if prices is None:
+        return summaries + [{"run": p.name, **retrieval} for p, _ in pending]
     for path, forecast in pending:
         # Existing score() checks the manifest, timestamps, grid and actual closes.
         # No score is fed back to an already sealed forecast.
         result = forward.score(argparse.Namespace(
-            data_dir=root, output_dir=path, evaluation_prices=prices,
+            data_dir=root, output_dir=path, evaluation_prices=prices, feedback_v2=True,
         ))
-        report = read(path / ("evaluation-" + digest([
-            result["pricesSha256"], result["evaluationManifestSha256"],
-        ]) + ".json"))
+        report = read(forward.evaluation_path(
+            path, result["pricesSha256"], result["evaluationManifestSha256"], feedback_v2=True,
+        ))
         if report["forecastSha256"] != forecast["recordSha256"]:
             raise ValueError("Evaluation binding mismatch")
+        feedback = save_feedback(state, forecast, report)
         summaries.append({"run": path.name, "status": report["status"],
-                          "metrics": report["metrics"][PRIMARY]})
+                          "metrics": report["metrics"][PRIMARY],
+                          "horizonMetrics": {str(h): report["metrics"][
+                              f"{h}d:actualDirection:LOGISTIC_REGRESSION"] for h in (1, 5)},
+                          "feedback": feedback})
         if report["status"] == "FORWARD_EVALUATION_PENDING":
             continue
         rows = experience(forecast, report)
@@ -404,10 +471,24 @@ def cycle(args: argparse.Namespace, state: Path, client: httpx.Client) -> dict:
             active.append(path)
     if len(active) > 1 or (active and active[0] != paths[-1]):
         raise ValueError("Ambiguous unfinished batch")
-    collection = collect(root, state, args.macro_db)
+    evaluation_only = getattr(args, "evaluation_only", False)
+    collection = ({"status": "SKIPPED", "jobs": {j: "SKIPPED_EVALUATION_ONLY"
+                    for j in ("news", "sec", "economic")}} if evaluation_only
+                  else collect(root, state, args.macro_db))
     scores = evaluate(root, state, [seed, *completed])
-    memories = [read(p) for p in sorted((state / "experiences").glob("*.json"))]
-    hypothesis = propose(state, memories, args.model, client)
+    memories = feedback_memories(state)
+    if evaluation_only:
+        return {
+            "status": "MARKET_FEEDBACK_CYCLE_COMPLETE", "collection": collection,
+            "evaluation": scores, "forecast": {"status": "EVALUATION_ONLY"},
+            "experienceCohorts": len({m["forecastSha256"] for m in memories}),
+            "experienceRows": sum(len(m["rows"]) for m in memories),
+            "hypothesis": None, "batch": None,
+            "promotionAllowed": False, "continuousServiceActivated": False,
+        }
+    hypothesis = read(active[0] / "batch.json")["hypothesis"] if active else propose(
+        state, memories, args.model, client,
+    )
     if active:
         path = active[0]
         batch = read(path / "batch.json")
@@ -434,7 +515,7 @@ def cycle(args: argparse.Namespace, state: Path, client: httpx.Client) -> dict:
         raise ValueError("Original seed forecast changed")
     return {
         "status": "RESEARCH_CYCLE_COMPLETE", "collection": collection, "evaluation": scores,
-        "forecast": result, "experienceCohorts": len(memories),
+        "forecast": result, "experienceCohorts": len({m["forecastSha256"] for m in memories}),
         "experienceRows": sum(len(m["rows"]) for m in memories),
         "hypothesis": hypothesis, "batch": path.name,
         "promotionAllowed": False, "continuousServiceActivated": False,
@@ -452,6 +533,7 @@ def main() -> None:
     parser.add_argument("--cycles", type=int, default=1)
     parser.add_argument("--interval", type=int, default=900)
     parser.add_argument("--runtime-validation", action="store_true")
+    parser.add_argument("--evaluation-only", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.cycles <= 10 or not 1 <= args.limit <= 30 or args.interval < 300:
         parser.error("Bounded runs only: 1..10 cycles, 1..30 articles, interval >= 300 seconds")
