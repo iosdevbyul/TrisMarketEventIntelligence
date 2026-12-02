@@ -463,7 +463,8 @@ def forecast_summary(record: dict) -> dict:
     }
 
 
-def outcome(inst: dict, sealed_at: datetime, horizon: int, series: dict, asof: date) -> dict:
+def outcome(inst: dict, sealed_at: datetime, horizon: int, series: dict, asof: date,
+            *, retry_missing: bool = False) -> dict:
     """Use benchmark sessions as a proxy calendar; require stock prices on each session."""
     day = sealed_at.astimezone(ZoneInfo(ZONES[inst["market"]])).date()
     stock, bench = series.get(inst["symbol"], {}), series.get(inst["benchmark"], {})
@@ -481,6 +482,10 @@ def outcome(inst: dict, sealed_at: datetime, horizon: int, series: dict, asof: d
             status = "UNAVAILABLE_WINDOW"
     elif (asof - day).days > 7 + horizon * 3 + 4 + 2:
         status = "UNAVAILABLE_WINDOW"
+    # In feedback v2, missing coverage is retryable for a fixed 30-day window.
+    # A missing quote is never a directional label or a successful evaluation.
+    if retry_missing and status == "UNAVAILABLE_WINDOW" and (asof - day).days <= 30:
+        status = "PENDING"
     excess = sr - mr if sr is not None and mr is not None else None
     return {"status": status, "entryDay": entry.isoformat() if entry else None,
             "exitDay": exit_day.isoformat() if exit_day else None, "stockReturn": sr,
@@ -489,7 +494,8 @@ def outcome(inst: dict, sealed_at: datetime, horizon: int, series: dict, asof: d
             "relativeActualDirection": _direction(excess) if excess is not None else None}
 
 
-def score_forecasts(plan: dict, sealed: dict, series: dict, asof: date) -> dict:
+def score_forecasts(plan: dict, sealed: dict, series: dict, asof: date,
+                    *, retry_missing: bool = False) -> dict:
     seal = aware(sealed["sealedAt"])
     rows = []
     identities = {i["articleId"]: i for i in plan["identities"]}
@@ -518,7 +524,8 @@ def score_forecasts(plan: dict, sealed: dict, series: dict, asof: date) -> dict:
             expected = {(h, label, model) for h in (1, 5) for label in LABEL_KEYS for model in MODELS}
             if keys != expected or len(f["predictions"]) != len(expected):
                 raise ValueError("Incomplete prediction grid")
-            outcomes = {h: outcome(inst, seal, h, series, asof) for h in (1, 5)}
+            outcomes = {h: outcome(inst, seal, h, series, asof, retry_missing=retry_missing)
+                        for h in (1, 5)}
             for p in f["predictions"]:
                 if (p["A"]["probabilities"] is None) != (p["B"]["probabilities"] is None):
                     raise ValueError("Forward eligibility mismatch")
@@ -549,6 +556,13 @@ def score_forecasts(plan: dict, sealed: dict, series: dict, asof: date) -> dict:
                     "bLostACorrect": sum(r["B"]["prediction"] != r[label] == r["A"]["prediction"] for r in scored),
                 }
     return {"metrics": metrics, "rows": rows}
+
+
+def evaluation_path(out: Path, prices_sha: str, manifest_sha: str, *, feedback_v2: bool) -> Path:
+    keys = [prices_sha, manifest_sha]
+    if feedback_v2:
+        keys.append("retryable-market-feedback-v2")
+    return out / ("evaluation-" + digest(keys) + ".json")
 
 
 def score(args: argparse.Namespace) -> dict:
@@ -582,7 +596,8 @@ def score(args: argparse.Namespace) -> dict:
         if bar.day in by_day:
             raise ValueError("Duplicate evaluation date")
         by_day[bar.day] = bar.adjusted_close
-    result = score_forecasts(plan, sealed, series, asof)
+    feedback_v2 = getattr(args, "feedback_v2", False)
+    result = score_forecasts(plan, sealed, series, asof, retry_missing=feedback_v2)
     if sha(prices) != metadata["outputSha256"]:
         raise ValueError("Evaluation snapshot changed")
     primary = result["metrics"][PRIMARY]
@@ -604,7 +619,11 @@ def score(args: argparse.Namespace) -> dict:
             "Small correlated research sample; no automatic promotion.",
         ],
     }
-    saved = _sealed(out / ("evaluation-" + digest([metadata["outputSha256"], manifest_hash]) + ".json"), payload)
+    if feedback_v2:
+        payload["evaluationPolicy"] = "retryable-market-feedback-v2"
+        payload["missingCoverageRetryDays"] = 30
+    saved = _sealed(evaluation_path(out, metadata["outputSha256"], manifest_hash,
+                                    feedback_v2=feedback_v2), payload)
     return {k: v for k, v in saved.items() if k != "rows"}
 
 
