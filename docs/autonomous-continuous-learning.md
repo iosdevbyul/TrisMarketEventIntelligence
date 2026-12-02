@@ -1,6 +1,6 @@
 # Autonomous continuous learning — bounded research engine
 
-Stacked on the unmerged prospective channel experiment. This is a research
+Builds on the prospective channel experiment. This is a research
 CLI, not a scheduler or a production service. It uses the existing unified
 news/SEC/economic collector, existing Gemma extraction and TrisLocalAI
 coordination, fixed historical training, source-only cohort selection,
@@ -45,6 +45,12 @@ directories. A bounded manual --cycles 2 (maximum 10) is supported with
 --interval >= 300 seconds. No launchd or automatic activation. Existing
 optional yfinance dependency is needed for prices. SEC collection requires
 its existing contact user-agent; partial collection is visible.
+Each collection job is invoked separately through the existing supervisor.
+A held per-job lock is reported as DEFERRED_LOCK_BUSY; other jobs still run.
+Other exit errors and timeouts are recorded as FAILED; old reports are not
+used to mark a failed or deferred invocation successful. Existing collectors
+are not stopped, and their locks are never removed or bypassed. The cycle
+continues using verified articles already present in the database.
 
 Fixed historical training is reconstructed by the existing forecast CLI;
 existing completed features are not re-inferred. Model fitting is not yet

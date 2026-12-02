@@ -1,3 +1,5 @@
+import json
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock
@@ -87,3 +89,73 @@ def test_candidate_cannot_postdate_selection(tmp_path):
             tmp_path, {"selectedAt": "2025-01-01T00:00:00+00:00"}, {},
             {"hypothesis": hypothesis},
         )
+
+
+
+def test_collect_isolates_economic_lock_and_ignores_stale_report(tmp_path, monkeypatch):
+    state = tmp_path / "engine"
+    out = state / "collection"
+    out.mkdir(parents=True)
+    (out / "economic-latest.json").write_text(
+        json.dumps({"job": "economic", "status": "OK"}), encoding="utf-8",
+    )
+    calls = []
+
+    def run(module, args, timeout):
+        assert module == "unified_collection_cli"
+        assert args.count("--job") == 1
+        job = args[args.index("--job") + 1]
+        calls.append(job)
+        if job == "economic":
+            return {"exitCode": 2, "stderrTail": "Collection job already running: economic\\n"}
+        (out / (job + "-latest.json")).write_text(
+            json.dumps({"job": job, "status": "OK"}), encoding="utf-8",
+        )
+        return {"exitCode": 0, "stderrTail": ""}
+
+    monkeypatch.setattr(engine, "run_module", run)
+    result = engine.collect(tmp_path, state, tmp_path / "economic.sqlite3")
+    assert calls == ["news", "sec", "economic"]
+    assert result["status"] == "PARTIAL"
+    assert result["jobs"] == {"news": "OK", "sec": "OK", "economic": "DEFERRED_LOCK_BUSY"}
+    assert result["jobResults"]["economic"]["exitCode"] == 2
+
+
+def test_collect_busy_first_job_does_not_block_following_jobs(tmp_path, monkeypatch):
+    state = tmp_path / "engine"
+    out = state / "collection"
+    out.mkdir(parents=True)
+    calls = []
+
+    def run(module, args, timeout):
+        job = args[args.index("--job") + 1]
+        calls.append(job)
+        if job == "news":
+            return {"exitCode": 2, "stderrTail": "Collection job already running: news\n"}
+        if job == "sec":
+            raise subprocess.TimeoutExpired(module, timeout)
+        (out / "economic-latest.json").write_text(
+            json.dumps({"job": "economic", "status": "OK"}), encoding="utf-8",
+        )
+        return {"exitCode": 0, "stderrTail": ""}
+
+    monkeypatch.setattr(engine, "run_module", run)
+    result = engine.collect(tmp_path, state, tmp_path / "economic.sqlite3")
+    assert calls == ["news", "sec", "economic"]
+    assert result["jobs"] == {"news": "DEFERRED_LOCK_BUSY", "sec": "FAILED", "economic": "OK"}
+    assert result["jobResults"]["sec"]["error"] == "TimeoutExpired"
+
+
+def test_collect_distinguishes_other_exit_two_and_all_busy(tmp_path, monkeypatch):
+    mock = Mock(return_value={"exitCode": 2, "stderrTail": "Invalid database path"})
+    monkeypatch.setattr(engine, "run_module", mock)
+    result = engine.collect(tmp_path, tmp_path / "engine", tmp_path / "economic.sqlite3")
+    assert set(result["jobs"].values()) == {"FAILED"}
+
+    def busy(module, args, timeout):
+        return {"exitCode": 2, "stderrTail": "Collection job already running: " + args[-1]}
+
+    monkeypatch.setattr(engine, "run_module", busy)
+    result = engine.collect(tmp_path, tmp_path / "engine", tmp_path / "economic.sqlite3")
+    assert result["status"] == "DEFERRED"
+    assert set(result["jobs"].values()) == {"DEFERRED_LOCK_BUSY"}

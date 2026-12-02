@@ -81,20 +81,48 @@ def run_module(module: str, args: list[str], timeout: int) -> dict:
 
 
 def collect(root: Path, state: Path, macro_db: Path) -> dict:
+    """Reuse per-job supervisor locks without blocking unrelated collectors."""
     out = state / "collection"
-    report = run_module("unified_collection_cli", [
-        "--news-db", str(root / "news.sqlite3"), "--macro-db", str(macro_db),
-        "--output-dir", str(out),
-    ], 10800)
-    report["jobs"] = {}
-    if report["exitCode"] == 0:
-        for job in ("news", "sec", "economic"):
-            path = out / (job + "-latest.json")
-            report["jobs"][job] = (
-                json.loads(path.read_text(encoding="utf-8"))["status"]
-                if path.exists() else "MISSING"
+    jobs = {}
+    details = {}
+    for job in ("news", "sec", "economic"):
+        try:
+            result = run_module("unified_collection_cli", [
+                "--news-db", str(root / "news.sqlite3"), "--macro-db", str(macro_db),
+                "--output-dir", str(out), "--job", job,
+            ], 10800)
+        except (OSError, subprocess.SubprocessError) as exc:
+            jobs[job] = "FAILED"
+            details[job] = {"exitCode": None, "error": type(exc).__name__}
+            continue
+        details[job] = result
+        if result["exitCode"] != 0:
+            message = result["stderrTail"].strip().removesuffix("\\n").strip()
+            jobs[job] = (
+                "DEFERRED_LOCK_BUSY"
+                if result["exitCode"] == 2 and message == "Collection job already running: " + job
+                else "FAILED"
             )
-    return report
+            # A previous latest report is not evidence of this invocation.
+            continue
+        path = out / (job + "-latest.json")
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if record["job"] != job or record["status"] not in {
+                "OK", "PARTIAL", "FAILED", "BLOCKED",
+            }:
+                raise ValueError("Invalid collection report")
+            jobs[job] = record["status"]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            jobs[job] = "FAILED"
+            details[job]["reportError"] = type(exc).__name__
+    if all(status == "OK" for status in jobs.values()):
+        status = "OK"
+    elif all(status == "DEFERRED_LOCK_BUSY" for status in jobs.values()):
+        status = "DEFERRED"
+    else:
+        status = "PARTIAL"
+    return {"status": status, "jobs": jobs, "jobResults": details}
 
 
 def verify_run(path: Path) -> tuple[dict, dict]:
