@@ -249,9 +249,10 @@ def candidate_score(candidate: dict, report: dict) -> dict:
         p = predictions[key(row)]
         if p["selectedArm"] not in ("A", "B") or p["prediction"] != row[p["selectedArm"]]:
             raise ValueError("Candidate prediction changed")
-        if row["status"] == "SCORED" and row[row["label"]] in LABELS:
-            if row["A"]["probabilities"] is not None and row["B"]["probabilities"] is not None:
-                selected.append({**row, "C": p["prediction"], "selectedArm": p["selectedArm"]})
+        if (row["status"] == "SCORED" and row[row["label"]] in LABELS
+                and row["A"]["probabilities"] is not None
+                and row["B"]["probabilities"] is not None):
+            selected.append({**row, "C": p["prediction"], "selectedArm": p["selectedArm"]})
     metrics = {
         arm: matched_metrics([{**r, **r[arm]} for r in selected], "actualDirection")
         for arm in ("A", "B", "C")
