@@ -4,8 +4,8 @@ from unittest.mock import Mock
 import pytest
 
 from tris_market_event_intelligence import prospective_channel_validation_cli as forward
-from tris_market_event_intelligence.resource_reconciliation_cli import reconcile
 from tris_market_event_intelligence.local_ai_adapter import CLIENT_ID
+from tris_market_event_intelligence.resource_reconciliation_cli import reconcile
 
 
 def test_baseline_pause_resumes_without_reextracting(tmp_path, monkeypatch):
