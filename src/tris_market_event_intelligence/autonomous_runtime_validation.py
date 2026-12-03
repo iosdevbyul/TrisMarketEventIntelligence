@@ -60,8 +60,9 @@ def snapshot(root: Path, state: Path) -> dict:
         plan_path = run / "cohort.json"
         forecast_path = run / "forecast.json"
         feature_paths = sorted(run.glob("*.channel-features.json"))
+        stage_paths = sorted(run.glob("*.baseline-stage.json"))
         if not plan_path.exists():
-            if run == seed or forecast_path.exists() or feature_paths:
+            if run == seed or forecast_path.exists() or feature_paths or stage_paths:
                 raise ValueError("Missing cohort for existing run")
             active.append(name)
             continue
@@ -77,11 +78,27 @@ def snapshot(root: Path, state: Path) -> dict:
             body_hashes.add(body)
             expected[digest(identity) + ".channel-features.json"] = identity
         features = {}
+        stages = {}
+        for path in stage_paths:
+            stage = load(path)
+            filename = path.name.replace(".baseline-stage.json", ".channel-features.json")
+            identity = expected.get(filename)
+            if identity is None or stage["identity"] != identity:
+                raise ValueError("Baseline stage identity mismatch")
+            stages[filename] = stage
+            if not (run / filename).exists():
+                provenance(stage, "baselineProvenance", str(path.relative_to(root)))
         for path in feature_paths:
             record = load(path)
             identity = expected.get(path.name)
             if identity is None or record["identity"] != identity:
                 raise ValueError("Feature identity mismatch")
+            stage = stages.get(path.name)
+            if stage is not None and any(stage[k] != record[k] for k in (
+                "binding", "identity", "baseline", "baselineStatus", "baselineError",
+                "baselineProvenance",
+            )):
+                raise ValueError("Final checkpoint does not preserve baseline stage")
             features[identity["articleId"]] = record["recordSha256"]
             owner = str(path.relative_to(root))
             checkpoints.append(owner)

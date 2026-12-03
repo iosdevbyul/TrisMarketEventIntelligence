@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
+import tempfile
 from collections import Counter
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
@@ -273,8 +275,31 @@ def revise(client: httpx.Client, model: str, packet: dict, baseline: list[dict])
     return {}, errors
 
 
+class BaselineCheckpointPause(Exception):
+    """Intentional safe stop after a durable baseline, before channel inference."""
+
+
+def seal_baseline(path: Path, payload: dict) -> dict:
+    record = {**payload, "recordSha256": digest(payload)}
+    fd, temporary = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(record, stream, ensure_ascii=False, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, path)
+        parent = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    finally:
+        os.unlink(temporary)
+    return record
+
+
 def features_for_article(client: httpx.Client, model: str, identity: dict, path: Path,
-                         cohort_sha: str) -> dict:
+                         cohort_sha: str, *, pause_after_baseline: bool = False) -> dict:
     binding = digest([cohort_sha, identity, model, POLICY])
     if path.exists():
         record = read_sealed(path)
@@ -289,7 +314,18 @@ def features_for_article(client: httpx.Client, model: str, identity: dict, path:
     packet = identity["packet"]
     baseline, changes, errors, base_prov, channel_prov = [], {}, [], [], []
     baseline_status, channel_status, baseline_error = "STALE", "NOT_RUN", None
-    if datetime.now(UTC) - published(identity) <= timedelta(hours=48):
+    stage_path = path.with_name(path.name.replace(".channel-features.json", ".baseline-stage.json"))
+    if stage_path.is_symlink():
+        raise ValueError("Symlink baseline stage prohibited")
+    if stage_path.exists():
+        stage = read_sealed(stage_path)
+        if stage["binding"] != binding or stage["identity"] != identity:
+            raise ValueError("Baseline stage binding mismatch")
+        baseline = stage["baseline"]
+        baseline_status, baseline_error = stage["baselineStatus"], stage["baselineError"]
+        base_prov = stage["baselineProvenance"]
+        verify_provenance({"inferenceProvenance": base_prov}, model)
+    elif datetime.now(UTC) - published(identity) <= timedelta(hours=48):
         with capture_inference("prospective-channel-baseline", [binding, model]) as base_prov:
             try:
                 baseline = extract(client, model, packet)
@@ -297,11 +333,18 @@ def features_for_article(client: httpx.Client, model: str, identity: dict, path:
             except FeatureValidationError as exc:
                 baseline_status, baseline_error = "FAILED", str(exc)[:120]
         verify_provenance({"inferenceProvenance": base_prov}, model)
-        if baseline:
-            with capture_inference("prospective-channel-revision", [binding, model]) as channel_prov:
-                changes, errors = revise(client, model, packet, baseline)
-            verify_provenance({"inferenceProvenance": channel_prov}, model)
-            channel_status = "FALLBACK_A" if len(errors) == 2 else "COMPLETE"
+        seal_baseline(stage_path, {
+            "binding": binding, "identity": identity, "baseline": baseline,
+            "baselineStatus": baseline_status, "baselineError": baseline_error,
+            "baselineProvenance": base_prov,
+        })
+        if pause_after_baseline:
+            raise BaselineCheckpointPause()
+    if baseline and datetime.now(UTC) - published(identity) <= timedelta(hours=48):
+        with capture_inference("prospective-channel-revision", [binding, model]) as channel_prov:
+            changes, errors = revise(client, model, packet, baseline)
+        verify_provenance({"inferenceProvenance": channel_prov}, model)
+        channel_status = "FALLBACK_A" if len(errors) == 2 else "COMPLETE"
     return _sealed(path, {
         "binding": binding, "identity": identity, "baseline": baseline, "changes": changes,
         "baselineStatus": baseline_status, "baselineError": baseline_error,
@@ -422,8 +465,15 @@ def forecast(args: argparse.Namespace, client: httpx.Client) -> dict:
         return forecast_summary(result)
     records = []
     for identity in identities:
-        record = features_for_article(client, args.model, identity,
-                                      out / (digest(identity) + ".channel-features.json"), plan["recordSha256"])
+        try:
+            record = features_for_article(
+                client, args.model, identity, out / (digest(identity) + ".channel-features.json"),
+                plan["recordSha256"],
+                pause_after_baseline=getattr(args, "pause_after_baseline", False),
+            )
+        except BaselineCheckpointPause:
+            return {"status": "PAUSED_AFTER_BASELINE", "articleId": identity["articleId"],
+                    "cohortSha256": plan["recordSha256"], "promotionAllowed": False}
         records.append(record)
         print(json.dumps({"event": "CHANNEL_FEATURES", "articleId": identity["articleId"],
                           "baseline": record["baselineStatus"], "channel": record["channelStatus"],
