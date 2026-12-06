@@ -12,7 +12,9 @@ from tris_market_event_intelligence.compute_coordination import (
 from tris_market_event_intelligence.hybrid_direction_model import LABELS, features
 
 
-def fit_softmax_predictor(training: list[dict], label: str) -> Callable[[dict], dict]:
+def fit_softmax_predictor(
+    training: list[dict], label: str, *, row_weights: list[float] | None = None,
+) -> Callable[[dict], dict]:
     """Fit the unchanged regularized softmax model once for a fixed population."""
     if len({r["articleId"] for r in training}) < 20 or len({r[label] for r in training}) < 2:
         def uncertain(_target: dict) -> dict:
@@ -33,7 +35,11 @@ def fit_softmax_predictor(training: list[dict], label: str) -> Callable[[dict], 
     encoded = [encode(vector) for vector in vectors]
     weights = [[0.0] * size for _ in LABELS]
     counts = Counter(r["articleId"] for r in training)
-    sample_weights = [1 / counts[r["articleId"]] for r in training]
+    sample_weights = ([1 / counts[r["articleId"]] for r in training]
+                      if row_weights is None else row_weights)
+    if (len(sample_weights) != len(training)
+            or any(not math.isfinite(w) or w <= 0 for w in sample_weights)):
+        raise ValueError("Invalid training weights")
     total = sum(sample_weights)
 
     def probability(active):

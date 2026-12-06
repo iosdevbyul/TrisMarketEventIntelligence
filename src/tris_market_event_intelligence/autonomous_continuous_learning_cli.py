@@ -462,7 +462,9 @@ def evaluate(root: Path, state: Path, runs: list[Path]) -> list[dict]:
                           "metrics": report["metrics"][PRIMARY],
                           "horizonMetrics": {str(h): report["metrics"][
                               f"{h}d:actualDirection:LOGISTIC_REGRESSION"] for h in (1, 5)},
-                          "feedback": feedback})
+                          "feedback": feedback,
+                          **({"retrainingComparison": report["retrainingComparison"]}
+                             if "retrainingComparison" in report else {})})
         if report["status"] == "FORWARD_EVALUATION_PENDING":
             continue
         rows = experience(forecast, report)
@@ -528,11 +530,19 @@ def cycle(args: argparse.Namespace, state: Path, client: httpx.Client) -> dict:
         path = active[0]
         batch = read(path / "batch.json")
     else:
+        from tris_market_event_intelligence.experience_weighted_model import freeze
+        from tris_market_event_intelligence.market_feedback_report_cli import inspect
+
         path = state / "batches" / f"batch-{len(paths) + 1:08d}"
+        retraining = None
+        if getattr(args, "experience_retraining", False):
+            cases = inspect(root, state)["horizons"]["1"]["cases"]
+            retraining = freeze(cases, datetime.now(UTC))
         batch = seal(path / "batch.json", {
             "model": args.model, "limit": args.limit,
             "exclusions": [str(p) for p in [seed, *args.exclude_run, *completed]],
             "hypothesis": hypothesis, "promotionAllowed": False,
+            **({"retraining": retraining} if retraining is not None else {}),
         })
     if batch["model"] != args.model or batch["limit"] != args.limit:
         raise ValueError("Unfinished batch configuration changed")
@@ -543,6 +553,7 @@ def cycle(args: argparse.Namespace, state: Path, client: httpx.Client) -> dict:
         data_dir=root, output_dir=path, model=args.model, limit=args.limit,
         exclude_run=[Path(p) for p in batch["exclusions"]], evaluation_prices=None,
         pause_after_baseline=getattr(args, "pause_after_baseline", False),
+        retraining=batch.get("retraining"),
     ), client)
     if (path / "forecast.json").exists():
         plan, f = verify_run(path)
@@ -570,6 +581,7 @@ def main() -> None:
     parser.add_argument("--interval", type=int, default=900)
     parser.add_argument("--runtime-validation", action="store_true")
     parser.add_argument("--evaluation-only", action="store_true")
+    parser.add_argument("--experience-retraining", action="store_true")
     parser.add_argument("--pause-after-baseline", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.cycles <= 10 or not 1 <= args.limit <= 30 or args.interval < 300:

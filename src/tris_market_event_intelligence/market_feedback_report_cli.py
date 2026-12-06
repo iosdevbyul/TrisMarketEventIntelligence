@@ -48,6 +48,9 @@ def inspect(root: Path, state: Path) -> dict:
             rows[horizon].append({
                 **row, "forecastSha256": sha, "evaluationSha256": record["evaluationSha256"],
                 "publishedAt": identity["packet"]["publishedAt"],
+                "bodySha256": identity["bodySha256"],
+                "mappingKind": pair["instrument"]["mappingKind"],
+                "feedbackSha256": record["recordSha256"],
                 "sealedAt": forecast["sealedAt"],
                 "AFeatures": pair["AFeatures"], "BFeatures": pair["BFeatures"],
             })
