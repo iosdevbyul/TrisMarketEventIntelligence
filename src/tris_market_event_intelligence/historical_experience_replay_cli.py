@@ -76,9 +76,9 @@ def replay(rows: list[dict], *, arms: dict | None = None, neutral_margin: float 
             predictor, info = cache[key]
             prediction = predictor(target)
             probs = prediction["probabilities"]
-            if arm != "A" and neutral_margin and probs is not None:
-                if max(probs.values()) - probs["NEUTRAL"] <= neutral_margin:
-                    prediction = {**prediction, "prediction": "NEUTRAL"}
+            if (arm != "A" and neutral_margin and probs is not None
+                    and max(probs.values()) - probs["NEUTRAL"] <= neutral_margin):
+                prediction = {**prediction, "prediction": "NEUTRAL"}
             predictions[arm] = {**prediction, "training": info}
         results.append({
             **{k: target[k] for k in (
