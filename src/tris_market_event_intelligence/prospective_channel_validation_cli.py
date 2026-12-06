@@ -28,8 +28,8 @@ from tris_market_event_intelligence.experience_guided_hybrid_ab_cli import (
     verify_provenance,
 )
 from tris_market_event_intelligence.experience_memory import digest
-from tris_market_event_intelligence.experience_weighted_model import fit as fit_experience
 from tris_market_event_intelligence.experience_source_evidence import story_overlap
+from tris_market_event_intelligence.experience_weighted_model import fit as fit_experience
 from tris_market_event_intelligence.fresh_forecast_learning_cli import load_forecasts
 from tris_market_event_intelligence.fresh_market_forecast_cli import universe
 from tris_market_event_intelligence.gemma_original_article_batch_cli import (
