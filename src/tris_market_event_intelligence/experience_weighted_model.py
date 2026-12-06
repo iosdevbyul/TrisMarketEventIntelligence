@@ -40,28 +40,33 @@ def freeze(cases: list[dict], cutoff: datetime) -> dict:
             "promotionAllowed": False}
 
 
-def weights(historical: list[dict], experience: list[dict]) -> tuple[list[float], dict]:
+def weights(
+    historical: list[dict], experience: list[dict], *, cap: float = 0.2,
+    balance: bool = True,
+) -> tuple[list[float], dict]:
     """Cap new evidence by price interval, then apply bounded class reweighting."""
+    if not 0 < cap <= 1:
+        raise ValueError("Invalid experience cap")
     counts = Counter(r["articleId"] for r in historical)
     groups = Counter(observation_key(r) for r in experience)
     old = [1 / counts[r["articleId"]] for r in historical]
     new = [1 / groups[observation_key(r)] for r in experience]
     # Experience mass <= 20% of historical mass, never replicate observations.
-    scale = min(1.0, 0.2 * sum(old) / sum(new)) if new else 1.0
+    scale = min(1.0, cap * sum(old) / sum(new)) if new else 1.0
     raw = old + [w * scale for w in new]
     rows = historical + experience
     classes: Counter = Counter()
     for row, weight in zip(rows, raw, strict=True):
         classes[row[LABEL]] += weight
     total = sum(raw)
-    factors = {k: min(2.0, max(0.5, total / (len(classes) * v)))
+    factors = {k: (min(2.0, max(0.5, total / (len(classes) * v))) if balance else 1.0)
                for k, v in classes.items()}
     adjusted = [w * factors[r[LABEL]] for r, w in zip(rows, raw, strict=True)]
     # Cap again after class weighting so the declared mass bound still holds.
     old_mass = sum(adjusted[:len(old)])
     new_mass = sum(adjusted[len(old):])
-    if new_mass > 0.2 * old_mass:
-        adjusted[len(old):] = [w * 0.2 * old_mass / new_mass
+    if new_mass > cap * old_mass:
+        adjusted[len(old):] = [w * cap * old_mass / new_mass
                                for w in adjusted[len(old):]]
     return adjusted, {
         "historicalRows": len(old), "experienceRows": len(new),
