@@ -28,6 +28,7 @@ from tris_market_event_intelligence.experience_guided_hybrid_ab_cli import (
     verify_provenance,
 )
 from tris_market_event_intelligence.experience_memory import digest
+from tris_market_event_intelligence.experience_weighted_model import fit as fit_experience
 from tris_market_event_intelligence.experience_source_evidence import story_overlap
 from tris_market_event_intelligence.fresh_forecast_learning_cli import load_forecasts
 from tris_market_event_intelligence.fresh_market_forecast_cli import universe
@@ -354,9 +355,12 @@ def features_for_article(client: httpx.Client, model: str, identity: dict, path:
     })
 
 
-def predict_batch(fixed: list[dict], records: list[dict]) -> list[dict]:
+def predict_batch(
+    fixed: list[dict], records: list[dict], *, retraining: dict | None = None,
+) -> list[dict]:
     """No target outcome labels or evaluation prices are present at prediction time."""
     fitted = {}
+    experience_fits = {}
     results = []
     for record in records:
         identity = record["identity"]
@@ -387,11 +391,21 @@ def predict_batch(fixed: list[dict], records: list[dict]) -> list[dict]:
                     pa = (base, fit_predict(train, target, label), fitted[key][1](target))
                     other = {**target, "channel": b["channel"]}
                     pb = (base, fit_predict(train, other, label), fitted[key][1](other))
+                    candidate = None
+                    if retraining is not None and h == 1 and label == "actualDirection":
+                        if identity["articleId"] not in experience_fits:
+                            experience_fits[identity["articleId"]] = fit_experience(
+                                fixed, retraining, target,
+                            )
+                        predictor, info = experience_fits[identity["articleId"]]
+                        candidate = {"training": info, "D": predictor(target) if predictor else
+                                     {"prediction": "UNCERTAIN", "probabilities": None}}
                     for name, va, vb in zip(MODELS, pa, pb, strict=True):
                         predictions.append({
                             "horizonSessions": h, "label": label, "model": name,
                             "A": va, "B": vb, "trainingDigest": signature,
                             "trainingArticles": len({r["articleId"] for r in train}),
+                            **(candidate if candidate and name == "LOGISTIC_REGRESSION" else {}),
                         })
             forecasts.append({"instrument": inst, "AFeatures": a, "BFeatures": b,
                               "channelEvidenceId": change["evidence_id"] if change else None,
@@ -479,7 +493,9 @@ def forecast(args: argparse.Namespace, client: httpx.Client) -> dict:
                           "baseline": record["baselineStatus"], "channel": record["channelStatus"],
                           "changes": len(record["changes"])}), flush=True)
     with learning_reservation("prospective-channel-forecast") as reservation:
-        results = predict_batch(fixed, records)
+        retraining = getattr(args, "retraining", None)
+        results = (predict_batch(fixed, records, retraining=retraining) if retraining is not None
+                   else predict_batch(fixed, records))
     sealed_at = datetime.now(UTC)
     for result in results:
         # If a run/resume took too long, preserve the attempted article but abstain.
@@ -494,6 +510,7 @@ def forecast(args: argparse.Namespace, client: httpx.Client) -> dict:
         "computeReservationId": reservation, "articles": results,
         "evaluationPricesRead": False, "promotionAllowed": False, "independentlyVerified": False,
         "primaryComparison": PRIMARY,
+        **({"retraining": retraining} if retraining is not None else {}),
     })
     return forecast_summary(result)
 
@@ -605,7 +622,20 @@ def score_forecasts(plan: dict, sealed: dict, series: dict, asof: date,
                     "bCorrectedAErrors": sum(r["A"]["prediction"] != r[label] == r["B"]["prediction"] for r in scored),
                     "bLostACorrect": sum(r["B"]["prediction"] != r[label] == r["A"]["prediction"] for r in scored),
                 }
-    return {"metrics": metrics, "rows": rows}
+    d_rows = [r for r in rows if r["horizonSessions"] == 1
+              and r["label"] == "actualDirection" and r["model"] == "LOGISTIC_REGRESSION"
+              and "D" in r]
+    matched = [r for r in d_rows if r["status"] == "SCORED" and r["actualDirection"] in LABELS
+               and all(r[arm]["probabilities"] is not None for arm in ("A", "B", "D"))]
+    extra = {}
+    if d_rows:
+        extra["retrainingComparison"] = {
+            "selectedPairs": len(d_rows), "matchedCount": len(matched),
+            "metrics": {arm: matched_metrics([{**r, **r[arm]} for r in matched],
+                                             "actualDirection") for arm in ("A", "B", "D")},
+            "promotionAllowed": False,
+        }
+    return {"metrics": metrics, "rows": rows, **extra}
 
 
 def evaluation_path(out: Path, prices_sha: str, manifest_sha: str, *, feedback_v2: bool) -> Path:
