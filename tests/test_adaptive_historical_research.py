@@ -1,6 +1,9 @@
 import pytest
 
-from tris_market_event_intelligence.adaptive_historical_research_cli import select_experiment, validate
+from tris_market_event_intelligence.adaptive_historical_research_cli import (
+    select_experiment,
+    validate,
+)
 
 
 def test_candidate_validation():
