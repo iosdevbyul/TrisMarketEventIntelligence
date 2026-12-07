@@ -30,7 +30,10 @@ def stamp(row: dict) -> datetime:
     return value.astimezone(UTC)
 
 
-def replay(rows: list[dict]) -> dict:
+def replay(rows: list[dict], *, arms: dict | None = None, neutral_margin: float = 0.0) -> dict:
+    arms = ARMS if arms is None else arms
+    if not 0 <= neutral_margin <= 0.2:
+        raise ValueError("Invalid neutral margin")
     eligible = sorted(
         (r for r in rows if r["horizonSessions"] == 1 and r[LABEL] in LABELS),
         key=lambda r: (stamp(r), r["articleId"], r["market"], r["symbol"]),
@@ -62,7 +65,7 @@ def replay(rows: list[dict]) -> dict:
         if {r["bodySha256"] for r in old} & {r["bodySha256"] for r in new}:
             raise ValueError("Seed/replay overlap")
         predictions = {}
-        for arm, (cap, balance) in ARMS.items():
+        for arm, (cap, balance) in arms.items():
             experience = new if cap else []
             train = old + experience
             key = (arm, digest(train))
@@ -71,7 +74,12 @@ def replay(rows: list[dict]) -> dict:
                 cache[key] = fit_softmax_predictor(train, LABEL, row_weights=w), info
                 fits[arm] += 1
             predictor, info = cache[key]
-            predictions[arm] = {**predictor(target), "training": info}
+            prediction = predictor(target)
+            probs = prediction["probabilities"]
+            if (arm != "A" and neutral_margin and probs is not None
+                    and max(probs.values()) - probs["NEUTRAL"] <= neutral_margin):
+                prediction = {**prediction, "prediction": "NEUTRAL"}
+            predictions[arm] = {**prediction, "training": info}
         results.append({
             **{k: target[k] for k in (
                 "articleId", "market", "symbol", "publishedAt", "entryDay", "exitDay",
@@ -79,13 +87,13 @@ def replay(rows: list[dict]) -> dict:
             )}, "predictions": predictions,
         })
     metrics = {}
-    for arm in ARMS:
+    for arm in arms:
         metrics[arm] = matched_metrics(
             [{**r, **r["predictions"][arm]} for r in results], LABEL,
         )
     windows = Counter((r["market"], r["symbol"], r["entryDay"], r["exitDay"])
                       for r in results)
-    for arm in ARMS:
+    for arm in arms:
         metrics[arm]["windowWeightedAccuracy"] = (
             sum((r["predictions"][arm]["prediction"] == r[LABEL]) /
                 windows[(r["market"], r["symbol"], r["entryDay"], r["exitDay"])]
