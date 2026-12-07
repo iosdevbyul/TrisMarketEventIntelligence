@@ -13,7 +13,11 @@ from tris_market_event_intelligence.experience_memory import digest
 from tris_market_event_intelligence.experience_weighted_model import weights
 from tris_market_event_intelligence.historical_experience_abc_v2_cli import _sealed
 from tris_market_event_intelligence.historical_experience_replay_cli import LABEL, stamp
-from tris_market_event_intelligence.hybrid_direction_model import LABELS, fit_predict, matured_training
+from tris_market_event_intelligence.hybrid_direction_model import (
+    LABELS,
+    fit_predict,
+    matured_training,
+)
 from tris_market_event_intelligence.hybrid_market_research_cli import materialize_rows
 from tris_market_event_intelligence.hybrid_model_comparison import fit_softmax_predictor
 from tris_market_event_intelligence.independent_hybrid_validation_cli import completed_development
