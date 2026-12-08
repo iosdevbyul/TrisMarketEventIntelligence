@@ -119,3 +119,45 @@ and differing text remain visible. Review examples across publishers and
 validate source-specific rules on a separate frozen sample before recovery.
 No live collector changes, network access, DB writes, new predictions or
 price changes. Same forecast identity retained for later matched evaluation.
+
+## P1-2a-3b/c — publisher recovery candidates
+
+Actual detail review: Asiaeconomy photo articles 37268/37271 stored unrelated
+headlines, DOM still included news widgets, JSON-LD was truncated.
+Hankyung 37353 and Sedaily 37245 show useful narrow body regions.
+ZDNet 37594/37595 have related links *inside* the body, with real prose
+afterward. Never truncate at the first related-news marker. YNA article
+region includes related links and footer. MK title differs by a fixed
+publisher suffix; Edaily/ETNews bodies are useful controls. Some source
+texts explicitly prohibit AI training/use; source and access notices require
+separate rights review and no bypass of access controls.
+
+Candidate rules use observed selectors for eight publishers only. Require
+one exact region and exact title (MK fixed suffix normalization), remove
+only nested link modules with an exact observed heading and at least two
+distinct links and no prose outside links/dates. Preserve subsequent
+paragraphs. Report residual UI, short/photo articles, rights/access notices,
+and numerical differences against existing arms. All candidates remain
+review-required. No automatic source approval.
+
+Run from the same pinned extraction environment:
+```sh
+DATA="$HOME/Library/Application Support/TrisMarketEventIntelligence"
+EXTRACT_DEPS="$DATA/p1-extraction-deps-v1"
+PYTHONPATH="$PWD/src:$EXTRACT_DEPS" python -m tris_market_event_intelligence.source_integrity_research_cli \
+  --phase recover --data-dir "$DATA" \
+  --census-dir "$DATA/p1-source-integrity-v1" \
+  --extraction-dir "$DATA/p1-source-extraction-v1" \
+  --validator-dir "$DATA/p1-source-validator-v1" \
+  --output-dir "$DATA/p1-source-recovery-v1"
+```
+
+Freeze previous 164 development identities plus up to three additional
+captures per publisher/marker stratum, excluding exact old article IDs,
+title keys, body and raw hashes. This is a distinct source sample, not a
+prospective market test. Use the same pinned extraction dependencies;
+re-extract only local preserved HTML on additional sample. Compare all
+arms; no inference or market results used for source selection. Preserve
+every unavailable or unresolved record. Review actual candidate quality
+before full recovery or any authorized training/forecast usage. No DB
+mutation or production parser replacement.

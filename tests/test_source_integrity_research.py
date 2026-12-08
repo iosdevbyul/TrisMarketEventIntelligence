@@ -8,6 +8,9 @@ from tris_market_event_intelligence.source_integrity_research_cli import (
     indicators,
     market_exposure,
     publisher_profiles,
+    recovery_candidate,
+    recovery_comparison,
+    recovery_holdout,
     sample_plan,
     sha,
     stored_html,
@@ -252,3 +255,59 @@ def test_publisher_profiles_count_selector_once_per_article_not_region():
     assert profile["observedSelectors"]["class=article-body"]["articlesObserved"] == 1
     assert profile["observedSelectors"]["class=article-body"]["articlesWithStructuralAgreement"] == 1
     assert profile["approvedSelector"] is None
+
+
+def test_publisher_recovery_removes_link_module_not_following_economic_prose():
+    raw = """<h1>Title</h1><div id="content-1"><p>Exports rose 31.00%.</p>
+      <div><h3>관련기사</h3><ul><li><a href="/one">Old 99%</a>2026.11.11</li>
+      <li><a href="/two">Old 80%</a>2026.10.10</li></ul></div>
+      <p>Deliveries rose 55.90%.</p></div>""".encode()
+    row = recovery_candidate(raw, "", "Title", "zdnet_kr", "https://example.org/?no=1")
+    assert row["body"] == "Exports rose 31.00%. Deliveries rose 55.90%."
+    assert len(row["removedModules"]) == 1
+    assert row["approvedForTraining"] is False
+
+
+def test_publisher_recovery_does_not_delete_mixed_prose_or_guess_selector():
+    raw = """<h1>Title</h1><div id="content-1"><section><h3>관련기사</h3>
+      <p>New revenue rose 20%.</p><a href="/one">Link 1</a><a href="/two">Link 2</a>
+      </section><p>Costs fell 4%.</p></div>""".encode()
+    row = recovery_candidate(raw, "", "Title", "zdnet_kr", "https://example.org/?no=1")
+    assert not row["removedModules"]
+    assert "New revenue rose 20%." in row["body"]
+    assert "RESIDUAL_UI_OR_MARKER" in row["issues"]
+    assert recovery_candidate(raw, "", "Title", "unknown", "https://example.org")["body"] is None
+
+
+def test_recovery_mk_title_suffix_rights_and_access_not_approval():
+    raw = """<title>Title - 매일경제</title><div itemprop="articleBody">Revenue 10%.</div>
+      <footer>AI 학습 및 활용 금지</footer>""".encode()
+    row = recovery_candidate(raw, "무료 열람 혜택", "Title", "mk_all", "https://example.org/a")
+    assert row["body"] == "Revenue 10%."
+    assert "RIGHTS_REVIEW_REQUIRED" in row["issues"]
+    assert "ACCESS_LIMIT_REVIEW_REQUIRED" in row["issues"]
+    assert not row["approvedForTraining"]
+    assert recovery_candidate(raw, "", "Different", "mk_all", "https://example.org/a")["body"] is None
+
+
+def test_recovery_distinct_sample_excludes_prior_identity_title_and_hash():
+    records = []
+    for i in range(6):
+        records.append({"articleId": i, "source": "hankyung_all", "title": f"Title {i}",
+                        "bodySha256": f"body{i}", "rawSha256": f"raw{i}",
+                        "observedAt": "2026-12-01", "markerStatus": "MARKER_FLAGGED",
+                        "format": "HTML", "bodyIntegrity": "VERIFIED_BODY",
+                        "rawIntegrity": "VERIFIED_RAW"})
+    records[1]["title"] = records[0]["title"]
+    records[2]["rawSha256"] = records[0]["rawSha256"]
+    census_report = {"collection": {"records": records}}
+    selected = recovery_holdout(census_report, [records[0]])
+    assert {r["articleId"] for r in selected} == {3, 4, 5}
+    assert selected == recovery_holdout(census_report, [records[0]])
+
+
+def test_recovery_cross_comparison_exposes_number_differences():
+    result = recovery_comparison("Revenue rose 10%.", "Revenue rose 20%.")
+    assert result["candidateOnlyNumbers"] == {"10%": 1}
+    assert result["otherOnlyNumbers"] == {"20%": 1}
+    assert not result["exactTextIgnoringWhitespace"]
