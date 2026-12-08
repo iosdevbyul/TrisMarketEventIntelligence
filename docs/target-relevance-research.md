@@ -51,7 +51,7 @@ and no evaluation prices. All selected targets reviewed, same local market
 day as the original forecast seal (all markets), no pre-existing evaluation
 reports. Gate must be sealed before the original outcome window; stale runs
 are rejected. Use the identical command with --evaluation-prices <verified
-post-seal snapshot CSV with manifest> after maturity. Reuse the existing
+post-gate-seal snapshot CSV with manifest> after maturity. Reuse the existing
 forward evaluator, not synthetic prices or changed anchor windows.
 Local timestamp/provenance safeguards do not prove external attestation or
 causality. Report each evaluation snapshot separately. No performance claim

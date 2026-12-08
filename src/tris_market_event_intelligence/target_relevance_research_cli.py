@@ -134,7 +134,7 @@ def pair_key(sha: str, article: int, market: str, symbol: str) -> tuple:
     return sha, article, market, symbol
 
 
-def inventory_cases(root: Path, paths: dict[str, Path]) -> tuple[list[dict], list[dict]]:
+def inventory_cases(paths: dict[str, Path]) -> tuple[list[dict], list[dict]]:
     cases, rows = [], []
     for sha, run in sorted(paths.items()):
         plan, forecast = engine.verify_run(run)
@@ -189,7 +189,7 @@ def observation_index(sha: str, report: dict) -> dict:
     return result
 
 
-def frozen_observations(root: Path, paths: dict, feedback: dict) -> dict:
+def frozen_observations(paths: dict, feedback: dict) -> dict:
     """Use the first-scored absolute checkpoint and its exact relative companion."""
     result = {}
     reports = {}
@@ -291,6 +291,9 @@ def metrics(rows: list[dict]) -> dict:
         "baselineWindowWeightedAccuracy": weighted(scored),
         "candidateWindowWeightedSelectiveAccuracy": weighted(kept),
         "baselineScoredArticles": len({r["articleId"] for r in scored}),
+        "baselineModelAbstentions": sum(r["A"]["probabilities"] is None for r in rows),
+        "forecastCoverage": ratio(sum(r["gate"] != "ABSTAIN" and r["A"]["probabilities"] is not None
+                                      for r in rows), len(rows)),
     }
 
 
@@ -336,7 +339,7 @@ def run_development(root: Path, out: Path, p1: Path, model: str,
             inv = snapshot(root, state)
             paths = {c["forecastSha256"]: root / inv["forecasts"][c["forecastSha256"]]["run"]
                      for c in feedback["cohorts"]}
-            cases, baseline = inventory_cases(root, paths)
+            cases, baseline = inventory_cases(paths)
             if len(baseline) != 4 * feedback["forecastPairs"]:
                 raise ValueError("Original sealed pair coverage changed")
             plan = engine.seal(plan_path, {
@@ -365,7 +368,7 @@ def run_development(root: Path, out: Path, p1: Path, model: str,
         original = engine.read(p1 / "diagnosis-plan.json")
         if original["recordSha256"] != plan["p1PlanSha256"]:
             raise ValueError("Original P1 plan changed")
-        observed = frozen_observations(root, {sha: root / p for sha, p in plan["paths"].items()},
+        observed = frozen_observations({sha: root / p for sha, p in plan["paths"].items()},
                                        original["feedback"])
     rows = join(plan["baseline"], observed, sealed["reviews"])
     return engine.seal(path, {
@@ -419,7 +422,7 @@ def run_forward(root: Path, out: Path, baseline_run: Path, development: Path,
     }
     if not prior_cohort_hashes <= excluded:
         raise ValueError("Forward baseline omitted development cohort exclusions")
-    cases, rows = inventory_cases(root, {forecast["recordSha256"]: baseline_run})
+    cases, rows = inventory_cases({forecast["recordSha256"]: baseline_run})
     if not cases:
         raise ValueError("No sealed baseline targets to test")
     path = out / "forward-relevance-seal.json"
@@ -454,6 +457,9 @@ def run_forward(root: Path, out: Path, baseline_run: Path, development: Path,
             or gate["evaluationPricesRead"] is not False
             or not same_session_day(forecast, gate["reviews"] + [{"reviewedAt": gate["sealedAt"]}])):
         raise ValueError("Invalid sealed forward relevance gate")
+    metadata = json.loads(prices.with_name(prices.name + ".manifest.json").read_text(encoding="utf-8"))
+    if forward.aware(metadata["retrievedAt"]) <= forward.aware(gate["sealedAt"]):
+        raise ValueError("Evaluation snapshot must be retrieved after relevance seal")
     # The outcome window is exactly the unchanged baseline's window.
     result = forward.score(argparse.Namespace(output_dir=baseline_run, data_dir=root,
                                                evaluation_prices=prices, feedback_v2=True))
