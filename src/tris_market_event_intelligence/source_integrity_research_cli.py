@@ -986,10 +986,10 @@ def related_module(probe: StructureProbe, index: int) -> bool:
         node = probe.nodes[part]
         if excluded(node):
             continue
-        if node["tag"] == "a" and node["attrs"].get("href"):
-            if node_text(probe, part, clean=True).strip():
-                links.add(node["attrs"]["href"])
-                continue
+        if (node["tag"] == "a" and node["attrs"].get("href")
+                and node_text(probe, part, clean=True).strip()):
+            links.add(node["attrs"]["href"])
+            continue
         pending.extend(reversed(node["parts"]))
     if len(links) < 2:
         return False
