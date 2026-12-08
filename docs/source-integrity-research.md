@@ -38,3 +38,46 @@ main-text completeness. PDF and SEC bundles require their own handling.
 No blanket text deletion, current-web backfill, live parser replacement or
 training admission. P1-2b/c use same target universe and market evidence
 to evaluate changes; independent validation is separate.
+
+## P1-2a-2 — offline extraction comparison
+
+The actual census found 18,487 flagged bodies, 18,457 with verified HTML,
+and all 80 exact forecast source versions. Five publishers account for
+18,056 flags. These are indicators, not confirmed contamination labels.
+
+Use a separate optional research dependency (no production requirements
+change); pin Trafilatura 2.0.0. The command invokes only the local extraction
+API, never fetching source URLs. Record actual dependency versions in the
+sealed plan. On the Mac, install into a separate target directory to avoid
+modifying the project's shared Python environment:
+
+```sh
+DATA="$HOME/Library/Application Support/TrisMarketEventIntelligence"
+EXTRACT_DEPS="$DATA/p1-extraction-deps-v1"
+python -m pip install --target "$EXTRACT_DEPS" "trafilatura==2.0.0"
+PYTHONPATH="$PWD/src:$EXTRACT_DEPS" python -m tris_market_event_intelligence.source_integrity_research_cli \
+  --phase compare --data-dir "$DATA" \
+  --census-dir "$DATA/p1-source-integrity-v1" \
+  --output-dir "$DATA/p1-source-extraction-v1"
+```
+
+Compare the stored body, current legacy extraction, and Trafilatura default
+and precision on the identical hash-verified captured HTML. Select every
+original forecast source version, including explicitly ineligible records,
+plus up to five fixed hash-ordered current records per marker stratum and
+publisher (five high-flag sources plus five comparison sources), without
+using market outcomes for selection. Preserve original body/raw hashes,
+observed time, titles, source and forecast references. Never substitute
+current web content or guess among ambiguous archived raw variants. No
+source network requests or DB writes. This is not a point-in-time proof
+beyond the preserved capture.
+
+The output includes actual candidate bodies and hashes, error/no-text
+denominators, marker transitions, relative lengths and numeric token
+retention diagnostics. Keep locally. All candidates remain unverified:
+removing a marker or numeric token can remove legitimate economic facts.
+Inspect candidate body and original HTML for each publisher before any
+validator or recovery rollout. CI uses synthetic exact-byte fixtures and
+a mock extraction API, not live publisher pages or actual Trafilatura.
+The actual pinned library comparison is the Mac research step. Existing
+market evaluations remain untouched; no performance improvement asserted.

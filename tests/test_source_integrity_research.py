@@ -2,10 +2,14 @@ import sqlite3
 
 from tris_market_event_intelligence.source_integrity_research_cli import (
     census,
+    compare_item,
     exact_version,
+    extraction_metrics,
     indicators,
     market_exposure,
+    sample_plan,
     sha,
+    stored_html,
     tables,
 )
 
@@ -111,4 +115,69 @@ def test_market_exposure_keeps_original_pairs_and_unscored_horizons():
     assert result["metrics"]["5:actualDirection"]["all"]["baselineUnscored"] == 1
     assert result["packetFlaggedArticles"] == 1
     assert result["exactVersionCounts"] == {"EXACT_BODY_FOUND": 1}
+    db.close()
+
+
+def test_offline_extraction_exact_raw_and_no_text_counted():
+    db = create_db()
+    raw = b"<html><article><p>Revenue rose 10%.</p></article></html>"
+    original = "Revenue rose 10%. Related news 20%"
+    body_hash = add(db, 1, original, raw)
+    item = {"articleId": 1, "bodySha256": body_hash, "rawSha256": sha(raw),
+            "observedAt": "2026-12-01", "source": "publisher",
+            "markerStatus": "MARKER_FLAGGED", "ineligibleReason": None}
+    calls = []
+
+    def extractor(payload, **kwargs):
+        assert payload == raw
+        assert kwargs["include_comments"] is False and kwargs["include_tables"] is True
+        calls.append(kwargs["favor_precision"])
+        return None if kwargs["favor_precision"] else "Revenue rose 10%."
+
+    result = compare_item(db, tables(db), item, extractor)
+    assert calls == [False, True]
+    assert result["arms"]["stored"]["bodySha256"] == body_hash
+    assert result["arms"]["trafilatura_default"]["markerStatus"] == "NO_MARKER_NOT_VERIFIED"
+    assert result["arms"]["trafilatura_precision"]["status"] == "NO_TEXT"
+    assert result["semanticCompletenessVerified"] is False
+    metrics = extraction_metrics([result])
+    assert metrics["arms"]["trafilatura_default"]["flaggedToNoMarker"] == 1
+    assert metrics["arms"]["trafilatura_precision"]["noTextOrError"] == 1
+    assert stored_html(db, tables(db), {**item, "rawSha256": "wrong"}) is None
+    db.close()
+
+
+def test_sample_prefers_original_forecast_version_and_never_guesses_ambiguous_raw():
+    db = create_db()
+    original = "Old body 관련 뉴스"
+    raw = b"<article>old</article>"
+    old_hash = add(db, 1, original, raw)
+    snapshot = census(db, tables(db))
+    version = exact_version(db, tables(db), 1, old_hash)
+    binding = {"articleId": 1, "bodySha256": old_hash, "forecastSha256": "forecast"}
+    report = {"collection": snapshot, "marketExposure": {
+        "versions": [version], "bindings": [binding]}}
+    plan = sample_plan(report)
+    assert len(plan) == 1
+    assert plan[0]["selection"] == "EXACT_FORECAST_VERSION"
+    assert plan[0]["rawSha256"] == sha(raw)
+    version["rawVariantAmbiguous"] = True
+    assert sample_plan(report)[0]["ineligibleReason"] == "AMBIGUOUS_RAW_VARIANTS"
+    assert sample_plan(report)[0]["rawSha256"] is None
+    db.close()
+
+
+def test_offline_extraction_recovers_archive_after_current_body_changes():
+    db = create_db()
+    old = "Old source related news"
+    raw = b"<article>Old source</article>"
+    old_hash = sha(old.encode())
+    add(db, 1, "New current body", b"new")
+    db.execute("INSERT INTO media_body_versions VALUES (?,?,?,?,?,?,?)",
+               (1, old, old_hash, sha(raw), raw, "HTML", "2026-11-30"))
+    item = {"articleId": 1, "bodySha256": old_hash, "rawSha256": sha(raw),
+            "observedAt": "2026-11-30", "ineligibleReason": None}
+    recovered = stored_html(db, tables(db), item)
+    assert recovered is not None
+    assert recovered[0] == old and recovered[1] == raw and recovered[3] == "media_body_versions"
     db.close()

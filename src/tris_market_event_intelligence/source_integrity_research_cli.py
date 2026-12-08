@@ -10,11 +10,13 @@ import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import UTC, datetime
+from importlib import import_module, metadata
 from pathlib import Path
 
 from tris_market_event_intelligence import autonomous_continuous_learning_cli as engine
 from tris_market_event_intelligence import target_relevance_research_cli as relevance
 from tris_market_event_intelligence.news_content_quality import classify
+from tris_market_event_intelligence.source_article_content import extract_html
 
 POLICY = "source-integrity-census-v1"
 # Indicators, not ground-truth labels. In particular related links may be legitimate.
@@ -320,11 +322,257 @@ def run(root: Path, out: Path) -> dict:
     })
 
 
+EXTRACTION_POLICY = "offline-extraction-comparison-v1"
+EXTRACTOR_VERSION = "2.0.0"
+PRIORITY_SOURCES = (
+    "asiaeconomy_all", "hankyung_all", "yna_economy", "sedaily_all", "zdnet_kr",
+    "edaily_all", "mk_all", "etnews_economy", "bbc_business", "cnbc_top",
+)
+ARMS = ("stored", "legacy_reextract", "trafilatura_default", "trafilatura_precision")
+PER_STRATUM = 5
+NUMERIC_TOKEN = re.compile(r"(?<!\w)\d[\d,.]*(?:\s*%|\s*bp|\s*조|\s*억|\s*만)?")
+# No output is admitted to training by this experiment.
+
+
+def sample_plan(census_report: dict) -> list[dict]:
+    """Fixed, outcome-independent selection from the already sealed census."""
+    records = {r["articleId"]: r for r in census_report["collection"]["records"]}
+    versions = {
+        (v["articleId"], v["bodySha256"]): v
+        for v in census_report["marketExposure"]["versions"]
+    }
+    selected = {}
+    for binding in census_report["marketExposure"]["bindings"]:
+        key = (binding["articleId"], binding["bodySha256"])
+        if key in selected:
+            selected[key]["forecastHashes"].append(binding["forecastSha256"])
+            continue
+        version = versions[key]
+        raw_options = [
+            loc for loc in version["locations"]
+            if loc["format"] == "HTML" and loc["rawIntegrity"] == "VERIFIED_RAW"
+            and loc["bodyIntegrity"] == "VERIFIED_BODY"
+        ]
+        candidate = min(raw_options, key=lambda loc: (loc["observedAt"], loc["location"])) if (
+            raw_options and not version["rawVariantAmbiguous"]
+        ) else None
+        selected[key] = {
+            "articleId": key[0], "bodySha256": key[1],
+            "source": records[key[0]]["source"],
+            "title": records[key[0]]["title"],
+            "markerStatus": version["markerStatus"],
+            "rawSha256": candidate["rawSha256"] if candidate else None,
+            "observedAt": candidate["observedAt"] if candidate else None,
+            "selection": "EXACT_FORECAST_VERSION",
+            "forecastHashes": [binding["forecastSha256"]],
+            "ineligibleReason": None if candidate else (
+                "AMBIGUOUS_RAW_VARIANTS" if version["rawVariantAmbiguous"] else "NO_VERIFIED_HTML"
+            ),
+        }
+    for source in PRIORITY_SOURCES:
+        for marker in ("MARKER_FLAGGED", "NO_MARKER_NOT_VERIFIED"):
+            pool = [
+                r for r in records.values()
+                if r["source"] == source and r["markerStatus"] == marker
+                and r["format"] == "HTML" and r["rawIntegrity"] == "VERIFIED_RAW"
+                and r["bodyIntegrity"] == "VERIFIED_BODY"
+                and (r["articleId"], r["bodySha256"]) not in selected
+            ]
+            pool.sort(key=lambda r: sha(
+                f"{EXTRACTION_POLICY}:{r['articleId']}:{r['bodySha256']}".encode()
+            ))
+            for item in pool[:PER_STRATUM]:
+                key = (item["articleId"], item["bodySha256"])
+                selected[key] = {
+                    "articleId": key[0], "bodySha256": key[1], "source": source,
+                    "title": item["title"], "markerStatus": marker,
+                    "rawSha256": item["rawSha256"], "observedAt": item["observedAt"],
+                    "selection": "PUBLISHER_STRATUM", "forecastHashes": [],
+                    "ineligibleReason": None,
+                }
+    return list(selected.values())
+
+
+def stored_html(db: sqlite3.Connection, available: set[str], item: dict) -> tuple | None:
+    """Require exact frozen body/raw/observation identity; allow archived originals."""
+    if item["ineligibleReason"]:
+        return None
+    params = (item["articleId"], item["bodySha256"], item["rawSha256"], item["observedAt"])
+    predicate = " WHERE article_id=? AND body_sha256=? AND raw_sha256=? AND observed_at=?"
+    urls = db.execute("SELECT url FROM articles WHERE id=?", (item["articleId"],)).fetchone()
+    if not urls:
+        return None
+    for table in ("article_full_text", *VERSION_TABLES):
+        if table not in available:
+            continue
+        for row in db.execute("SELECT " + COLUMNS + " FROM " + table + predicate, params):
+            body, body_hash, raw_hash, raw, kind, _observed = row
+            if (kind == "HTML" and check_body(body, body_hash) == "VERIFIED_BODY"
+                    and check_raw(raw, raw_hash) == "VERIFIED_RAW"):
+                return body, raw, urls[0], table
+    return None
+
+
+def normalize(text: str) -> str:
+    return " ".join(text.split())
+
+
+def extraction_record(text: str | None, original: str, *, error: str | None = None) -> dict:
+    if not isinstance(text, str) or not text.strip():
+        return {"status": "NO_TEXT" if error is None else "ERROR", "error": error,
+                "body": None, "bodySha256": None, "characters": 0, "markers": {},
+                "markerStatus": "NOT_SCREENABLE", "lengthRatio": None,
+                "originalNumericTokenRecall": None}
+    numbers = Counter(normalize(v) for v in NUMERIC_TOKEN.findall(original))
+    new = Counter(normalize(v) for v in NUMERIC_TOKEN.findall(text))
+    total = sum(numbers.values())
+    hits = sum((numbers & new).values())
+    found = indicators(text)
+    return {
+        "status": "TEXT_CANDIDATE", "error": None,
+        "body": text, "bodySha256": sha(text.encode()), "characters": len(text),
+        "markers": found, "markerStatus": "MARKER_FLAGGED" if found else "NO_MARKER_NOT_VERIFIED",
+        "lengthRatio": len(normalize(text)) / len(normalize(original)),
+        "originalNumericTokenRecall": hits / total if total else None,
+    }
+
+
+def compare_item(db: sqlite3.Connection, available: set[str], item: dict, extract) -> dict:
+    retrieved = stored_html(db, available, item)
+    if retrieved is None:
+        return {**item, "status": item["ineligibleReason"] or "EXACT_RAW_UNAVAILABLE",
+                "arms": {}, "semanticCompletenessVerified": False}
+    original, raw, url, location = retrieved
+    arms = {"stored": extraction_record(original, original)}
+    try:
+        legacy, _links = extract_html(raw, url, source=item["source"])
+        arms["legacy_reextract"] = extraction_record(legacy, original)
+    except (ValueError, UnicodeError) as exc:
+        arms["legacy_reextract"] = extraction_record(None, original, error=type(exc).__name__)
+    for name, precision in (("trafilatura_default", False), ("trafilatura_precision", True)):
+        try:
+            candidate = extract(raw, url=url, favor_precision=precision, include_comments=False,
+                                include_tables=True, include_links=False, deduplicate=False)
+            arms[name] = extraction_record(candidate, original)
+        except (ValueError, TypeError, RuntimeError, UnicodeError) as exc:
+            arms[name] = extraction_record(None, original, error=type(exc).__name__)
+    return {**item, "status": "COMPARED", "storageLocation": location, "arms": arms,
+            "url": url, "semanticCompletenessVerified": False}
+
+
+def extraction_metrics(rows: list[dict]) -> dict:
+    compared = [r for r in rows if r["status"] == "COMPARED"]
+    output = {"planned": len(rows), "compared": len(compared),
+              "availability": dict(Counter(r["status"] for r in rows)), "arms": {}}
+    for arm in ARMS:
+        candidates = [r["arms"][arm] for r in compared]
+        texts = [c for c in candidates if c["status"] == "TEXT_CANDIDATE"]
+        output["arms"][arm] = {
+            "textCandidates": len(texts), "noTextOrError": len(compared) - len(texts),
+            "markerFlagged": sum(c["markerStatus"] == "MARKER_FLAGGED" for c in texts),
+            "noMarkerNotVerified": sum(
+                c["markerStatus"] == "NO_MARKER_NOT_VERIFIED" for c in texts
+            ),
+            "flaggedToNoMarker": sum(
+                r["markerStatus"] == "MARKER_FLAGGED"
+                and r["arms"][arm]["markerStatus"] == "NO_MARKER_NOT_VERIFIED"
+                for r in compared
+            ),
+            "noMarkerToFlagged": sum(
+                r["markerStatus"] == "NO_MARKER_NOT_VERIFIED"
+                and r["arms"][arm]["markerStatus"] == "MARKER_FLAGGED"
+                for r in compared
+            ),
+            "lessThanHalfOriginalLength": sum(c["lengthRatio"] < .5 for c in texts),
+            "numericTokenRecallBelowHalf": sum(
+                c["originalNumericTokenRecall"] is not None
+                and c["originalNumericTokenRecall"] < .5 for c in texts
+            ),
+        }
+    return output
+
+
+def run_extraction(root: Path, out: Path, census_dir: Path) -> dict:
+    root = root.resolve()
+    if (out.is_symlink() or out.resolve().parent != root
+            or not out.name.startswith("p1-source-extraction-")):
+        raise ValueError("Separate p1-source-extraction-* directory required")
+    if census_dir.is_symlink() or census_dir.resolve().parent != root:
+        raise ValueError("Existing census directory under data root required")
+    db_path = root / "news.sqlite3"
+    if db_path.is_symlink() or not db_path.is_file():
+        raise ValueError("Existing regular source database required")
+    census_report = engine.read(census_dir / "source-integrity-report.json")
+    if (census_report["policy"] != POLICY
+            or census_report["status"] != "SOURCE_INTEGRITY_CENSUS_COMPLETE"):
+        raise ValueError("Completed sealed census required")
+    if metadata.version("trafilatura") != EXTRACTOR_VERSION:
+        raise ValueError("Install trafilatura==" + EXTRACTOR_VERSION + " for this experiment")
+    extract = import_module("trafilatura").extract
+    environment = {
+        name: metadata.version(name) for name in ("trafilatura", "lxml", "htmldate", "courlan", "justext")
+    }
+    out.mkdir(exist_ok=True)
+    with (out / ".lock").open("a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        plan = engine.seal(out / "extraction-plan.json", {
+            "policy": EXTRACTION_POLICY, "censusSha256": census_report["recordSha256"],
+            "environment": environment, "arms": list(ARMS), "sample": sample_plan(census_report),
+            "perPublisherMarkerStratum": PER_STRATUM, "outcomesUsedForSelection": False,
+        })
+        destination = out / "extraction-report.json"
+        if destination.exists():
+            saved = engine.read(destination)
+            if saved["planSha256"] != plan["recordSha256"]:
+                raise ValueError("Extraction report plan mismatch")
+            return saved
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            available = tables(db)
+            rows = [compare_item(db, available, item, extract) for item in plan["sample"]]
+            db.rollback()
+        by_source = {
+            source: extraction_metrics([r for r in rows if r["source"] == source])
+            for source in sorted({r["source"] for r in rows})
+        }
+        return engine.seal(destination, {
+            "policy": EXTRACTION_POLICY, "status": "EXTRACTION_COMPARISON_COMPLETE",
+            "planSha256": plan["recordSha256"], "censusSha256": census_report["recordSha256"],
+            "environment": environment, "completedAt": datetime.now(UTC).isoformat(),
+            "metrics": extraction_metrics(rows), "bySource": by_source,
+            "forecastVersionMetrics": extraction_metrics([
+                r for r in rows if r["selection"] == "EXACT_FORECAST_VERSION"
+            ]),
+            "rows": rows, "databaseModified": False, "sourceNetworkAccessed": False,
+            "modelCalls": 0, "semanticCompletenessVerified": False,
+            "marketPerformanceImprovementEstablished": False, "promotionAllowed": False,
+            "limitations": [
+                "Marker reduction and text length are diagnostics, not semantic quality scores.",
+                "Numeric retention uses contaminated stored text as reference; removed numbers may be noise.",
+                "Trafilatura and legacy extraction may lose genuine facts or retain unrelated text.",
+                "No candidate selected automatically; review original HTML and candidate body before reuse.",
+                "Same original forecast versions retained; no new price or direction prediction in this phase.",
+            ],
+        })
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--phase", choices=("census", "compare"), default="census")
+    parser.add_argument("--census-dir", type=Path)
     args = parser.parse_args()
+    if args.phase == "compare":
+        if args.census_dir is None:
+            parser.error("--census-dir is required for compare")
+        report = run_extraction(args.data_dir, args.output_dir, args.census_dir)
+        print(json.dumps({k: v for k, v in report.items() if k != "rows"},
+                         ensure_ascii=False, indent=2))
+        return
+    if args.census_dir is not None:
+        parser.error("--census-dir is only used for compare")
     report = run(args.data_dir, args.output_dir)
     summary = {k: v for k, v in report.items() if k not in ("collection", "marketExposure")}
     summary["collection"] = {k: v for k, v in report["collection"].items()
