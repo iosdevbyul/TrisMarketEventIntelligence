@@ -937,14 +937,361 @@ def run_validator(root: Path, out: Path, extraction_dir: Path) -> dict:
         })
 
 
+RECOVERY_POLICY = "publisher-candidate-recovery-v1"
+RECOVERY_SELECTORS = {
+    "asiaeconomy_all": "itemprop=articleBody",
+    "hankyung_all": "class=article-body",
+    "sedaily_all": "id=article-body",
+    "yna_economy": "tag=article",
+    "zdnet_kr": "zdnet:content-id-matches-url",
+    "edaily_all": "itemprop=articleBody",
+    "etnews_economy": "id=articleBody",
+    "mk_all": "itemprop=articleBody",
+}
+RELATED_HEADINGS = frozenset({
+    "관련기사", "관련뉴스", "추천기사", "함께보면좋은기사", "꼭봐야할주요뉴스",
+})
+EXTRA_UI = re.compile(
+    r"꼭\s*봐야\s*할\s*주요\s*뉴스|많이\s*본\s*뉴스|AI\s*기사요약|AI\s*추천\s*뉴스|"
+    r"이\s*기사를\s*추천합니다|오늘의\s*주요\s*뉴스|매일경제\s*AI\s*서비스|"
+    r"무단\s*전재\s*배포\s*금지|기사\s*공유|본문\s*글자\s*크기\s*조정",
+    re.IGNORECASE,
+)
+RIGHTS_NOTICE = re.compile(
+    r"AI\s*학습(?:\s*및\s*활용|\s*활용)?\s*(?:을\s*)?금지|"
+    r"AI\s*학습\s*활용\s*및\s*상업적\s*이용을\s*금합니다|"
+    r"재판매\s*및\s*DB\s*금지|무단\s*전재",
+    re.IGNORECASE,
+)
+ACCESS_NOTICE = re.compile(
+    r"무료\s*열람\s*혜택|구독하고\s*무제한으로|구독자\s*전용|유료\s*회원\s*전용"
+)
+HOLDOUT_PER_STRATUM = 3
+
+
+def compact(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
+def related_module(probe: StructureProbe, index: int) -> bool:
+    """Require a heading and >=2 distinct links, with no other prose."""
+    outside = []
+    links = set()
+    pending = [index]
+    while pending:
+        part = pending.pop()
+        if isinstance(part, str):
+            outside.append(part)
+            continue
+        node = probe.nodes[part]
+        if excluded(node):
+            continue
+        if node["tag"] == "a" and node["attrs"].get("href"):
+            if node_text(probe, part, clean=True).strip():
+                links.add(node["attrs"]["href"])
+                continue
+        pending.extend(reversed(node["parts"]))
+    if len(links) < 2:
+        return False
+    text = compact(" ".join(outside))
+    # Only link-list dates/punctuation are permissible outside the anchor texts.
+    text = re.sub(r"\d{4}[./-]\d{1,2}[./-]\d{1,2}", "", text)
+    text = re.sub(r"[·•:;|,.()\[\]–—-]", "", text)
+    return text in RELATED_HEADINGS
+
+
+def publisher_body(probe: StructureProbe, index: int) -> tuple[str, list[dict]]:
+    """Remove proven link modules only, preserving following siblings."""
+    removed = []
+    pieces = []
+    pending = list(reversed(probe.nodes[index]["parts"]))
+    while pending:
+        part = pending.pop()
+        if isinstance(part, str):
+            pieces.append(part)
+            continue
+        node = probe.nodes[part]
+        if excluded(node):
+            continue
+        if node["tag"] in {"div", "section", "ul", "ol", "article"} and related_module(probe, part):
+            text = node_text(probe, part, clean=False)
+            removed.append({"bodySha256": sha(text.encode()), "characters": len(text),
+                            "id": node["attrs"].get("id", ""),
+                            "classes": node["attrs"].get("class", "").split()})
+            continue
+        pending.extend(reversed(node["parts"]))
+    return normalize(" ".join(pieces)), removed
+
+
+def recovery_candidate(raw: bytes, original: str, title: str, source: str, url: str) -> dict:
+    result = {"status": "REVIEW_REQUIRED", "selector": RECOVERY_SELECTORS.get(source),
+              "issues": [], "body": None, "bodySha256": None, "removedModules": [],
+              "rightsNotices": [], "approvedForTraining": False}
+    issues = result["issues"]
+    # Notices remain in the original and separately in the audit, not a license decision.
+    if len(raw) > MAX_HTML_BYTES:
+        issues.append("HTML_TOO_LARGE")
+        return result
+    probe = StructureProbe()
+    probe.feed(raw.decode("utf-8-sig", errors="replace"))
+    probe.close()
+    rendered = node_text(probe, 0, clean=False)
+    result["rightsNotices"] = sorted({
+        match.group() for match in RIGHTS_NOTICE.finditer(original + "\n" + rendered)
+    })
+    if result["rightsNotices"]:
+        issues.append("RIGHTS_REVIEW_REQUIRED")
+    if ACCESS_NOTICE.search(original + "\n" + rendered):
+        issues.append("ACCESS_LIMIT_REVIEW_REQUIRED")
+    if title.startswith("[포토]"):
+        issues.append("PHOTO_CAPTION_NOT_FULL_EVENT_ARTICLE")
+    if result["selector"] is None:
+        issues.append("NO_OBSERVED_PUBLISHER_RULE")
+        return result
+    page_titles = [*probe.page_titles, *[
+        node_text(probe, i, clean=False) for i, node in enumerate(probe.nodes)
+        if node["tag"] in {"h1", "title"}
+    ]]
+    title_candidates = {title_key(t) for t in page_titles}
+    if source == "mk_all":
+        title_candidates.update(
+            title_key(t.removesuffix(" - 매일경제"))
+            for t in page_titles if t.endswith(" - 매일경제")
+        )
+    if title_key(title) not in title_candidates:
+        issues.append("TITLE_IDENTITY_UNCONFIRMED")
+        return result
+    matches = []
+    pending = [0]
+    while pending:
+        index = pending.pop()
+        node = probe.nodes[index]
+        if excluded(node):
+            continue
+        pending.extend(reversed([p for p in node["parts"] if isinstance(p, int)]))
+        if result["selector"] in selectors(node, source, url):
+            matches.append(index)
+    result["matchingRegions"] = len(matches)
+    if len(matches) != 1:
+        issues.append("MISSING_OR_AMBIGUOUS_BODY_REGION")
+        return result
+    body, removed = publisher_body(probe, matches[0])
+    if not body:
+        issues.append("NO_BODY")
+        return result
+    result.update({"body": body, "bodySha256": sha(body.encode()), "removedModules": removed,
+                   "characters": len(body), "markers": indicators(body)})
+    if indicators(body) or EXTRA_UI.search(body):
+        issues.append("RESIDUAL_UI_OR_MARKER")
+    if len(body) < 160:
+        issues.append("SHORT_BODY_REVIEW_REQUIRED")
+    # Even an unflagged candidate is not semantically verified.
+    result["status"] = "BODY_CANDIDATE_REVIEW_REQUIRED"
+    return result
+
+
+def recovery_holdout(census_report: dict, old_sample: list[dict]) -> list[dict]:
+    """Select a distinct captured-source sample, never use prices or outcomes."""
+    ids = {r["articleId"] for r in old_sample}
+    hashes = {r["bodySha256"] for r in old_sample}
+    raws = {r["rawSha256"] for r in old_sample}
+    titles = {title_key(r["title"]) for r in old_sample}
+    chosen = []
+    for source in RECOVERY_SELECTORS:
+        for marker in ("MARKER_FLAGGED", "NO_MARKER_NOT_VERIFIED"):
+            pool = [
+                r for r in census_report["collection"]["records"]
+                if r["source"] == source and r["markerStatus"] == marker
+                and r["format"] == "HTML" and r["bodyIntegrity"] == "VERIFIED_BODY"
+                and r["rawIntegrity"] == "VERIFIED_RAW"
+            ]
+            pool.sort(key=lambda r: sha(
+                f"{RECOVERY_POLICY}:{r['articleId']}:{r['bodySha256']}".encode()
+            ))
+            count = 0
+            for row in pool:
+                title = title_key(row["title"])
+                if (row["articleId"] in ids or row["bodySha256"] in hashes
+                        or row["rawSha256"] in raws or title in titles):
+                    continue
+                chosen.append({
+                    **{k: row[k] for k in ("articleId", "bodySha256", "rawSha256", "observedAt",
+                                           "source", "title", "markerStatus")},
+                    "selection": "DISTINCT_SOURCE_SAMPLE", "forecastHashes": [],
+                    "ineligibleReason": None,
+                })
+                ids.add(row["articleId"])
+                hashes.add(row["bodySha256"])
+                raws.add(row["rawSha256"])
+                titles.add(title)
+                count += 1
+                if count == HOLDOUT_PER_STRATUM:
+                    break
+    return chosen
+
+
+def recovery_comparison(body: str, other: str | None) -> dict:
+    if not other:
+        return {"available": False}
+    a, b = compact(body), compact(other)
+    left, right = numeric_counts(body), numeric_counts(other)
+    hits = sum((left & right).values())
+    return {"available": True, "exactTextIgnoringWhitespace": a == b,
+            "candidateContainedInOther": a in b, "otherContainedInCandidate": b in a,
+            "candidateNumericRecallAgainstOther": hits / sum(right.values()) if right else None,
+            "otherNumericRecallAgainstCandidate": hits / sum(left.values()) if left else None,
+            "candidateOnlyNumbers": dict(left - right), "otherOnlyNumbers": dict(right - left)}
+
+
+def recovery_item(db: sqlite3.Connection, available: set[str], item: dict,
+                  prior: dict | None, extract) -> dict:
+    retrieved = stored_html(db, available, item)
+    if retrieved is None:
+        return {**item, "status": "EXACT_RAW_UNAVAILABLE", "candidate": None}
+    original, raw, url, _location = retrieved
+    if prior is None:
+        prior = compare_item(db, available, item, extract)
+    if prior["status"] != "COMPARED" or prior["arms"]["stored"]["body"] != original:
+        raise ValueError("Comparison evidence mismatch")
+    try:
+        candidate = recovery_candidate(raw, original, item["title"], item["source"], url)
+    except (ValueError, RecursionError) as exc:
+        return {**item, "status": "STRUCTURE_UNAVAILABLE", "error": str(exc), "candidate": None}
+    comparisons = {}
+    if candidate["body"]:
+        for arm, record in prior["arms"].items():
+            if record["body"] is not None and sha(record["body"].encode()) != record["bodySha256"]:
+                raise ValueError("Prior arm body hash mismatch")
+            comparisons[arm] = recovery_comparison(candidate["body"], record["body"])
+    return {**item, "status": "COMPARED", "candidate": candidate, "comparisons": comparisons}
+
+
+def recovery_summary(rows: list[dict]) -> dict:
+    candidates = [r["candidate"] for r in rows if r.get("candidate") is not None]
+    bodies = [c for c in candidates if c["body"]]
+    return {"planned": len(rows), "availability": dict(Counter(r["status"] for r in rows)),
+            "bodyCandidates": len(bodies),
+            "withoutListedIssues": sum(not c["issues"] for c in bodies),
+            "issues": dict(Counter(i for c in candidates for i in c["issues"])),
+            "articlesWithRemovedModules": sum(bool(c["removedModules"]) for c in bodies),
+            "removedModules": sum(len(c["removedModules"]) for c in bodies),
+            "approvedForTraining": 0}
+
+
+def run_recovery(root: Path, out: Path, census_dir: Path, extraction_dir: Path,
+                 validator_dir: Path) -> dict:
+    root = root.resolve()
+    for directory in (census_dir, extraction_dir, validator_dir, out):
+        if directory.is_symlink() or directory.resolve().parent != root:
+            raise ValueError("All research directories must be direct data-root children")
+    if not out.name.startswith("p1-source-recovery-"):
+        raise ValueError("Separate recovery output required")
+    census_report = engine.read(census_dir / "source-integrity-report.json")
+    plan = engine.read(extraction_dir / "extraction-plan.json")
+    report = engine.read(extraction_dir / "extraction-report.json")
+    validator = engine.read(validator_dir / "validator-report.json")
+    if (census_report["status"] != "SOURCE_INTEGRITY_CENSUS_COMPLETE"
+            or report["status"] != "EXTRACTION_COMPARISON_COMPLETE"
+            or validator["status"] != "PUBLISHER_STRUCTURE_REVIEW_READY"
+            or plan["censusSha256"] != census_report["recordSha256"]
+            or report["censusSha256"] != census_report["recordSha256"]
+            or report["planSha256"] != plan["recordSha256"]
+            or validator["extractionPlanSha256"] != plan["recordSha256"]
+            or validator["extractionReportSha256"] != report["recordSha256"]):
+        raise ValueError("Prior sealed evidence mismatch")
+    for item, prior, checked in zip(plan["sample"], report["rows"], validator["rows"], strict=True):
+        if any(prior[k] != v for k, v in item.items()) or any(
+            checked[k] != item[k] for k in ("articleId", "bodySha256", "rawSha256", "observedAt")
+        ):
+            raise ValueError("Prior sample identity mismatch")
+    if metadata.version("trafilatura") != EXTRACTOR_VERSION:
+        raise ValueError("Install the pinned extraction environment")
+    environment = {
+        name: metadata.version(name) for name in ("trafilatura", "lxml", "htmldate", "courlan", "justext")
+    }
+    if environment != report["environment"]:
+        raise ValueError("Original extraction environment differs")
+    extract = import_module("trafilatura").extract
+    db_path = root / "news.sqlite3"
+    if db_path.is_symlink() or not db_path.is_file():
+        raise ValueError("Existing regular source database required")
+    out.mkdir(exist_ok=True)
+    with (out / ".lock").open("a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        recovery_plan = engine.seal(out / "recovery-plan.json", {
+            "policy": RECOVERY_POLICY, "validatorSha256": validator["recordSha256"],
+            "extractionSha256": report["recordSha256"], "censusSha256": census_report["recordSha256"],
+            "selectors": RECOVERY_SELECTORS, "environment": environment,
+            "developmentSample": plan["sample"],
+            "distinctSample": recovery_holdout(census_report, plan["sample"]),
+            "outcomesUsedForSelection": False,
+        })
+        destination = out / "recovery-report.json"
+        if destination.exists():
+            saved = engine.read(destination)
+            if saved["planSha256"] != recovery_plan["recordSha256"]:
+                raise ValueError("Recovery report binding mismatch")
+            return saved
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            available = tables(db)
+            development = [
+                recovery_item(db, available, item, prior, extract)
+                for item, prior in zip(plan["sample"], report["rows"], strict=True)
+            ]
+            distinct = [
+                recovery_item(db, available, item, None, extract)
+                for item in recovery_plan["distinctSample"]
+            ]
+            db.rollback()
+        return engine.seal(destination, {
+            "policy": RECOVERY_POLICY, "status": "RECOVERY_CANDIDATE_REVIEW_READY",
+            "planSha256": recovery_plan["recordSha256"],
+            "completedAt": datetime.now(UTC).isoformat(),
+            "development": recovery_summary(development), "distinctSample": recovery_summary(distinct),
+            "bySource": {
+                source: {"development": recovery_summary([r for r in development if r["source"] == source]),
+                         "distinctSample": recovery_summary([r for r in distinct if r["source"] == source])}
+                for source in sorted({r["source"] for r in development + distinct})
+            },
+            "forecastVersions": recovery_summary([
+                r for r in development if r["selection"] == "EXACT_FORECAST_VERSION"
+            ]),
+            "developmentRows": development, "distinctRows": distinct,
+            "databaseModified": False, "sourceNetworkAccessed": False, "modelCalls": 0,
+            "semanticCompletenessVerified": False, "approvedForTraining": False,
+            "promotionAllowed": False, "marketPerformanceImprovementEstablished": False,
+            "limitations": [
+                "Selectors observed in development samples; separate source sample is not a market holdout.",
+                "Link-only modules removed only with explicit heading and >=2 distinct links; other UI may remain.",
+                "Numeric and text agreement with another extractor is not semantic truth or completeness.",
+                "Rights and access notices are review signals; no permission to train is inferred.",
+                "No automatic admission, production parser change, or new market evaluation.",
+            ],
+        })
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--phase", choices=("census", "compare", "validate"), default="census")
+    parser.add_argument("--phase", choices=("census", "compare", "validate", "recover"), default="census")
     parser.add_argument("--census-dir", type=Path)
     parser.add_argument("--extraction-dir", type=Path)
+    parser.add_argument("--validator-dir", type=Path)
     args = parser.parse_args()
+    if args.phase == "recover":
+        if args.census_dir is None or args.extraction_dir is None or args.validator_dir is None:
+            parser.error("--census-dir, --extraction-dir and --validator-dir required")
+        report = run_recovery(args.data_dir, args.output_dir, args.census_dir,
+                              args.extraction_dir, args.validator_dir)
+        print(json.dumps({k: v for k, v in report.items()
+                          if k not in ("developmentRows", "distinctRows")},
+                         ensure_ascii=False, indent=2))
+        return
+    if args.validator_dir is not None:
+        parser.error("--validator-dir is only used for recover")
     if args.phase == "validate":
         if args.extraction_dir is None or args.census_dir is not None:
             parser.error("--extraction-dir is required for validate")
