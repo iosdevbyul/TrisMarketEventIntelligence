@@ -1,12 +1,12 @@
 {
-  "id": "P1-2a",
-  "title": "Source Evidence Integrity — database-wide diagnosis and offline recovery",
-  "mission": "Resolve observed article-body contamination as a prerequisite to matched target relevance and actual market prediction research. Preserve immutable original source, forecasts and outcomes.",
+  "id": "P1-2a-archive",
+  "title": "Official historical source acquisition and actual market replay",
+  "mission": "Unblock actual event-to-market evaluation using bounded first-party dated Fed/BLS archive captures and existing observed price history. Keep residual publisher recovery research separate and immutable; no assumption of media training rights.",
   "decision": {
-    "previous": "P1-2",
-    "userApproval": "해 (approval of source-integrity diagnosis and recovery proposal)",
-    "evidence": "PR #310 actual report 7382b50ffa65dd95b0dd216fb6b1db5af15fe70e32d46c97fa03ac66bf4af89c: reviewed 39, retained 5, absolute 0/5; explicit related-content markers and irrelevant historical facts in cited evidence.",
-    "status": "v1 gate rejected for adoption; research-only tooling merged."
+    "previous": "P1-2a",
+    "userApproval": "다음 (following explicit proposal for Official Historical Event Acquisition and scope change); earlier approval: 잔여 오염 해결과 데이터 이용 가능성 분류를 진행하면서, 본래의 주가 예측 연구로 복귀하는 것 시작해",
+    "evidence": "PR #317 actual report 0fe795e3bf71806ccc87fe7d6586e3f8ce674f59ad21365f0b8841f1597c9f9a: residual flags 64→51, 13 ZDNet cleared; 78 official inventory, 72 incomplete HTML, 3 wrong type, 3 non-dated, selected 0, no market evaluation. PR #317 merged research-only at 050fa5e3ab625f0001bde22c6b6de8fef9d15bbe.",
+    "status": "Minimum evidenced data acquisition blocker; P1-2a source quality work partially improved, not completed; no prediction improvement demonstrated."
   },
   "orderedProblems": [
     "P1 Economic-market mismatch",
@@ -17,25 +17,29 @@
   ],
   "p1Sequence": [
     "P1-1 completed diagnosis",
-    "P1-2: a source integrity, b target relevance re-evaluation, c same-market-outcome comparison, d independent validation",
+    "P1-2: a source integrity including bounded official archive acquisition pilot; b target relevance re-evaluation; c same-market-outcome comparison; d independent validation",
     "P1-3 Economic pressure and surprise enhancement",
     "P1-4 Similar event experience learning",
     "P1-5 Integrated model comparison",
     "P1-6 Independent validation"
   ],
   "acceptance": [
-    "Read-only census of every discovered article and stored current body/raw pair; distinguish missing capture, digest errors, explicit contamination indicators and no-marker-not-verified. Count by publisher/format and preserved original availability.",
-    "Bind exposed P1-1/P1-2 forecast and actual price observations to exact body version; show affected original pairs and missing versions without deleting errors. Do not infer all historic experiences are represented.",
-    "Compare offline extraction candidates from hash-verified stored raw HTML on a fixed sample; retain source timestamps and hashes, separate outputs, no current-web substitution or semantic correctness claim.",
-    "Keep official PDF/SEC handling distinct, no blanket text truncation. Inspect actual audit and candidate quality before accepting clean-source changes or P1-2b."
+    "Inspect existing historical adjusted-close data coverage by existing instrument and benchmark using date metadata only for source selection; never choose events by direction, realized returns or outcome availability of individual predictions.",
+    "Explicit bounded opt-in acquisition of dated first-party FOMC statements and BLS CPI/PPI/employment archived HTML from official archive index links, within frozen price date range. Preserve index/release bytes, SHA-256, URL, retrieval clock, declared date/time evidence, revision uncertainty, policy references and failures. Respect access restrictions, bounded request counts, no bypass or arbitrary URL fetching.",
+    "Use separate create-only research artifacts, not operational DB; preserve original old forecasts, source records and outcomes. Distinguish later archive capture from first public availability; never call retrospective archive PIT-qualified. Source quality and third-party rights checks remain required.",
+    "Freeze source-only cohort, mappings, model, targets and evaluation window before inference and realized price access. Reuse existing Gemma4 forecasting, TrisLocalAI provenance, H1/H5 actual absolute/relative market evaluation; report counts, abstentions, failures, coverage, unique windows, confusion metrics where supported. Zero scored is explicit blocker, not success.",
+    "Keep residual media issues and rights classifications separate; inspect actual source completeness and pilot outcomes before any learning or P1-2b transition. No source refetch substitution for old historical evidence."
   ],
   "nonGoals": [
-    "No new collector scheduling, production parser activation, DB updates, deletion, current-page refetch as historical evidence, target universe expansion, model promotion or new prediction algorithms.",
-    "No P1-2b/c/d or P1-3 implementation before the read-only census and candidate evidence are reviewed. No automatic admission of cleaned bodies to training."
+    "No production DB writes, scheduled/continuous collection, media inference or rights assumptions, general crawler, new price provider, new prediction algorithm, model promotion, trading or unapproved training.",
+    "No fabricated source timestamp, archive-as-original-time availability claim, outcome-informed selection, existing artifact overwrite, or independent future performance claim. No unrelated new data sources, P1-2b/c/d or P1-3 implementation before actual pilot review."
   ],
   "allowedPaths": [
     "src/tris_market_event_intelligence/source_integrity_research_cli.py",
     "tests/test_source_integrity_research.py",
-    "docs/source-integrity-research.md"
+    "docs/source-integrity-research.md",
+    "src/tris_market_event_intelligence/official_archive_market_cli.py",
+    "tests/test_official_archive_market.py",
+    "docs/official-archive-market.md"
   ]
 }
