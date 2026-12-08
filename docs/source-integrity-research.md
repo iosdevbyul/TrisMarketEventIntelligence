@@ -161,3 +161,53 @@ arms; no inference or market results used for source selection. Preserve
 every unavailable or unresolved record. Review actual candidate quality
 before full recovery or any authorized training/forecast usage. No DB
 mutation or production parser replacement.
+
+## P1-2a — bounded residual recovery and official-source historical market pilot
+
+Actual report d446a915f7945d9f79cd8cdd66dda8d76780999d5e477adc826c032eea47d1e0:
+203 source records, 165 body candidates, 64 residual markers, 142 rights review
+signals, 31 removed modules; original forecast subset 74/80 candidates, 32
+residual markers and 70 rights signals. No permission or clean-body approval.
+User approved parallel residual work and return to market prediction research.
+
+Track A: keep previous results unchanged; use a separate conservative
+candidate extractor supporting adjacent heading/link lists and date/time
+metadata, preserving following substantive paragraphs. Log remaining marker
+DOM ancestry, separate technical issues, generic reuse notices, explicit AI
+restrictions and access signals. Absence of notice never grants permission.
+No media inference or training, no broad production parser rewrite.
+
+Track B: only narrow dated first-party HTML FOMC statements and archived BLS
+releases qualify as official text research candidates. Official policy sources:
+https://www.federalreserve.gov/disclaimer.htm and
+https://www.bls.gov/opub/copyright-information.htm. Exclude third-party or
+restriction signals, mutable BLS release paths, inconsistent times, raw/body
+hash mismatch, title or re-extraction disagreement. Policy applies to
+first-party text, not all SEC filings, photos, or every website item.
+No assertion of legal permission for unrelated material. Review timing:
+same-day captures and later archived captures are distinct, later captures
+not point-in-time qualified. Both are exposed historical replay, not independent
+prospective forecasts.
+
+Freeze source-only selection, mapping hash, exact source packet and model before
+inference. Use existing fresh forecast inference and coordinator provenance,
+then seal individual and aggregate forecasts before opening actual stored price
+CSV. Existing next-session H1/H5 outcome evaluator, absolute and benchmark
+relative counts separately by timing. No training, no changed prediction
+algorithm, no model promotion. Data coverage and no-forecast cases retained.
+A price snapshot is existing stored data; hash it, don't claim independent
+verification. Immediate publication reaction not measured by daily close windows.
+
+```sh
+DATA="$HOME/Library/Application Support/TrisMarketEventIntelligence"
+PYTHONPATH="$PWD/src" python -m tris_market_event_intelligence.source_integrity_research_cli \
+  --phase resume --data-dir "$DATA" \
+  --recovery-dir "$DATA/p1-source-recovery-v1" \
+  --output-dir "$DATA/p1-source-resume-v1" --limit 20 --model gemma4:e2b
+```
+
+Requires existing original source database, mappings and actual historical
+adjusted daily prices, and installed TrisLocalAI. No new extraction
+dependency. If zero eligible captures, report unscored explicitly; don't
+silently relax safeguards. Inspect actual report and remaining DOM ancestry
+before any further scope transition or bulk source recovery.

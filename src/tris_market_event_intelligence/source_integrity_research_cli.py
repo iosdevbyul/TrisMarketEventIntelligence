@@ -9,13 +9,21 @@ import re
 import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from html.parser import HTMLParser
 from importlib import import_module, metadata
 from pathlib import Path
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+import httpx
 
 from tris_market_event_intelligence import autonomous_continuous_learning_cli as engine
+from tris_market_event_intelligence import fresh_market_forecast_cli as fresh
+from tris_market_event_intelligence import prospective_channel_validation_cli as forward
 from tris_market_event_intelligence import target_relevance_research_cli as relevance
+from tris_market_event_intelligence.local_ai_adapter import approved_digest, capture_inference
+from tris_market_event_intelligence.market_outcome_validation_cli import _mappings, _prices
 from tris_market_event_intelligence.news_content_quality import classify
 from tris_market_event_intelligence.source_article_content import MAX_HTML_BYTES, extract_html
 
@@ -1023,7 +1031,8 @@ def publisher_body(probe: StructureProbe, index: int) -> tuple[str, list[dict]]:
     return normalize(" ".join(pieces)), removed
 
 
-def recovery_candidate(raw: bytes, original: str, title: str, source: str, url: str) -> dict:
+def recovery_candidate(raw: bytes, original: str, title: str, source: str, url: str,
+                       *, body_extractor=publisher_body) -> dict:
     result = {"status": "REVIEW_REQUIRED", "selector": RECOVERY_SELECTORS.get(source),
               "issues": [], "body": None, "bodySha256": None, "removedModules": [],
               "rightsNotices": [], "approvedForTraining": False}
@@ -1075,7 +1084,7 @@ def recovery_candidate(raw: bytes, original: str, title: str, source: str, url: 
     if len(matches) != 1:
         issues.append("MISSING_OR_AMBIGUOUS_BODY_REGION")
         return result
-    body, removed = publisher_body(probe, matches[0])
+    body, removed = body_extractor(probe, matches[0])
     if not body:
         issues.append("NO_BODY")
         return result
@@ -1272,15 +1281,528 @@ def run_recovery(root: Path, out: Path, census_dir: Path, extraction_dir: Path,
         })
 
 
+RESUME_POLICY = "source-integrity-official-market-pilot-v1"
+OFFICIAL_SOURCES = {
+    "fed_all": "FED", "fed_monetary": "FED", "bls_cpi": "BLS",
+    "bls_ppi": "BLS", "bls_employment": "BLS", "bls_latest": "BLS",
+}
+OFFICIAL_POLICIES = {
+    "FED": "https://www.federalreserve.gov/disclaimer.htm",
+    "BLS": "https://www.bls.gov/opub/copyright-information.htm",
+}
+AI_RESTRICTION = re.compile(
+    r"(?:AI|인공지능)\s*(?:학습|훈련|활용|이용)[^\n.。]{0,65}(?:금지|금합니다|허용하지)",
+    re.IGNORECASE,
+)
+REUSE_RESTRICTION = re.compile(r"재판매\s*및\s*DB\s*금지|무단\s*전재|all rights reserved",
+                               re.IGNORECASE)
+THIRD_PARTY = re.compile(r"(?:copyright|©)\s*(?:19|20)\d{2}|used by permission|third.party copyright",
+                         re.IGNORECASE)
+EXTRA_ACCESS = re.compile(r"구독자\s*전용|유료\s*회원\s*전용|무료\s*열람\s*혜택|"
+                          r"subscribe to (?:read|continue)|sign in to (?:read|continue)",
+                          re.IGNORECASE)
+DATE_META = re.compile(r"\d{4}[./-]\d{1,2}[./-]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?")
+PURE_UI = frozenset({
+    "기사스크랩", "기사공유", "광고닫기", "광고건너뛰기", "본문글자크기조정",
+    "AI기사요약", "+구독", "관련기사", "관련뉴스", "함께보면좋은기사",
+})
+
+
+def notice_categories(text: str) -> list[str]:
+    result = []
+    if AI_RESTRICTION.search(text):
+        result.append("EXPLICIT_AI_RESTRICTION_SIGNAL")
+    if REUSE_RESTRICTION.search(text) or RIGHTS_NOTICE.search(text):
+        result.append("COPYRIGHT_OR_REUSE_NOTICE")
+    if EXTRA_ACCESS.search(text) or ACCESS_NOTICE.search(text):
+        result.append("ACCESS_LIMIT_SIGNAL")
+    if THIRD_PARTY.search(text):
+        result.append("POSSIBLE_THIRD_PARTY_RIGHTS")
+    return result or ["NO_NOTICE_NOT_PERMISSION"]
+
+
+def link_list_only(probe: StructureProbe, index: int, *, require_heading: bool) -> bool:
+    outside = []
+    links = set()
+    pending = [index]
+    while pending:
+        part = pending.pop()
+        if isinstance(part, str):
+            outside.append(part)
+            continue
+        node = probe.nodes[part]
+        if excluded(node):
+            continue
+        if (node["tag"] == "a" and node["attrs"].get("href")
+                and node_text(probe, part, clean=True).strip()):
+            links.add(node["attrs"]["href"])
+            continue
+        pending.extend(reversed(node["parts"]))
+    text = compact(DATE_META.sub("", " ".join(outside)))
+    text = re.sub(r"[·•:;|,.()\[\]–—-]", "", text)
+    return len(links) >= 2 and (text in RELATED_HEADINGS if require_heading else not text)
+
+
+def publisher_body_v2(probe: StructureProbe, index: int) -> tuple[str, list[dict]]:
+    """Delete only bounded UI/link blocks, including adjacent heading/list pairs."""
+    removed = []
+    pieces = []
+
+    def record(part: int, reason: str) -> None:
+        node = probe.nodes[part]
+        text = node_text(probe, part, clean=False)
+        removed.append({"bodySha256": sha(text.encode()), "characters": len(text),
+                        "id": node["attrs"].get("id", ""),
+                        "classes": node["attrs"].get("class", "").split(), "reason": reason})
+
+    def visit(parent: int) -> None:
+        parts = probe.nodes[parent]["parts"]
+        pos = 0
+        while pos < len(parts):
+            part = parts[pos]
+            pos += 1
+            if isinstance(part, str):
+                pieces.append(part)
+                continue
+            node = probe.nodes[part]
+            if excluded(node):
+                continue
+            tag = node["tag"]
+            text = node_text(probe, part, clean=True) if tag in {
+                "div", "section", "ul", "ol", "h2", "h3", "h4", "strong", "span", "a"
+            } else ""
+            key = compact(text).rstrip(":")
+            if tag in {"div", "section", "ul", "ol"} and link_list_only(
+                probe, part, require_heading=True
+            ):
+                record(part, "HEADING_AND_LINKS_ONLY")
+                continue
+            if (key in RELATED_HEADINGS and pos < len(parts) and isinstance(parts[pos], int)
+                    and probe.nodes[parts[pos]]["tag"] in {"div", "section", "ul", "ol"}
+                    and link_list_only(probe, parts[pos], require_heading=False)):
+                record(part, "ADJACENT_RELATED_HEADING")
+                record(parts[pos], "ADJACENT_LINK_LIST_ONLY")
+                pos += 1
+                continue
+            if tag in {"a", "span"} and key in PURE_UI and key not in RELATED_HEADINGS:
+                record(part, "EXACT_UI_CONTROL")
+                continue
+            visit(part)
+
+    visit(index)
+    return normalize(" ".join(pieces)), removed
+
+
+def residual_ancestry(raw: bytes, title: str, source: str, url: str) -> list[dict]:
+    probe = StructureProbe()
+    probe.feed(raw.decode("utf-8-sig", errors="replace"))
+    probe.close()
+    wanted = RECOVERY_SELECTORS.get(source)
+    paths = []
+    pending = [(0, [], False)]
+    while pending:
+        index, ancestors, inside = pending.pop()
+        node = probe.nodes[index]
+        if excluded(node):
+            continue
+        entry = {"tag": node["tag"], "id": node["attrs"].get("id", ""),
+                 "classes": node["attrs"].get("class", "").split()}
+        path = [*ancestors, entry]
+        inside = inside or (wanted is not None and wanted in selectors(node, source, url))
+        direct = normalize(" ".join(p for p in node["parts"] if isinstance(p, str)))
+        if inside and (indicators(direct) or EXTRA_UI.search(direct)):
+            paths.append({"path": path[-6:], "text": direct[:240], "markers": indicators(direct)})
+        pending.extend((p, path, inside) for p in reversed(node["parts"]) if isinstance(p, int))
+    return paths[:40]
+
+
+def residual_review(db: sqlite3.Connection, available: set[str], item: dict) -> dict:
+    identity = {k: item[k] for k in ("articleId", "source", "bodySha256", "rawSha256", "observedAt")}
+    retrieved = stored_html(db, available, item)
+    if retrieved is None:
+        return {**identity, "status": "EXACT_RAW_UNAVAILABLE"}
+    original, raw, url, _location = retrieved
+    try:
+        candidate = recovery_candidate(raw, original, item["title"], item["source"], url,
+                                       body_extractor=publisher_body_v2)
+        probe = StructureProbe()
+        probe.feed(raw.decode("utf-8-sig", errors="replace"))
+        probe.close()
+        notices = notice_categories(original + "\n" + node_text(probe, 0, clean=False))
+        ancestry = residual_ancestry(raw, item["title"], item["source"], url)
+    except (ValueError, RecursionError) as exc:
+        return {**identity, "status": "STRUCTURE_UNAVAILABLE", "error": type(exc).__name__}
+    previous = item.get("candidate")
+    technical = [i for i in candidate["issues"] if i not in {
+        "RIGHTS_REVIEW_REQUIRED", "ACCESS_LIMIT_REVIEW_REQUIRED"
+    }]
+    return {**identity, "status": "REVIEWED", "noticeCategories": notices,
+            "technicalIssues": technical, "candidate": candidate,
+            "previousBodyCandidate": bool(previous and previous["body"]),
+            "previousResidual": bool(previous and "RESIDUAL_UI_OR_MARKER" in previous["issues"]),
+            "residualAncestry": ancestry, "permissionEstablished": False}
+
+
+def residual_summary(rows: list[dict]) -> dict:
+    compared = [r for r in rows if r["status"] == "REVIEWED"]
+    return {
+        "planned": len(rows), "availability": dict(Counter(r["status"] for r in rows)),
+        "bodyCandidates": sum(bool(r["candidate"]["body"]) for r in compared),
+        "technicalIssues": dict(Counter(i for r in compared for i in r["technicalIssues"])),
+        "noticeCategories": dict(Counter(i for r in compared for i in r["noticeCategories"])),
+        "residualClearedWithBody": sum(
+            r["previousResidual"] and bool(r["candidate"]["body"])
+            and "RESIDUAL_UI_OR_MARKER" not in r["technicalIssues"] for r in compared
+        ),
+        "newResidual": sum(not r["previousResidual"] and "RESIDUAL_UI_OR_MARKER" in r["technicalIssues"]
+                           for r in compared),
+        "approvedForTraining": 0,
+    }
+
+
+def official_release(source: str, url: str, published: datetime) -> tuple[str, str] | None:
+    """Only dated first-party release paths, not rolling current release pages."""
+    try:
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" or parsed.username or parsed.password
+                or parsed.port not in (None, 443) or parsed.fragment):
+            return None
+    except ValueError:
+        return None
+    group = OFFICIAL_SOURCES.get(source)
+    day = published.astimezone(ZoneInfo("America/New_York")).date()
+    if group == "FED" and parsed.hostname in {"www.federalreserve.gov", "federalreserve.gov"}:
+        match = re.fullmatch(r"/newsevents/pressreleases/monetary(\d{8})a\.htm", parsed.path)
+        if match and match[1] == day.strftime("%Y%m%d"):
+            return group, parsed.path
+    if group == "BLS" and parsed.hostname in {"www.bls.gov", "bls.gov"}:
+        match = re.fullmatch(r"/news\.release/archives/(cpi|ppi|empsit)_(\d{8})\.htm", parsed.path)
+        if match and match[2] == day.strftime("%m%d%Y"):
+            return group, parsed.path
+    return None
+
+
+def official_candidate(row: tuple, mappings: dict) -> tuple[dict, dict | None]:
+    (article, source, title, url, published, detected, observed, content_url, capture,
+     body, body_hash, raw, raw_hash, kind, sparse) = row
+    audit = {"articleId": article, "source": source, "title": title, "bodySha256": body_hash,
+             "rawSha256": raw_hash, "publishedAt": published, "observedAt": observed}
+    if capture != "COMPLETE" or kind != "HTML" or sparse not in ("[]", None):
+        return {**audit, "status": "CAPTURE_NOT_COMPLETE_HTML"}, None
+    if check_body(body, body_hash) != "VERIFIED_BODY" or check_raw(raw, raw_hash) != "VERIFIED_RAW":
+        return {**audit, "status": "HASH_OR_CAPTURE_INVALID"}, None
+    try:
+        pub, det, obs = (datetime.fromisoformat(v) for v in (published, detected, observed))
+        if any(v.utcoffset() is None for v in (pub, det, obs)):
+            raise ValueError("Time zone absent")
+        if not pub <= det <= obs <= datetime.now(UTC):
+            raise ValueError("Inconsistent capture times")
+    except (ValueError, TypeError):
+        return {**audit, "status": "TIMESTAMP_UNVERIFIED"}, None
+    binding = official_release(source, url, pub)
+    if binding is None or not content_url or official_release(source, content_url, pub) != binding:
+        return {**audit, "status": "NOT_EXACT_DATED_OFFICIAL_RELEASE"}, None
+    group, path = binding
+    audit["policyURL"] = OFFICIAL_POLICIES[group]
+    audit["releasePath"] = path
+    if len(raw) > MAX_HTML_BYTES:
+        return {**audit, "status": "HTML_TOO_LARGE"}, None
+    if group == "FED" and title_key(title) != "federal reserve issues fomc statement":
+        return {**audit, "status": "NOT_STANDARD_FOMC_STATEMENT"}, None
+    try:
+        probe = StructureProbe()
+        probe.feed(raw.decode("utf-8-sig", errors="replace"))
+        probe.close()
+        rendered = node_text(probe, 0, clean=False)
+        titles = [*probe.page_titles, *[
+            node_text(probe, i, clean=False) for i, node in enumerate(probe.nodes)
+            if node["tag"] in {"h1", "h2", "h3", "title"}
+        ]]
+        title_candidates = {title_key(t) for t in titles}
+        title_candidates.update(title_key(t.removeprefix("Federal Reserve Board - ")) for t in titles)
+        title_candidates.update(title_key(t.removesuffix(" : U.S. Bureau of Labor Statistics"))
+                                for t in titles)
+        repeated, _links = extract_html(raw, content_url, source=source)
+    except (ValueError, RecursionError, UnicodeError):
+        return {**audit, "status": "HTML_STRUCTURE_UNAVAILABLE"}, None
+    if title_key(title) not in title_candidates or normalize(repeated) != normalize(body):
+        return {**audit, "status": "TITLE_OR_BODY_REPRODUCTION_MISMATCH"}, None
+    notice = notice_categories(body + "\n" + rendered)
+    audit["noticeCategories"] = notice
+    if set(notice) - {"NO_NOTICE_NOT_PERMISSION"}:
+        return {**audit, "status": "RIGHTS_OR_ACCESS_REVIEW_REQUIRED"}, None
+    if (classify(body, url=url, title=title, sparse=sparse) != "TEXT_CANDIDATE"
+            or indicators(body) or EXTRA_UI.search(body) or "\ufffd" in body
+            or re.search(r"\b(?:revised release|corrected release|correction notice)\b",
+                         body, re.IGNORECASE)):
+        return {**audit, "status": "BODY_QUALITY_OR_REVISION_REVIEW_REQUIRED"}, None
+    passages = [p for p in fresh.evidence_passages(body) if fresh.substantive(p["text"])]
+    if not passages:
+        return {**audit, "status": "NO_SUBSTANTIVE_PASSAGES"}, None
+    zone = ZoneInfo("America/New_York")
+    timing = ("SAME_DAY_CAPTURE" if obs.astimezone(zone).date() == pub.astimezone(zone).date()
+              else "LATER_ARCHIVE_CAPTURE_UNVERIFIED")
+    audit.update({"status": "OFFICIAL_TEXT_RESEARCH_CANDIDATE", "timing": timing,
+                  "detectedAt": detected, "contentURL": content_url,
+                  "permissionBasis": "AGENCY_PUBLIC_DOMAIN_POLICY_NARROW_TEXT_SCOPE",
+                  "firstAvailabilityVerified": False})
+    packet = {
+        "title": title, "publishedAt": published, "sourcePassages": passages,
+        "instruments": fresh.universe({"title": title, "body": body}, mappings),
+        "bodyTruncated": len(body) > 12000,
+    }
+    return audit, {**audit, "packet": packet}
+
+
+def official_inventory(db: sqlite3.Connection, mappings: dict, limit: int) -> tuple[list[dict], list[dict]]:
+    sql = """SELECT a.id,a.source,a.title,a.url,a.published_at,a.detected_at,
+                    f.observed_at,f.content_url,f.status,f.body,f.body_sha256,
+                    f.raw_payload,f.raw_sha256,f.format,f.sparse_pages
+             FROM articles a LEFT JOIN article_full_text f ON a.id=f.article_id
+             WHERE a.source IN (""" + ",".join("?" for _ in OFFICIAL_SOURCES) + ") ORDER BY a.id"
+    audits, candidates = [], []
+    for row in db.execute(sql, tuple(OFFICIAL_SOURCES)):
+        audit, candidate = official_candidate(row, mappings)
+        audits.append(audit)
+        if candidate is not None:
+            candidates.append(candidate)
+    candidates.sort(key=lambda c: (c["timing"] != "SAME_DAY_CAPTURE", c["publishedAt"], c["articleId"]))
+    unique = {}
+    seen_bodies = set()
+    for candidate in candidates:
+        key = (candidate["policyURL"], candidate["releasePath"])
+        if key not in unique and candidate["bodySha256"] not in seen_bodies:
+            unique[key] = candidate
+            seen_bodies.add(candidate["bodySha256"])
+    # Alternate agencies inside each timing stratum; never inspect price coverage to select.
+    chosen = []
+    for timing in ("SAME_DAY_CAPTURE", "LATER_ARCHIVE_CAPTURE_UNVERIFIED"):
+        groups = {
+            policy: [c for c in unique.values() if c["policyURL"] == policy and c["timing"] == timing]
+            for policy in OFFICIAL_POLICIES.values()
+        }
+        for i in range(max(map(len, groups.values()), default=0)):
+            for group in groups.values():
+                if i < len(group) and len(chosen) < limit:
+                    chosen.append(group[i])
+    return audits, chosen
+
+
+def market_pilot_forecasts(out: Path, plan: dict, client: httpx.Client) -> dict:
+    destination = out / "official-forecasts.json"
+    if destination.exists():
+        saved = engine.read(destination)
+        if saved["planSha256"] != plan["recordSha256"]:
+            raise ValueError("Forecast plan mismatch")
+        return saved
+    records = []
+    for article in plan["selected"]:
+        path = out / "forecasts" / (str(article["articleId"]) + ".json")
+        identity = {"planSha256": plan["recordSha256"], "articleId": article["articleId"],
+                    "bodySha256": article["bodySha256"], "rawSha256": article["rawSha256"]}
+        if path.exists():
+            saved = engine.read(path)
+            if saved["identity"] != identity:
+                raise ValueError("Forecast checkpoint mismatch")
+            records.append(saved)
+            continue
+        try:
+            with capture_inference("official-source-pilot", identity) as provenance:
+                forecasts = fresh.infer(client, plan["model"], article["packet"])
+            if not provenance or any(
+                p["model_digest"] != approved_digest(plan["model"]) for p in provenance
+            ):
+                raise ValueError("Unverified inference provenance")
+            record = {"identity": identity, "status": "SEALED", "forecasts": forecasts,
+                      "inferenceProvenance": provenance}
+        except (ValueError, KeyError, TypeError, httpx.HTTPError) as exc:
+            record = {"identity": identity, "status": "FAILED", "error": type(exc).__name__,
+                      "forecasts": []}
+        records.append(engine.seal(path, record))
+    return engine.seal(destination, {
+        "planSha256": plan["recordSha256"], "records": records,
+        "sealedAt": datetime.now(UTC).isoformat(), "evaluationPricesRead": False,
+        "historicalResearchOnly": True, "promotionAllowed": False,
+    })
+
+
+def pilot_metrics(rows: list[dict]) -> dict:
+    result = {}
+    for timing in ("SAME_DAY_CAPTURE", "LATER_ARCHIVE_CAPTURE_UNVERIFIED"):
+        for horizon in (1, 5):
+            group = [r for r in rows if r["timing"] == timing and r["horizon"] == horizon]
+            scored = [r for r in group if r["status"] == "SCORED"]
+            result[f"{timing}:H{horizon}"] = {
+                "forecastPairs": len(group), "scored": len(scored),
+                "unscored": len(group) - len(scored),
+                "absoluteCorrect": sum(r["prediction"] == r["actualDirection"] for r in scored),
+                "relativeCorrect": sum(r["prediction"] == r["relativeActualDirection"] for r in scored),
+                "uniquePriceWindows": len({
+                    (r["symbol"], r["entryDay"], r["exitDay"]) for r in scored
+                }),
+            }
+    return result
+
+
+def score_pilot(plan: dict, sealed: dict, prices: Path) -> dict:
+    if sealed["planSha256"] != plan["recordSha256"] or sealed["evaluationPricesRead"] is not False:
+        raise ValueError("Forecasts must be sealed before price loading")
+    price_hash = sha(prices.read_bytes())
+    series = {}
+    for bar in _prices(prices):
+        days = series.setdefault(bar.symbol, {})
+        if bar.day in days:
+            raise ValueError("Duplicate price observation")
+        days[bar.day] = bar.adjusted_close
+    if sha(prices.read_bytes()) != price_hash:
+        raise ValueError("Price input changed during scoring")
+    asof = min(datetime.now(UTC).date(),
+               max((day for days in series.values() for day in days), default=date.min)
+               + timedelta(days=2))
+    rows = []
+    by_id = {a["articleId"]: a for a in plan["selected"]}
+    for record in sealed["records"]:
+        article = by_id[record["identity"]["articleId"]]
+        anchor = datetime.fromisoformat(article["publishedAt"])
+        if article["timing"] == "SAME_DAY_CAPTURE":
+            anchor = datetime.fromisoformat(article["observedAt"])
+        for forecast in record["forecasts"]:
+            inst = forecast["instrument"]
+            for horizon in (1, 5):
+                actual = forward.outcome(inst, anchor, horizon, series, asof)
+                rows.append({"articleId": article["articleId"], "source": article["source"],
+                             "timing": article["timing"], "symbol": inst["symbol"],
+                             "market": inst["market"], "prediction": forecast["direction"],
+                             "horizon": horizon, **actual})
+    return {"pricesSha256": price_hash, "asOfExclusive": asof.isoformat(),
+            "metrics": pilot_metrics(rows), "rows": rows,
+            "marketReturnsAnalyzed": any(r["status"] == "SCORED" for r in rows),
+            "priceWindow": "first benchmark session strictly after historical source anchor, then H1/H5",
+            "historicalResearchOnly": True, "firstPublicAvailabilityVerified": False}
+
+
+def run_resume(root: Path, out: Path, recovery_dir: Path, model: str, limit: int,
+               client: httpx.Client) -> dict:
+    root = root.resolve()
+    if (out.is_symlink() or out.resolve().parent != root or not out.name.startswith("p1-source-resume-")
+            or recovery_dir.is_symlink() or recovery_dir.resolve().parent != root):
+        raise ValueError("Distinct local source research directories required")
+    if not 1 <= limit <= 30:
+        raise ValueError("Pilot limit must be 1..30")
+    approved_digest(model)
+    recovery_plan = engine.read(recovery_dir / "recovery-plan.json")
+    recovery = engine.read(recovery_dir / "recovery-report.json")
+    if (recovery["policy"] != RECOVERY_POLICY
+            or recovery["status"] != "RECOVERY_CANDIDATE_REVIEW_READY"
+            or recovery["planSha256"] != recovery_plan["recordSha256"]):
+        raise ValueError("Verified recovery evidence required")
+    db_path = root / "news.sqlite3"
+    if db_path.is_symlink() or not db_path.is_file():
+        raise ValueError("Existing regular source DB required")
+    mappings_path = root / "semantic-market-resolution-v2" / "reviewed-alias-mappings.csv"
+    prices = root / "semantic-market-resolution-v2" / "expanded-adjusted-daily.csv"
+    mappings_hash = sha(mappings_path.read_bytes())
+    config = {"policy": RESUME_POLICY, "recoverySha256": recovery["recordSha256"],
+              "model": model, "limit": limit, "mappingsSha256": mappings_hash,
+              "officialPolicies": OFFICIAL_POLICIES}
+    out.mkdir(exist_ok=True)
+    with (out / ".lock").open("a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        residual_path = out / "residual-report.json"
+        plan_path = out / "official-plan.json"
+        if residual_path.exists() and plan_path.exists():
+            residual = engine.read(residual_path)
+            plan = engine.read(plan_path)
+            if residual["config"] != config or plan["config"] != config:
+                raise ValueError("Research config changed")
+        else:
+            with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+                available = tables(db)
+                source_rows = recovery["developmentRows"] + recovery["distinctRows"]
+                checked = [residual_review(db, available, item) for item in source_rows]
+                audits, selected = official_inventory(db, _mappings(mappings_path), limit)
+                db.rollback()
+            if sha(mappings_path.read_bytes()) != mappings_hash:
+                raise ValueError("Mappings changed during source selection")
+            residual = engine.seal(residual_path, {
+                "config": config, "metrics": residual_summary(checked),
+                "bySource": {
+                    source: residual_summary([r for r in checked if r["source"] == source])
+                    for source in sorted({r["source"] for r in checked})
+                }, "rows": checked,
+            })
+            plan = engine.seal(plan_path, {
+                "config": config, "model": model, "inventory": audits, "selected": selected,
+                "outcomesUsedForSelection": False, "mediaPermissionAssumed": False,
+                "firstPublicAvailabilityVerified": False,
+            })
+        sealed = market_pilot_forecasts(out, plan, client)
+        destination = out / "resume-report.json"
+        if destination.exists():
+            saved = engine.read(destination)
+            if saved["forecastSha256"] != sealed["recordSha256"]:
+                raise ValueError("Final report forecast mismatch")
+            return saved
+        evaluation = score_pilot(plan, sealed, prices) if plan["selected"] else {
+            "marketReturnsAnalyzed": False, "metrics": {}, "rows": [],
+            "reason": "NO_ELIGIBLE_OFFICIAL_CAPTURE",
+        }
+        return engine.seal(destination, {
+            "status": ("HISTORICAL_MARKET_PILOT_EVALUATED" if evaluation["marketReturnsAnalyzed"]
+                       else "HISTORICAL_MARKET_PILOT_UNSCORED"),
+            "policy": RESUME_POLICY, "residualSha256": residual["recordSha256"],
+            "planSha256": plan["recordSha256"], "forecastSha256": sealed["recordSha256"],
+            "residual": residual["metrics"], "residualBySource": residual["bySource"],
+            "officialInventory": dict(Counter(r["status"] for r in plan["inventory"])),
+            "officialBySource": {
+                source: dict(Counter(r["status"] for r in plan["inventory"] if r["source"] == source))
+                for source in sorted({r["source"] for r in plan["inventory"]})
+            },
+            "selected": len(plan["selected"]),
+            "selectionTiming": dict(Counter(r["timing"] for r in plan["selected"])),
+            "forecastStatuses": dict(Counter(r["status"] for r in sealed["records"])),
+            "noForecastArticles": sum(r["status"] == "SEALED" and not r["forecasts"]
+                                      for r in sealed["records"]),
+            "evaluation": evaluation, "databaseModified": False, "sourceNetworkAccessed": False,
+            "approvedForTraining": False, "promotionAllowed": False, "independentValidation": False,
+            "limitations": [
+                "Media rights signals are not legal determinations; no media inference or training.",
+                "Official agency text policies apply only to narrowly matched first-party releases.",
+                "Exact capture hashes and re-extraction agreement are not semantic gold.",
+                "Later captured archived releases may contain changes; not PIT-qualified.",
+                "Historical outcomes already existed before local model calls; no prospective claim.",
+                "Daily next-session windows do not measure the immediate publication reaction.",
+                "No training, model promotion, or automatic bulk recovery.",
+            ],
+        })
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--phase", choices=("census", "compare", "validate", "recover"), default="census")
+    parser.add_argument("--phase", choices=("census", "compare", "validate", "recover", "resume"), default="census")
     parser.add_argument("--census-dir", type=Path)
     parser.add_argument("--extraction-dir", type=Path)
     parser.add_argument("--validator-dir", type=Path)
+    parser.add_argument("--recovery-dir", type=Path)
+    parser.add_argument("--model", default="gemma4:e2b")
+    parser.add_argument("--limit", type=int, default=20)
     args = parser.parse_args()
+    if args.phase == "resume":
+        if args.recovery_dir is None:
+            parser.error("--recovery-dir required for resume")
+        with httpx.Client(timeout=300, trust_env=False) as client:
+            report = run_resume(args.data_dir, args.output_dir, args.recovery_dir,
+                                args.model, args.limit, client)
+        summary = {**report, "evaluation": {k: v for k, v in report["evaluation"].items()
+                                              if k != "rows"}}
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return
+    if args.recovery_dir is not None:
+        parser.error("--recovery-dir is only used for resume")
     if args.phase == "recover":
         if args.census_dir is None or args.extraction_dir is None or args.validator_dir is None:
             parser.error("--census-dir, --extraction-dir and --validator-dir required")
