@@ -1,0 +1,32 @@
+{
+  "id": "P1-1",
+  "title": "Economic–Market Mismatch Diagnosis",
+  "mission": "Explain observable prediction failures using sealed economic features and actual subsequent market prices; do not infer causality or change forecasts.",
+  "orderedProblems": [
+    "P1 Economic-market mismatch",
+    "P2 Neutral prediction",
+    "P3 Market/event data support",
+    "P4 Autonomous research",
+    "P5 Sustained independent improvement"
+  ],
+  "acceptance": [
+    "Reconstruct all available first-scored paired H1 and H5 observations without mixing horizons or treating pending as wrong.",
+    "Report economic pressure, surprise, event, channel, change, market, direction and mapping coverage; show successes and failures, distinct articles and price windows.",
+    "Review original source only before outcome-aware Gemma reflection; preserve counterexamples and mark hypotheses unverified.",
+    "Produce immutable, evidence-linked actual-data results; report missing source evidence and review failures; no improvement claim or model promotion."
+  ],
+  "nonGoals": [
+    "New collectors, ticker mapping expansion, dashboards, broad taxonomy changes, new prediction algorithms, production changes, automated trading, 24/7 activation",
+    "P1-2 through P5 implementations before user reviews P1-1 evidence"
+  ],
+  "allowedPaths": [
+    "AGENTS.md",
+    "config/active_research_scope.json",
+    "scripts/check_research_scope.py",
+    ".github/workflows/ci.yml",
+    "src/tris_market_event_intelligence/economic_market_mismatch_cli.py",
+    "tests/test_economic_market_mismatch.py",
+    "tests/test_research_scope_guard.py",
+    "docs/economic-market-mismatch.md"
+  ]
+}
