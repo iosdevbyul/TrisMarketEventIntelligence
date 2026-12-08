@@ -81,3 +81,41 @@ validator or recovery rollout. CI uses synthetic exact-byte fixtures and
 a mock extraction API, not live publisher pages or actual Trafilatura.
 The actual pinned library comparison is the Mac research step. Existing
 market evaluations remain untouched; no performance improvement asserted.
+
+## P1-2a-3 — publisher structure and independent reference diagnostics
+
+Actual comparison: 164/164 captured HTMLs, 80/80 forecast versions;
+both Trafilatura modes left 72/164 marker-flagged versus stored 114.
+Publisher differences rule out a universal replacement. Low numeric
+retention is not confirmed loss because the stored body was contaminated.
+
+```sh
+DATA="$HOME/Library/Application Support/TrisMarketEventIntelligence"
+PYTHONPATH="$PWD/src" python -m tris_market_event_intelligence.source_integrity_research_cli \
+  --phase validate --data-dir "$DATA" \
+  --extraction-dir "$DATA/p1-source-extraction-v1" \
+  --output-dir "$DATA/p1-source-validator-v1"
+```
+
+No Trafilatura rerun or additional dependencies. Validate the sealed comparison
+plan/report and exact original body/raw bytes, then inspect captured HTML using
+a bounded standard-library HTML parser. Record page title evidence, semantic
+body region selectors, filtered DOM text, title-matched JSON-LD Article
+articleBody references, and exact text/number differences for all prior
+extractors and DOM candidates. Do not use a different headline's JSON-LD or
+choose between multiple conflicting references. Exclude structural UI nodes,
+not economic terms or an arbitrary trailing portion of an article; preserve
+tables. Existing ZDNet URL-bound selector is reused. No guessed publisher
+selector is automatically installed.
+
+Per-publisher profiles report observed selectors and article-level support,
+including structural agreement when a unique title-matched body reference
+exists. A matching reference is publisher metadata, not independent human
+gold; matching text and numeric counts is only structural agreement. All
+candidates remain review-required and unapproved for training. The report
+contains actual source candidate text for local review; no raw executable
+HTML is exported. Missing original versions, parser limits, missing references
+and differing text remain visible. Review examples across publishers and
+validate source-specific rules on a separate frozen sample before recovery.
+No live collector changes, network access, DB writes, new predictions or
+price changes. Same forecast identity retained for later matched evaluation.
