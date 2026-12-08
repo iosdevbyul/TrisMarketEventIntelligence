@@ -1,4 +1,5 @@
 import sqlite3
+from datetime import UTC, datetime
 
 from tris_market_event_intelligence.source_integrity_research_cli import (
     census,
@@ -7,6 +8,10 @@ from tris_market_event_intelligence.source_integrity_research_cli import (
     extraction_metrics,
     indicators,
     market_exposure,
+    notice_categories,
+    official_release,
+    pilot_metrics,
+    publisher_body_v2,
     publisher_profiles,
     recovery_candidate,
     recovery_comparison,
@@ -311,3 +316,59 @@ def test_recovery_cross_comparison_exposes_number_differences():
     assert result["candidateOnlyNumbers"] == {"10%": 1}
     assert result["otherOnlyNumbers"] == {"20%": 1}
     assert not result["exactTextIgnoringWhitespace"]
+
+
+def test_residual_adjacent_related_list_preserves_later_prose():
+    raw = """<h1>Title</h1><div id="content-1"><p>Revenue rose 10%.</p>
+      <h3>관련기사</h3><ul><li><a href="/one">Old 99%</a>2026.11.11 14:30</li>
+      <li><a href="/two">Old 80%</a>2026.10.10 10:00</li></ul>
+      <p>Operating profit rose 20%.</p></div>""".encode()
+    row = recovery_candidate(raw, "", "Title", "zdnet_kr", "https://example.org/?no=1",
+                             body_extractor=publisher_body_v2)
+    assert row["body"] == "Revenue rose 10%. Operating profit rose 20%."
+    assert len(row["removedModules"]) == 2
+    assert not row["approvedForTraining"]
+
+
+def test_residual_keeps_list_with_prose_and_rights_are_independent():
+    raw = """<h1>Title</h1><div id="content-1"><h3>관련기사</h3><ul>
+      <li><a href="/one">Old</a><p>Revenue rose 20%.</p></li>
+      <li><a href="/two">Old2</a></li></ul></div>""".encode()
+    row = recovery_candidate(raw, "", "Title", "zdnet_kr", "https://example.org/?no=1",
+                             body_extractor=publisher_body_v2)
+    assert "Revenue rose 20%." in row["body"]
+    assert not row["removedModules"]
+    assert notice_categories("AI 학습 및 활용 금지") == [
+        "EXPLICIT_AI_RESTRICTION_SIGNAL", "COPYRIGHT_OR_REUSE_NOTICE"
+    ]
+    assert notice_categories("무단 전재 및 재배포 금지") == ["COPYRIGHT_OR_REUSE_NOTICE"]
+    assert notice_categories("무료 열람 혜택") == ["ACCESS_LIMIT_SIGNAL"]
+    assert notice_categories("No copyright label") == ["NO_NOTICE_NOT_PERMISSION"]
+
+
+def test_official_scope_requires_dated_release_and_trusted_host():
+    stamp = datetime(2026, 9, 16, 18, tzinfo=UTC)
+    url = "https://www.federalreserve.gov/newsevents/pressreleases/monetary20260916a.htm"
+    assert official_release("fed_monetary", url, stamp) == (
+        "FED", "/newsevents/pressreleases/monetary20260916a.htm"
+    )
+    assert official_release("fed_monetary", url.replace("20260916", "20260915"), stamp) is None
+    assert official_release("fed_monetary", url.replace("www.federalreserve.gov", "example.org"),
+                            stamp) is None
+    assert official_release("bls_cpi", "https://www.bls.gov/news.release/cpi.nr0.htm", stamp) is None
+    assert official_release("bls_cpi",
+                            "https://www.bls.gov/news.release/archives/cpi_09162026.htm",
+                            stamp) is not None
+    assert official_release("sec_press", url, stamp) is None
+
+
+def test_pilot_metrics_separate_timing_and_horizon():
+    row = {"timing": "SAME_DAY_CAPTURE", "horizon": 1, "status": "SCORED",
+           "prediction": "UP", "actualDirection": "UP", "relativeActualDirection": "DOWN",
+           "symbol": "SPY", "entryDay": "2026-09-17", "exitDay": "2026-09-18"}
+    metrics = pilot_metrics([row, {**row, "timing": "LATER_ARCHIVE_CAPTURE_UNVERIFIED",
+                                  "actualDirection": "DOWN"}])
+    assert metrics["SAME_DAY_CAPTURE:H1"]["absoluteCorrect"] == 1
+    assert metrics["SAME_DAY_CAPTURE:H1"]["relativeCorrect"] == 0
+    assert metrics["LATER_ARCHIVE_CAPTURE_UNVERIFIED:H1"]["absoluteCorrect"] == 0
+    assert metrics["SAME_DAY_CAPTURE:H5"]["scored"] == 0
