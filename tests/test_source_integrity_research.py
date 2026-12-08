@@ -7,10 +7,13 @@ from tris_market_event_intelligence.source_integrity_research_cli import (
     extraction_metrics,
     indicators,
     market_exposure,
+    publisher_profiles,
     sample_plan,
     sha,
     stored_html,
+    structure,
     tables,
+    validate_candidate,
 )
 
 
@@ -181,3 +184,71 @@ def test_offline_extraction_recovers_archive_after_current_body_changes():
     assert recovered is not None
     assert recovered[0] == old and recovered[1] == raw and recovered[3] == "media_body_versions"
     db.close()
+
+
+def test_structure_uses_title_matched_article_body_not_unrelated_jsonld():
+    raw = b"""<html><head><meta property="og:title" content="Quarterly results">
+      <script type="application/ld+json">
+        {"@graph":[
+          {"@type":"NewsArticle","headline":"Other article","articleBody":"Other 90%"},
+          {"@type":"NewsArticle","headline":"Quarterly results","articleBody":"Revenue rose 10%."}
+        ]}
+      </script></head><body><article><div itemprop="articleBody">
+      <p>Revenue rose 10%.</p><aside>Related news 90%</aside>
+      <div class="related-news">Other 90%</div></div></article></body></html>"""
+    probe = structure(raw, "Quarterly results", "publisher", "https://example.org/a")
+    assert probe["titleMatchedInHTML"] is True
+    assert len(probe["references"]) == 1
+    assert probe["references"][0]["body"] == "Revenue rose 10%."
+    region = next(r for r in probe["regions"] if "itemprop=articleBody" in r["selectors"])
+    assert region["body"] == "Revenue rose 10%."
+    valid = validate_candidate(region["body"], probe)
+    assert valid["status"] == "STRUCTURAL_AGREEMENT_REVIEW_REQUIRED"
+    assert valid["referenceNumericRecall"] == 1
+    assert valid["approvedForTraining"] is False
+    wrong = validate_candidate("Revenue rose 90%.", probe)
+    assert wrong["status"] == "REVIEW_REQUIRED"
+    assert wrong["missingReferenceNumbers"] == {"10%": 1}
+    assert wrong["extraCandidateNumbers"] == {"90%": 1}
+
+
+def test_structure_rejects_ambiguous_references_and_no_title_match():
+    raw = b"""<html><head><script type="application/ld+json">
+      [{"@type":"NewsArticle","headline":"Title","articleBody":"Revenue 10%."},
+       {"@type":"NewsArticle","headline":"Title","articleBody":"Revenue 20%."}]
+      </script></head><body><article>Revenue 10%.</article></body></html>"""
+    probe = structure(raw, "Title", "publisher", "https://example.org/a")
+    assert len(probe["references"]) == 2
+    result = validate_candidate("Revenue 10%.", probe)
+    assert "NO_UNIQUE_TITLE_MATCHED_BODY_REFERENCE" in result["issues"]
+    assert result["approvedForTraining"] is False
+    other = structure(raw, "Different", "publisher", "https://example.org/a")
+    assert "TITLE_IDENTITY_UNCONFIRMED" in validate_candidate("Revenue 10%.", other)["issues"]
+
+
+def test_structure_keeps_table_and_unrelated_advertising_business_text():
+    raw = b"""<article><div class="article-body"><p>Advertising revenue rose.</p>
+      <table><tr><td>Revenue</td><td>10%</td></tr></table>
+      <div class="ad-banner">Advertisement</div></div></article>"""
+    probe = structure(raw, "Title", "publisher", "https://example.org/a")
+    region = next(r for r in probe["regions"] if "class=article-body" in r["selectors"])
+    assert "Advertising revenue rose." in region["body"]
+    assert "Revenue 10%" in region["body"]
+    assert "Advertisement" not in region["body"]
+    assert validate_candidate(region["body"], probe)["status"] == "REVIEW_REQUIRED"
+
+
+def test_publisher_profiles_count_selector_once_per_article_not_region():
+    raw = b"""<h1>Title</h1><script type="application/ld+json">
+      {"@type":"NewsArticle","headline":"Title","articleBody":"Revenue 10%."}
+      </script><article><div class="article-body">Revenue 10%.</div></article>
+      <div class="article-body">Revenue 10%.</div>"""
+    probe = structure(raw, "Title", "publisher", "https://example.org/a")
+    candidates = [{"arm": "dom_region", "regionIndex": i,
+                   "validation": validate_candidate(r["body"], probe)}
+                  for i, r in enumerate(probe["regions"])]
+    profile = publisher_profiles([{"source": "publisher", "status": "STRUCTURE_INSPECTED",
+                                   "probe": probe, "candidates": candidates}])["publisher"]
+    assert profile["observedSelectors"]["class=article-body"]["articlesObserved"] == 1
+    assert profile["observedSelectors"]["class=article-body"]["articlesWithStructuralAgreement"] == 1
+    assert profile["approvedSelector"] is None

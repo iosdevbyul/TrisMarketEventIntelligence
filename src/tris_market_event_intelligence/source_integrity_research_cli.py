@@ -10,13 +10,14 @@ import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import UTC, datetime
+from html.parser import HTMLParser
 from importlib import import_module, metadata
 from pathlib import Path
 
 from tris_market_event_intelligence import autonomous_continuous_learning_cli as engine
 from tris_market_event_intelligence import target_relevance_research_cli as relevance
 from tris_market_event_intelligence.news_content_quality import classify
-from tris_market_event_intelligence.source_article_content import extract_html
+from tris_market_event_intelligence.source_article_content import MAX_HTML_BYTES, extract_html
 
 POLICY = "source-integrity-census-v1"
 # Indicators, not ground-truth labels. In particular related links may be legitimate.
@@ -557,13 +558,402 @@ def run_extraction(root: Path, out: Path, census_dir: Path) -> dict:
         })
 
 
+VALIDATOR_POLICY = "publisher-structure-evidence-v1"
+DOM_VOID = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+    "meta", "param", "source", "track", "wbr",
+})
+DOM_SKIP = frozenset({"script", "style", "noscript", "nav", "aside", "footer",
+                      "header", "form", "button", "iframe", "template", "svg"})
+SKIP_TOKENS = frozenset({
+    "related-articles", "related-news", "recommended-articles", "recommendations",
+    "advertisement", "advertising-banner", "ad-banner", "social-share",
+    "article-share", "article-footer", "copyright", "newsletter", "subscribe",
+    "comments", "comment-list", "sidebar", "navigation", "gg_textshow", "view_ad02",
+    "news_domino", "copyright_s", "article_newsetc", "aibanner_sm_text",
+    "aibanner_sm_aniimg", "view_ad01", "anymindavs", "sfbottomarea",
+    "votetarget", "read_random_gg",
+})
+BODY_TOKENS = frozenset({
+    "articlebody", "article-body", "article_body", "articlebodycontents",
+    "article-content", "article_content", "article__body", "article__content",
+    "story-body", "story-content", "dic_area", "bodycontent", "article_view",
+    "articlecont", "harmonycontainer",
+})
+ARTICLE_TYPES = frozenset({"Article", "NewsArticle", "ReportageNewsArticle",
+                           "AnalysisNewsArticle", "BusinessNewsArticle"})
+MAX_DOM_NODES = 60000
+MAX_DOM_DEPTH = 256
+MAX_REGIONS = 32
+
+
+class StructureProbe(HTMLParser):
+    """Read captured HTML only. No scripts, network, or browser execution."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.nodes: list[dict] = [{"tag": "root", "attrs": {}, "parts": []}]
+        self.stack = [0]
+        self.page_titles: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = {key: value or "" for key, value in attrs}
+        if tag == "meta" and (attributes.get("property") == "og:title"
+                              or attributes.get("name") == "twitter:title"):
+            self.page_titles.append(attributes.get("content", ""))
+        if len(self.nodes) >= MAX_DOM_NODES or len(self.stack) >= MAX_DOM_DEPTH:
+            raise ValueError("DOM_LIMIT")
+        # Recover common optional end tags without nesting adjacent paragraphs.
+        if tag in {"p", "li", "td", "th", "tr"} and self.nodes[self.stack[-1]]["tag"] == tag:
+            self.stack.pop()
+        index = len(self.nodes)
+        self.nodes.append({"tag": tag, "attrs": attributes, "parts": []})
+        self.nodes[self.stack[-1]]["parts"].append(index)
+        if tag not in DOM_VOID:
+            self.stack.append(index)
+
+    def handle_endtag(self, tag: str) -> None:
+        for pos in range(len(self.stack) - 1, 0, -1):
+            if self.nodes[self.stack[pos]]["tag"] == tag:
+                del self.stack[pos:]
+                break
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if tag not in DOM_VOID:
+            self.handle_endtag(tag)
+
+    def handle_data(self, data: str) -> None:
+        if data.strip():
+            self.nodes[self.stack[-1]]["parts"].append(data)
+
+
+def excluded(node: dict) -> bool:
+    attrs = node["attrs"]
+    tokens = {attrs.get("id", "").casefold(), *attrs.get("class", "").casefold().split()}
+    return (
+        node["tag"] in DOM_SKIP or "hidden" in attrs
+        or attrs.get("aria-hidden", "").casefold() == "true"
+        or bool(tokens & SKIP_TOKENS)
+        or any(token.startswith("dablewidget_") for token in tokens)
+    )
+
+
+def node_text(probe: StructureProbe, index: int, *, clean: bool) -> str:
+    pieces = []
+    pending = list(reversed(probe.nodes[index]["parts"]))
+    while pending:
+        part = pending.pop()
+        if isinstance(part, str):
+            pieces.append(part)
+        else:
+            node = probe.nodes[part]
+            if clean and excluded(node):
+                continue
+            if node["tag"] in {"script", "style", "noscript", "template", "svg", "iframe"}:
+                continue
+            pending.extend(reversed(node["parts"]))
+    return normalize(" ".join(pieces))
+
+
+def title_key(text: str) -> str:
+    return normalize(text).casefold()
+
+
+def jsonld_objects(value: object) -> list[dict]:
+    result = []
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, list):
+            pending.extend(reversed(item))
+        elif isinstance(item, dict):
+            result.append(item)
+            pending.extend(reversed(list(item.values())))
+    return result
+
+
+def reference_bodies(probe: StructureProbe, title: str) -> list[dict]:
+    refs = {}
+    for node in probe.nodes:
+        if node["tag"] != "script" or node["attrs"].get("type", "").lower() != "application/ld+json":
+            continue
+        raw = "".join(p for p in node["parts"] if isinstance(p, str))
+        try:
+            objects = jsonld_objects(json.loads(raw))
+        except (ValueError, RecursionError):
+            continue
+        for obj in objects:
+            kind = obj.get("@type", [])
+            kinds = [kind] if isinstance(kind, str) else kind
+            if not isinstance(kinds, list) or not any(
+                isinstance(k, str) and k.rsplit("/", 1)[-1] in ARTICLE_TYPES for k in kinds
+            ):
+                continue
+            headline, body = obj.get("headline"), obj.get("articleBody")
+            if (not isinstance(headline, str) or title_key(headline) != title_key(title)
+                    or not isinstance(body, str) or not body.strip()):
+                continue
+            key = sha(normalize(body).encode())
+            refs[key] = {"kind": "TITLE_MATCHED_JSONLD_ARTICLE_BODY", "headline": headline,
+                         "body": body, "bodySha256": sha(body.encode()), "markers": indicators(body)}
+    return list(refs.values())
+
+
+def selectors(node: dict, source: str, url: str) -> list[str]:
+    attrs = node["attrs"]
+    tag, identifier = node["tag"], attrs.get("id", "")
+    classes = attrs.get("class", "").split()
+    result = []
+    if "articleBody" in attrs.get("itemprop", "").split():
+        result.append("itemprop=articleBody")
+    if identifier.casefold() in BODY_TOKENS:
+        result.append("id=" + identifier)
+    for value in classes:
+        if value.casefold() in BODY_TOKENS:
+            result.append("class=" + value)
+    # Existing source-specific rule, not an invented publisher selector.
+    if (source == "zdnet_kr" and re.fullmatch(r"content-[0-9]+", identifier)
+            and "no=" + identifier.removeprefix("content-") in url.split("?")[-1].split("&")):
+        result.append("zdnet:content-id-matches-url")
+    if tag == "article":
+        result.append("tag=article")
+    return result
+
+
+def structure(raw: bytes, title: str, source: str, url: str) -> dict:
+    if len(raw) > MAX_HTML_BYTES:
+        raise ValueError("HTML_TOO_LARGE")
+    probe = StructureProbe()
+    probe.feed(raw.decode("utf-8-sig", errors="replace"))
+    probe.close()
+    page_titles = [*probe.page_titles, *[
+        node_text(probe, i, clean=False) for i, node in enumerate(probe.nodes)
+        if node["tag"] in {"h1", "title"}
+    ]]
+    refs = reference_bodies(probe, title)
+    matched = any(title_key(t) == title_key(title) for t in page_titles if t.strip())
+    regions = []
+    eligible = 0
+    pending = [0]
+    while pending:
+        index = pending.pop()
+        node = probe.nodes[index]
+        if excluded(node):
+            continue
+        pending.extend(reversed([p for p in node["parts"] if isinstance(p, int)]))
+        names = selectors(node, source, url)
+        if not names:
+            continue
+        eligible += 1
+        if len(regions) >= MAX_REGIONS:
+            continue
+        full = node_text(probe, index, clean=False)
+        clean = node_text(probe, index, clean=True)
+        regions.append({
+            "selectors": names, "tag": node["tag"], "id": node["attrs"].get("id", ""),
+            "classes": node["attrs"].get("class", "").split(),
+            "body": clean, "bodySha256": sha(clean.encode()),
+            "unfilteredBodySha256": sha(full.encode()),
+            "unfilteredCharacters": len(full), "filteredCharacters": len(clean),
+            "markers": indicators(clean),
+        })
+    return {"titleMatchedInHTML": matched, "pageTitles": list(dict.fromkeys(page_titles))[:20],
+            "references": refs, "regions": regions, "regionCount": eligible,
+            "regionLimitExceeded": eligible > MAX_REGIONS}
+
+
+def numeric_counts(text: str) -> Counter:
+    # Exact occurrence counts, including units. No approximate financial equality.
+    return Counter(re.sub(r"\s+", "", value) for value in NUMERIC_TOKEN.findall(text))
+
+
+def validate_candidate(body: str | None, probe: dict) -> dict:
+    """Conservative structural agreement, never a semantic acceptance decision."""
+    result = {"status": "REVIEW_REQUIRED", "issues": [], "referenceExactText": None,
+              "referenceNumericRecall": None, "referenceNumericPrecision": None,
+              "missingReferenceNumbers": {}, "extraCandidateNumbers": {},
+              "semanticCompletenessVerified": False, "approvedForTraining": False}
+    issues = result["issues"]
+    if not isinstance(body, str) or not body.strip():
+        issues.append("NO_TEXT")
+        return result
+    if indicators(body):
+        issues.append("MARKER_PRESENT")
+    if not probe["titleMatchedInHTML"] and not probe["references"]:
+        issues.append("TITLE_IDENTITY_UNCONFIRMED")
+    if probe["regionLimitExceeded"]:
+        issues.append("REGION_LIMIT_EXCEEDED")
+    refs = probe["references"]
+    if len(refs) != 1:
+        issues.append("NO_UNIQUE_TITLE_MATCHED_BODY_REFERENCE")
+        return result
+    reference = refs[0]
+    if reference["markers"]:
+        issues.append("REFERENCE_MARKER_PRESENT")
+    ref_body = reference["body"]
+    result["referenceExactText"] = normalize(body) == normalize(ref_body)
+    expected, actual = numeric_counts(ref_body), numeric_counts(body)
+    hits = sum((expected & actual).values())
+    result["referenceNumericRecall"] = hits / sum(expected.values()) if expected else None
+    result["referenceNumericPrecision"] = hits / sum(actual.values()) if actual else None
+    result["missingReferenceNumbers"] = dict(expected - actual)
+    result["extraCandidateNumbers"] = dict(actual - expected)
+    if not result["referenceExactText"]:
+        issues.append("REFERENCE_TEXT_DIFFERS")
+    if result["missingReferenceNumbers"] or result["extraCandidateNumbers"]:
+        issues.append("REFERENCE_NUMBERS_DIFFER")
+    if not issues:
+        result["status"] = "STRUCTURAL_AGREEMENT_REVIEW_REQUIRED"
+    return result
+
+
+def inspect_structure(db: sqlite3.Connection, available: set[str], item: dict, prior: dict) -> dict:
+    retrieved = stored_html(db, available, item)
+    key = {k: item[k] for k in ("articleId", "bodySha256", "rawSha256", "observedAt",
+                               "source", "title", "selection", "forecastHashes")}
+    if retrieved is None:
+        return {**key, "status": "EXACT_RAW_UNAVAILABLE", "candidates": [], "probe": None}
+    original, raw, url, location = retrieved
+    if (prior["status"] != "COMPARED" or prior["arms"]["stored"]["body"] != original
+            or prior["rawSha256"] != item["rawSha256"]):
+        raise ValueError("Prior comparison source binding mismatch")
+    try:
+        probe = structure(raw, item["title"], item["source"], url)
+    except (ValueError, RecursionError) as exc:
+        return {**key, "status": "STRUCTURE_UNAVAILABLE", "error": str(exc),
+                "candidates": [], "probe": None}
+    candidates = []
+    for arm, record in prior["arms"].items():
+        body = record["body"]
+        if body is not None and sha(body.encode()) != record["bodySha256"]:
+            raise ValueError("Prior extraction body hash mismatch")
+        candidates.append({"arm": arm, "bodySha256": record["bodySha256"],
+                           "validation": validate_candidate(body, probe)})
+    for i, region in enumerate(probe["regions"]):
+        candidates.append({"arm": "dom_region", "regionIndex": i,
+                           "bodySha256": region["bodySha256"],
+                           "validation": validate_candidate(region["body"], probe)})
+    return {**key, "status": "STRUCTURE_INSPECTED", "storageLocation": location,
+            "probe": probe, "candidates": candidates}
+
+
+def publisher_profiles(rows: list[dict]) -> dict:
+    result = {}
+    for source in sorted({r["source"] for r in rows}):
+        items = [r for r in rows if r["source"] == source]
+        inspected = [r for r in items if r["status"] == "STRUCTURE_INSPECTED"]
+        rules = defaultdict(Counter)
+        arms = defaultdict(Counter)
+        for row in inspected:
+            seen = set()
+            agreed = set()
+            for candidate in row["candidates"]:
+                status = candidate["validation"]["status"]
+                arm = candidate["arm"]
+                arms[arm][status] += 1
+                if arm == "dom_region":
+                    region = row["probe"]["regions"][candidate["regionIndex"]]
+                    names = set(region["selectors"])
+                    seen.update(names)
+                    if status == "STRUCTURAL_AGREEMENT_REVIEW_REQUIRED":
+                        agreed.update(names)
+            for name in seen:
+                rules[name]["articlesObserved"] += 1
+            for name in agreed:
+                rules[name]["articlesWithStructuralAgreement"] += 1
+        result[source] = {
+            "planned": len(items), "inspected": len(inspected),
+            "titleMatchedHTML": sum(r["probe"]["titleMatchedInHTML"] for r in inspected),
+            "uniqueStructuredBodyReference": sum(len(r["probe"]["references"]) == 1
+                                                  for r in inspected),
+            "candidateStatuses": {k: dict(v) for k, v in arms.items()},
+            "observedSelectors": {k: dict(v) for k, v in sorted(rules.items())},
+            "approvedSelector": None,
+        }
+    return result
+
+
+def run_validator(root: Path, out: Path, extraction_dir: Path) -> dict:
+    root = root.resolve()
+    if (out.is_symlink() or out.resolve().parent != root
+            or not out.name.startswith("p1-source-validator-")):
+        raise ValueError("Separate p1-source-validator-* directory required")
+    if extraction_dir.is_symlink() or extraction_dir.resolve().parent != root:
+        raise ValueError("Extraction directory under data root required")
+    plan = engine.read(extraction_dir / "extraction-plan.json")
+    report = engine.read(extraction_dir / "extraction-report.json")
+    if (report["policy"] != EXTRACTION_POLICY or plan["policy"] != EXTRACTION_POLICY
+            or report["status"] != "EXTRACTION_COMPARISON_COMPLETE"
+            or report["planSha256"] != plan["recordSha256"]
+            or report["censusSha256"] != plan["censusSha256"]
+            or len(report["rows"]) != len(plan["sample"])):
+        raise ValueError("Sealed extraction evidence mismatch")
+    for item, row in zip(plan["sample"], report["rows"], strict=True):
+        if any(row[k] != v for k, v in item.items()):
+            raise ValueError("Extraction sample identity mismatch")
+    db_path = root / "news.sqlite3"
+    if db_path.is_symlink() or not db_path.is_file():
+        raise ValueError("Existing regular source database required")
+    out.mkdir(exist_ok=True)
+    with (out / ".lock").open("a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        destination = out / "validator-report.json"
+        if destination.exists():
+            saved = engine.read(destination)
+            if (saved["policy"] != VALIDATOR_POLICY
+                    or saved["extractionReportSha256"] != report["recordSha256"]):
+                raise ValueError("Validator report binding mismatch")
+            return saved
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            available = tables(db)
+            rows = [
+                inspect_structure(db, available, item, prior)
+                for item, prior in zip(plan["sample"], report["rows"], strict=True)
+            ]
+            db.rollback()
+        return engine.seal(destination, {
+            "status": "PUBLISHER_STRUCTURE_REVIEW_READY", "policy": VALIDATOR_POLICY,
+            "extractionReportSha256": report["recordSha256"],
+            "extractionPlanSha256": plan["recordSha256"],
+            "completedAt": datetime.now(UTC).isoformat(),
+            "counts": dict(Counter(r["status"] for r in rows)),
+            "bySource": publisher_profiles(rows),
+            "forecastVersions": publisher_profiles([
+                r for r in rows if r["selection"] == "EXACT_FORECAST_VERSION"
+            ]),
+            "rows": rows, "databaseModified": False, "sourceNetworkAccessed": False,
+            "modelCalls": 0, "semanticCompletenessVerified": False,
+            "approvedForTraining": False, "promotionAllowed": False,
+            "limitations": [
+                "Structured articleBody and DOM are publisher-provided candidate references, not gold.",
+                "Exact agreement is structural evidence only; all candidates require source review.",
+                "No title-matched unique articleBody means no numeric-reference acceptance.",
+                "Observed selectors describe this sample, not approved publisher-wide rules.",
+                "No new market forecasts or price comparisons; original evidence is unchanged.",
+            ],
+        })
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--phase", choices=("census", "compare"), default="census")
+    parser.add_argument("--phase", choices=("census", "compare", "validate"), default="census")
     parser.add_argument("--census-dir", type=Path)
+    parser.add_argument("--extraction-dir", type=Path)
     args = parser.parse_args()
+    if args.phase == "validate":
+        if args.extraction_dir is None or args.census_dir is not None:
+            parser.error("--extraction-dir is required for validate")
+        report = run_validator(args.data_dir, args.output_dir, args.extraction_dir)
+        print(json.dumps({k: v for k, v in report.items() if k != "rows"},
+                         ensure_ascii=False, indent=2))
+        return
+    if args.extraction_dir is not None:
+        parser.error("--extraction-dir is only used for validate")
     if args.phase == "compare":
         if args.census_dir is None:
             parser.error("--census-dir is required for compare")
