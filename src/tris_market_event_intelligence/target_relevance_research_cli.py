@@ -16,7 +16,10 @@ from tris_market_event_intelligence import prospective_channel_validation_cli as
 from tris_market_event_intelligence.autonomous_runtime_validation import snapshot
 from tris_market_event_intelligence.experience_guided_hybrid_ab_cli import verify_provenance
 from tris_market_event_intelligence.experience_memory import digest
-from tris_market_event_intelligence.historical_experience_abc_v2_cli import CompletedResponseError, _ask
+from tris_market_event_intelligence.historical_experience_abc_v2_cli import (
+    CompletedResponseError,
+    _ask,
+)
 from tris_market_event_intelligence.hybrid_direction_model import LABELS
 from tris_market_event_intelligence.local_ai_adapter import approved_digest, capture_inference
 from tris_market_event_intelligence.market_feedback_report_cli import inspect

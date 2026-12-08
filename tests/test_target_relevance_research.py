@@ -5,7 +5,6 @@ from tris_market_event_intelligence import autonomous_continuous_learning_cli as
 from tris_market_event_intelligence import target_relevance_research_cli as relevance
 from tris_market_event_intelligence.experience_memory import digest
 from tris_market_event_intelligence.market_feedback_report_cli import inspect
-
 from tris_market_event_intelligence.target_relevance_research_cli import (
     join,
     metrics,
