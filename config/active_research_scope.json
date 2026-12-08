@@ -1,13 +1,12 @@
 {
-  "id": "P1-2",
-  "title": "Target Relevance & Market Reaction Alignment",
-  "mission": "Test source-only target relevance and abstention against actual market outcomes without rewriting sealed forecasts or using future information.",
+  "id": "P1-2a",
+  "title": "Source Evidence Integrity — database-wide diagnosis and offline recovery",
+  "mission": "Resolve observed article-body contamination as a prerequisite to matched target relevance and actual market prediction research. Preserve immutable original source, forecasts and outcomes.",
   "decision": {
-    "approvedOn": "2026-12-08 KST",
-    "userApproval": "응 그렇게 진행해줘",
-    "previous": "P1-1",
-    "evidence": "PR #308 detailed report abad16739928587b79b70a55ee60920640c1ff013b92493db458c93e0ac66d13: MARKET_INDEX 10/59 correct; 49/66 A errors; only 17 unique price windows; Gemma zero hypotheses.",
-    "status": "Diagnostic evidence only; no proven causal error or improvement."
+    "previous": "P1-2",
+    "userApproval": "해 (approval of source-integrity diagnosis and recovery proposal)",
+    "evidence": "PR #310 actual report 7382b50ffa65dd95b0dd216fb6b1db5af15fe70e32d46c97fa03ac66bf4af89c: reviewed 39, retained 5, absolute 0/5; explicit related-content markers and irrelevant historical facts in cited evidence.",
+    "status": "v1 gate rejected for adoption; research-only tooling merged."
   },
   "orderedProblems": [
     "P1 Economic-market mismatch",
@@ -18,25 +17,25 @@
   ],
   "p1Sequence": [
     "P1-1 completed diagnosis",
-    "P1-2 Target relevance and market reaction alignment",
+    "P1-2: a source integrity, b target relevance re-evaluation, c same-market-outcome comparison, d independent validation",
     "P1-3 Economic pressure and surprise enhancement",
     "P1-4 Similar event experience learning",
     "P1-5 Integrated model comparison",
     "P1-6 Independent validation"
   ],
   "acceptance": [
-    "Source-only Gemma relevance judgments for pre-existing candidate instruments with exact source evidence, explicit abstention and no outcome access in prompt.",
-    "Freeze candidate decisions before scoring, retain every baseline prediction and compare on the same universe; report coverage, selective accuracy and correct/incorrect abstentions.",
-    "Evaluate real H1/H5 absolute and relative direction separately using existing verified market artifacts; report unique instrument-price windows and mapping strata, no causal attribution.",
-    "Use exposed P1-1 feedback only as diagnostic development; test a locked policy on new chronological forecasts before any independent improvement claim."
+    "Read-only census of every discovered article and stored current body/raw pair; distinguish missing capture, digest errors, explicit contamination indicators and no-marker-not-verified. Count by publisher/format and preserved original availability.",
+    "Bind exposed P1-1/P1-2 forecast and actual price observations to exact body version; show affected original pairs and missing versions without deleting errors. Do not infer all historic experiences are represented.",
+    "Compare offline extraction candidates from hash-verified stored raw HTML on a fixed sample; retain source timestamps and hashes, separate outputs, no current-web substitution or semantic correctness claim.",
+    "Keep official PDF/SEC handling distinct, no blanket text truncation. Inspect actual audit and candidate quality before accepting clean-source changes or P1-2b."
   ],
   "nonGoals": [
-    "No new collector, mapping universe expansion, broad taxonomy changes, Surprise or pressure model changes, unrelated model fitting, dashboard, production changes, autonomous activation or trading.",
-    "Do not remove past errors, invent price evidence, force a market target, auto-promote, or claim independent performance from exposed feedback."
+    "No new collector scheduling, production parser activation, DB updates, deletion, current-page refetch as historical evidence, target universe expansion, model promotion or new prediction algorithms.",
+    "No P1-2b/c/d or P1-3 implementation before the read-only census and candidate evidence are reviewed. No automatic admission of cleaned bodies to training."
   ],
   "allowedPaths": [
-    "src/tris_market_event_intelligence/target_relevance_research_cli.py",
-    "tests/test_target_relevance_research.py",
-    "docs/target-relevance-research.md"
+    "src/tris_market_event_intelligence/source_integrity_research_cli.py",
+    "tests/test_source_integrity_research.py",
+    "docs/source-integrity-research.md"
   ]
 }
