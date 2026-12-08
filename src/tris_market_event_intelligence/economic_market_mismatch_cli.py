@@ -10,6 +10,7 @@ from pathlib import Path
 import httpx
 
 from tris_market_event_intelligence import autonomous_continuous_learning_cli as engine
+from tris_market_event_intelligence.autonomous_runtime_validation import snapshot
 from tris_market_event_intelligence.experience_memory import digest
 from tris_market_event_intelligence.hybrid_direction_model import FIELDS, LABELS
 from tris_market_event_intelligence.hybrid_feature_failure_learning_cli import review_case
@@ -104,9 +105,15 @@ def select_cases(cases: list[dict], limit: int) -> list[dict]:
     return selected
 
 
-def bind_cases(root: Path, feedback: dict) -> list[dict]:
-    """Rejoin sealed baseline evidence to the already verified first-scored rows."""
-    runs = {c["forecastSha256"]: root / c["run"] for c in feedback["cohorts"]}
+def bind_cases(root: Path, feedback: dict, inventory: dict) -> list[dict]:
+    """Use inventory paths, not the display-only cohort basename in the feedback report."""
+    if inventory["issues"]:
+        raise ValueError("Invalid research inventory")
+    runs = {sha: root / meta["run"] for sha, meta in inventory["forecasts"].items()}
+    reported = {c["forecastSha256"]: c["run"] for c in feedback["cohorts"]}
+    if (len(reported) != len(feedback["cohorts"]) or set(reported) != set(runs)
+            or any(runs[sha].name != name for sha, name in reported.items())):
+        raise ValueError("Feedback cohort inventory mismatch")
     grouped = defaultdict(list)
     for horizon in ("1", "5"):
         for row in feedback["horizons"][horizon]["cases"]:
@@ -179,7 +186,7 @@ def run(root: Path, out: Path, model: str, limit: int, client: httpx.Client) -> 
         with (state / "engine.lock").open("r") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
             feedback = inspect(root, state)
-            cases = bind_cases(root, feedback) if limit else []
+            cases = bind_cases(root, feedback, snapshot(root, state)) if limit else []
         eligible = {(row["forecastSha256"], row["articleId"])
                     for h in feedback["horizons"].values() for row in h["cases"]}
         plan = seal_baseline(plan_path, {

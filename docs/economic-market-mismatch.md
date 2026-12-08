@@ -42,3 +42,13 @@ committed. Report status is not a claim of improvement. No model fit, new
 prediction, price fetch, model promotion or service activation. Review actual
 results and counterexamples before choosing P1-2. CI fixtures are not real
 market evidence; actual local run pending.
+
+## Runtime path recovery
+
+The first actual run reached source binding but failed before sealing a plan or
+starting inference: feedback cohort names are display basenames, whereas engine
+batches live under autonomous-continuous-learning-v1/batches/. Resolve by sealed
+forecast SHA using the verified runtime inventory while the shared lock is held,
+not by guessing a directory from its basename. Preserve the original fail-closed
+checks. A regression fixture runs the real inventory, feedback inspection, source
+binding and diagnosis for both seed and nested batch; only Gemma is mocked.
