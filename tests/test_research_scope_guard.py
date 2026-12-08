@@ -13,6 +13,7 @@ def test_scope_rejects_unrelated_changes_and_missing_evidence():
     assert violations(BASE, BASE, {"collector.py"}, BODY)
     assert violations(BASE, BASE, {"research.py"}, "")
     assert violations(BASE, BASE, {"AGENTS.md"}, BODY)
+    assert violations(BASE, BASE, {".github/workflows/ci.yml"}, BODY)
 
 
 def test_scope_transition_requires_separate_authorized_governance_pr():

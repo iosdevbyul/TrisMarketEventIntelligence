@@ -180,9 +180,11 @@ def run(root: Path, out: Path, model: str, limit: int, client: httpx.Client) -> 
             fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
             feedback = inspect(root, state)
             cases = bind_cases(root, feedback) if limit else []
+        eligible = {(row["forecastSha256"], row["articleId"])
+                    for h in feedback["horizons"].values() for row in h["cases"]}
         plan = seal_baseline(plan_path, {
             "scope": SCOPE, "policy": POLICY, "dataDir": str(root), "model": model,
-            "reviewLimit": limit, "feedback": feedback, "eligibleReviewCases": len(cases),
+            "reviewLimit": limit, "feedback": feedback, "eligibleReviewCases": len(eligible),
             "cases": select_cases(cases, limit),
         })
     if report_path.exists():

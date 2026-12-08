@@ -7,7 +7,8 @@ import subprocess
 from pathlib import Path
 
 SCOPE = "config/active_research_scope.json"
-GOVERNANCE = {SCOPE, "AGENTS.md"}
+GOVERNANCE = {SCOPE, "AGENTS.md", "scripts/check_research_scope.py",
+              "tests/test_research_scope_guard.py", ".github/workflows/ci.yml"}
 
 
 def violations(base: dict | None, head: dict, paths: set[str], body: str) -> list[str]:
@@ -19,7 +20,7 @@ def violations(base: dict | None, head: dict, paths: set[str], body: str) -> lis
         if not any(line.startswith(field) and line[len(field):].strip()
                    for line in body.splitlines()):
             errors.append(f"Missing PR field: {field}")
-    if base is not None and base != head:
+    if base is not None and (base != head or paths & GOVERNANCE):
         if not paths <= GOVERNANCE:
             errors.append("Scope transitions must be governance-only PRs")
         if not any(line.startswith("User approval reference:") and line.split(":", 1)[1].strip()
@@ -29,8 +30,6 @@ def violations(base: dict | None, head: dict, paths: set[str], body: str) -> lis
         outside = paths - set(active["allowedPaths"])
         if outside:
             errors.append("Out of scope: " + ", ".join(sorted(outside)))
-        if base is not None and paths & GOVERNANCE:
-            errors.append("Governance edits require an approved scope transition")
     return errors
 
 
