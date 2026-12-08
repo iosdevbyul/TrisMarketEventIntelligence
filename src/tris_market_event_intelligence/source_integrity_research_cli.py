@@ -21,14 +21,14 @@ POLICY = "source-integrity-census-v1"
 MARKERS = {
     "RELATED_CONTENT": re.compile(
         r"함께\s*보면\s*좋은\s*기사|관련\s*기사|관련\s*뉴스|추천\s*기사|"
-        r"\brelated (?:articles|stories|news)\b|\byou may also like\b", re.I),
-    "ADVERTISEMENT": re.compile(r"\bADVERTISEMENT\b|광고\s*닫기|광고\s*건너뛰기", re.I),
+        r"\brelated (?:articles|stories|news)\b|\byou may also like\b", re.IGNORECASE),
+    "ADVERTISEMENT": re.compile(r"\bADVERTISEMENT\b|광고\s*닫기|광고\s*건너뛰기", re.IGNORECASE),
     "SUBSCRIPTION_UI": re.compile(
         r"기사\s*스크랩|로그인하고\s*이용해\s*보세요|\+\s*구독|"
-        r"\bsubscribe to (?:read|continue)\b|\bsign in to (?:read|continue)\b", re.I),
+        r"\bsubscribe to (?:read|continue)\b|\bsign in to (?:read|continue)\b", re.IGNORECASE),
     "PUBLISHER_FOOTER": re.compile(
         r"무단\s*전재\s*[-·–]?\s*재배포|무단\s*전재\s*및\s*재배포|"
-        r"\ball rights reserved\b", re.I),
+        r"\ball rights reserved\b", re.IGNORECASE),
 }
 VERSION_TABLES = ("media_body_versions", "sec_body_versions")
 COLUMNS = """body,body_sha256,raw_sha256,raw_payload,format,observed_at"""
