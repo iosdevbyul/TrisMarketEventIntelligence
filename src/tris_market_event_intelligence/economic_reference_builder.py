@@ -19,6 +19,23 @@ RATE_ACTION = re.compile(
 )
 
 
+# Explicit change in basis points only; do not infer a change from a rate level.
+CHANGE = re.compile(r"by (\\d+(?:\\.\\d+)?) basis points", re.IGNORECASE)
+FRACTION_CHANGE = re.compile(
+    r"by (1/4|1/2|3/4|1) percentage point", re.IGNORECASE,
+)
+
+
+def policy_change_bps(text: str) -> float | None:
+    match = CHANGE.search(text)
+    if match:
+        return float(match.group(1))
+    fraction = FRACTION_CHANGE.search(text)
+    if fraction:
+        return {"1/4": 25.0, "1/2": 50.0, "3/4": 75.0, "1": 100.0}[fraction.group(1)]
+    return None
+
+
 def candidate(article: dict[str, Any]) -> Reference | None:
     """A conditional financing-cost channel, not a net equity-market prediction."""
     if article["source"] != "fed_monetary":
@@ -30,6 +47,7 @@ def candidate(article: dict[str, Any]) -> Reference | None:
         return None
     passage, action = actions[0]
     direction = "NEGATIVE" if action == "raise" else "POSITIVE"
+    change_bps = policy_change_bps(passage["text"])
     return Reference(
         article_id=article["articleId"],
         body_sha256=article["bodySha256"],
@@ -45,7 +63,8 @@ def candidate(article: dict[str, Any]) -> Reference | None:
         reviewer="",
         rationale=(
             "Official policy action candidate: " + passage["text"]
-            + " | Exposure, repricing, duration and offsetting effects require independent review."
+            + f" | Explicit policy change (bps): {change_bps}."
+            + " Exposure, repricing, duration and offsets require independent review."
         ),
         rubric_version="economic-v1",
     )
