@@ -1,4 +1,11 @@
-from tris_market_event_intelligence.economic_reference_builder import candidate
+import pytest
+
+from tris_market_event_intelligence.economic_reference_builder import (
+    ReviewDecision,
+    apply_reviews,
+    candidate,
+    policy_change_bps,
+)
 
 
 def test_rate_hike_is_conditional_draft() -> None:
@@ -33,3 +40,30 @@ def test_unofficial_source_excluded() -> None:
         "source": "news", "articleId": 4, "bodySha256": "d" * 64,
         "body": "The Committee decided to raise the target range for the federal funds rate.",
     }) is None
+
+
+def test_explicit_basis_points() -> None:
+    assert policy_change_bps("by 25 basis points") == 25
+    assert policy_change_bps("by 12.5 basis points") == 12.5
+    assert policy_change_bps("by 1/2 percentage point") == 50
+    assert policy_change_bps("to 5 percent") is None
+
+
+def test_review_requires_explicit_decision() -> None:
+    draft = candidate({
+        "source": "fed_monetary", "articleId": 1, "bodySha256": "a" * 64,
+        "body": "The Committee decided to raise the target range for the federal funds rate.",
+    })
+    assert draft is not None
+    assert apply_reviews([draft], [])[0].status == "DRAFT"
+    decision = ReviewDecision(
+        article_id=1, body_sha256="a" * 64, reviewer="external reviewer",
+        rationale="Conditional borrowing cost channel checked.",
+        assessment=draft.assessment,
+    )
+    assert apply_reviews([draft], [decision])[0].status == "VERIFIED"
+    assert draft.status == "DRAFT"
+    with pytest.raises(ValueError):
+        apply_reviews([draft], [decision, decision])
+    with pytest.raises(ValueError):
+        apply_reviews([draft], [decision.model_copy(update={"reviewer": ""})])
