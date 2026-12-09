@@ -1,12 +1,12 @@
 {
-  "id": "P1-2a-archive",
-  "title": "Official historical source acquisition and actual market replay",
-  "mission": "Unblock actual event-to-market evaluation using bounded first-party dated Fed/BLS archive captures and existing observed price history. Keep residual publisher recovery research separate and immutable; no assumption of media training rights.",
+  "id": "P1-2b",
+  "title": "Target-specific source-grounded forecast research",
+  "mission": "Improve actual market direction prediction by testing source-grounded numeric facts, instrument-specific transmission and explicit horizon/abstention decisions against frozen historical outcomes. Resolve only the observed official archive extraction blockers needed for research.",
   "decision": {
-    "previous": "P1-2a",
-    "userApproval": "다음 (following explicit proposal for Official Historical Event Acquisition and scope change); earlier approval: 잔여 오염 해결과 데이터 이용 가능성 분류를 진행하면서, 본래의 주가 예측 연구로 복귀하는 것 시작해",
-    "evidence": "PR #317 actual report 0fe795e3bf71806ccc87fe7d6586e3f8ce674f59ad21365f0b8841f1597c9f9a: residual flags 64→51, 13 ZDNet cleared; 78 official inventory, 72 incomplete HTML, 3 wrong type, 3 non-dated, selected 0, no market evaluation. PR #317 merged research-only at 050fa5e3ab625f0001bde22c6b6de8fef9d15bbe.",
-    "status": "Minimum evidenced data acquisition blocker; P1-2a source quality work partially improved, not completed; no prediction improvement demonstrated."
+    "previous": "P1-2a-archive",
+    "userApproval": "다음 (user response to explicit P1-2b proposal and 8-step research sequence after detailed 36-pair diagnosis)",
+    "evidence": "PR319 merged ca6cf2853cf81eb8f437ed2153a6916743d20e6f; actual report 8f02ce013dc005333b10dd368b2fcbd7923d92f0c077330cb5d55108e54c77dc; 41 original captures, 14 admitted, 36 paired forecasts, H1 absolute 7/36, H5 5/36, relative 11/36 and 8/36. 26 neutral forecasts, zero observed absolute neutral; all absolute correct from XLE. CPI cited monthly acceleration misdescribed as cooling. Rejected 27 originals: BLS clock22, Fed boundary4, encoding1.",
+    "status": "Source-to-price path demonstrated; prediction improvement unproven. Existing 14 events and outcomes are exposed development evidence, not holdout."
   },
   "orderedProblems": [
     "P1 Economic-market mismatch",
@@ -17,29 +17,30 @@
   ],
   "p1Sequence": [
     "P1-1 completed diagnosis",
-    "P1-2: a source integrity including bounded official archive acquisition pilot; b target relevance re-evaluation; c same-market-outcome comparison; d independent validation",
+    "P1-2: a source integrity and official archive pilot (partial source repair remains); b source-grounded target-specific forecast research; c matched-market comparison; d independent validation",
     "P1-3 Economic pressure and surprise enhancement",
     "P1-4 Similar event experience learning",
     "P1-5 Integrated model comparison",
     "P1-6 Independent validation"
   ],
   "acceptance": [
-    "Inspect existing historical adjusted-close data coverage by existing instrument and benchmark using date metadata only for source selection; never choose events by direction, realized returns or outcome availability of individual predictions.",
-    "Explicit bounded opt-in acquisition of dated first-party FOMC statements and BLS CPI/PPI/employment archived HTML from official archive index links, within frozen price date range. Preserve index/release bytes, SHA-256, URL, retrieval clock, declared date/time evidence, revision uncertainty, policy references and failures. Respect access restrictions, bounded request counts, no bypass or arbitrary URL fetching.",
-    "Use separate create-only research artifacts, not operational DB; preserve original old forecasts, source records and outcomes. Distinguish later archive capture from first public availability; never call retrospective archive PIT-qualified. Source quality and third-party rights checks remain required.",
-    "Freeze source-only cohort, mappings, model, targets and evaluation window before inference and realized price access. Reuse existing Gemma4 forecasting, TrisLocalAI provenance, H1/H5 actual absolute/relative market evaluation; report counts, abstentions, failures, coverage, unique windows, confusion metrics where supported. Zero scored is explicit blocker, not success.",
-    "Keep residual media issues and rights classifications separate; inspect actual source completeness and pilot outcomes before any learning or P1-2b transition. No source refetch substitution for old historical evidence."
+    "Resolve the 27 observed archive parsing failures using only exact hash-verified stored raw HTML, documented source-specific clock, statement boundary and encoding evidence; retain original capture/report/forecast and all failures. No refetch substitution. Record before/after extraction scope, date/time, numeric facts, and rights checks.",
+    "Extract typed source facts with evidence references, units, observation periods, current/prior values and comparable series identity. Python checks comparable-unit arithmetic and direction; do not conflate CPI month-on-month, year-on-year, PCE, consensus, policy rate or stock returns. Unknown remains unknown. No fabricated expectations or facts.",
+    "Use Gemma4 via existing TrisLocalAI coordinator for economic interpretation and instrument-specific market transmission separately from forecast direction. Treat source text as data. Require concrete relevance, grounded fact IDs, stated limitations, and counterarguments. Reject unsupported numeric or target claims rather than silently reversing labels.",
+    "Precommit fixed target/benchmark pairs and H1/H5 price windows. Distinguish NEUTRAL (forecast return within existing ±0.001 band) from ABSTAIN (insufficient evidence); allow both. Generate separate horizon decisions, preserve original identical H1/H5 predictions for baseline. Do not force directions or change existing price labels/thresholds. Primary metric absolute direction; same frozen outcomes relative descriptive secondary.",
+    "Use exact original 36 pairs and 72 scored outcomes as exposed matched baseline; seal new packets/forecasts before outcome retrieval, do not include past outcomes or diagnosis labels in model inputs. Compare coverage and correct counts on full original denominators as well as conditional accuracy, confusion, balanced accuracy, macro F1, paired corrected/regressed, event-level dependence. Additional recovered events are a distinct development cohort, never pooled to claim matched gains or independent validation.",
+    "Inspect actual source repairs and matched research results before P1-2c/d, P1-3 or learning changes. Keep archived capture time and PIT limitations explicit. No independent performance claim from exposed sample. Later independently selected chronological events required."
   ],
   "nonGoals": [
-    "No production DB writes, scheduled/continuous collection, media inference or rights assumptions, general crawler, new price provider, new prediction algorithm, model promotion, trading or unapproved training.",
-    "No fabricated source timestamp, archive-as-original-time availability claim, outcome-informed selection, existing artifact overwrite, or independent future performance claim. No unrelated new data sources, P1-2b/c/d or P1-3 implementation before actual pilot review."
+    "No live collection or refetch, production DB/parser changes, arbitrary internet context, new price source, new target universe, threshold tuning, forced directional forecast, retroactive scoring window change, overwrite of sealed data, automatic training, model promotion, trading or 24/7 activation.",
+    "No P1-3/4/5/6 or independent validation implementation before reviewed matched development evidence; no claim of causal proof or actual learning improvement from same exposed cases."
   ],
   "allowedPaths": [
-    "src/tris_market_event_intelligence/source_integrity_research_cli.py",
-    "tests/test_source_integrity_research.py",
-    "docs/source-integrity-research.md",
     "src/tris_market_event_intelligence/official_archive_market_cli.py",
     "tests/test_official_archive_market.py",
-    "docs/official-archive-market.md"
+    "docs/official-archive-market.md",
+    "src/tris_market_event_intelligence/source_grounded_forecast_research_cli.py",
+    "tests/test_source_grounded_forecast_research.py",
+    "docs/source-grounded-forecast-research.md"
   ]
 }
