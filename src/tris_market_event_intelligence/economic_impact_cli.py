@@ -99,8 +99,22 @@ def analyze(db: Path, output: Path, model: str, limit: int) -> None:
 
 def evaluate(output: Path, references: Path) -> None:
     manifest = json.loads((output / "manifest.json").read_text())
+    records = {}
+    for name, expected in manifest.items():
+        if not name.endswith(".json") or not name[:-5].isdigit():
+            raise ValueError("Invalid manifest entry")
+        raw = (output / name).read_bytes()
+        if digest(raw) != expected:
+            raise ValueError("Prediction integrity failure")
+        record = json.loads(raw)
+        if name != f"{record['article_id']}.json":
+            raise ValueError("Article identity mismatch")
+        records[record["article_id"]] = record
     rows = [Reference.model_validate(row) for row in json.loads(references.read_text())]
     results = []
+    confusion: dict[str, dict[str, int]] = {
+        field: {} for field in ("impact", "magnitude", "direction")
+    }
     seen: set[tuple[int, str]] = set()
     for ref in rows:
         if ref.status != "VERIFIED":
@@ -109,30 +123,36 @@ def evaluate(output: Path, references: Path) -> None:
         if key in seen:
             raise ValueError("Duplicate reference")
         seen.add(key)
-        name = f"{ref.article_id}.json"
-        if name not in manifest:
-            results.append({"article_id": ref.article_id, **score(None, ref)})
-            continue
-        raw = (output / name).read_bytes()
-        if digest(raw) != manifest[name]:
-            raise ValueError("Prediction integrity failure")
-        record = json.loads(raw)
-        if record["body_sha256"] != ref.body_sha256:
-            raise ValueError("Reference source mismatch")
-        if record["article_id"] != ref.article_id:
-            raise ValueError("Article identity mismatch")
-        predictions = [Assessment.model_validate(item) for item in record["assessments"]]
-        prediction = next(
-            (item for item in predictions if item.target.strip().casefold() == key[1]), None
-        )
-        results.append({"article_id": ref.article_id, **score(prediction, ref)})
+        record = records.get(ref.article_id)
+        prediction = None
+        if record is not None:
+            if record["body_sha256"] != ref.body_sha256:
+                raise ValueError("Reference source mismatch")
+            predictions = [Assessment.model_validate(item) for item in record["assessments"]]
+            prediction = next(
+                (item for item in predictions if item.target.strip().casefold() == key[1]), None
+            )
+        results.append({
+            "article_id": ref.article_id, "target": key[1],
+            "prediction_present": prediction is not None, **score(prediction, ref),
+        })
+        for field, attr in (("impact", "has_impact"), ("magnitude", "magnitude"),
+                            ("direction", "direction")):
+            expected = getattr(ref.assessment, attr)
+            if expected is None:
+                continue
+            actual = getattr(prediction, attr) if prediction is not None else None
+            pair = f"{expected}->{actual if actual is not None else 'ABSTAIN'}"
+            confusion[field][pair] = confusion[field].get(pair, 0) + 1
     metrics = {}
     for field in ("target", "impact", "magnitude", "direction", "joint"):
         values = [row[field] for row in results if row[field] is not None]
         metrics[field] = {"correct": sum(values), "evaluated": len(values),
                           "accuracy": sum(values) / len(values) if values else None}
     print(json.dumps({"metrics": metrics, "results": results,
-                      "reference_count": len(rows), "evaluated_count": len(results)}))
+                      "reference_count": len(rows), "evaluated_count": len(results),
+                      "confusion": confusion,
+                      "matched_targets": sum(r["prediction_present"] for r in results)}))
 
 
 def main() -> None:
