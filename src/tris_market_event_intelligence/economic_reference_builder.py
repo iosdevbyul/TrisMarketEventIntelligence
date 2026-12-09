@@ -5,6 +5,8 @@ import argparse
 import json
 import re
 from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict
 from typing import Any
 
 from tris_market_event_intelligence.economic_impact import Assessment, Reference
@@ -20,7 +22,7 @@ RATE_ACTION = re.compile(
 
 
 # Explicit change in basis points only; do not infer a change from a rate level.
-CHANGE = re.compile(r"by (\\d+(?:\\.\\d+)?) basis points", re.IGNORECASE)
+CHANGE = re.compile(r"by (\d+(?:\.\d+)?) basis points", re.IGNORECASE)
 FRACTION_CHANGE = re.compile(
     r"by (1/4|1/2|3/4|1) percentage point", re.IGNORECASE,
 )
@@ -70,12 +72,66 @@ def candidate(article: dict[str, Any]) -> Reference | None:
     )
 
 
+class ReviewDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    article_id: int
+    body_sha256: str
+    reviewer: str
+    rationale: str
+    assessment: Assessment
+
+
+def apply_reviews(
+    drafts: list[Reference], decisions: list[ReviewDecision],
+) -> list[Reference]:
+    """Explicit external review; no model call and no automatic verification."""
+    pending = {(r.article_id, r.body_sha256): r for r in drafts}
+    if len(pending) != len(drafts) or any(r.status != "DRAFT" for r in drafts):
+        raise ValueError("Expected unique draft references")
+    reviewed = {}
+    for decision in decisions:
+        key = (decision.article_id, decision.body_sha256)
+        if key not in pending or key in reviewed:
+            raise ValueError("Unknown or duplicate review")
+        draft = pending[key]
+        if not decision.reviewer.strip() or not decision.rationale.strip():
+            raise ValueError("Reviewer and rationale required")
+        if decision.assessment.has_impact is None:
+            raise ValueError("Unresolved relevance cannot be verified")
+        if (decision.assessment.target != draft.assessment.target
+                or decision.assessment.evidence_id != draft.assessment.evidence_id):
+            raise ValueError("Review must preserve source target and evidence")
+        reviewed[key] = draft.model_copy(update={
+            "status": "VERIFIED", "reviewer": decision.reviewer,
+            "rationale": draft.rationale + " | Review: " + decision.rationale,
+            "assessment": decision.assessment,
+        })
+    return [reviewed.get(key, draft) for key, draft in pending.items()]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", type=Path, required=True)
+    parser.add_argument("--db", type=Path)
+    parser.add_argument("--drafts", type=Path)
+    parser.add_argument("--reviews", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--limit", type=int, default=30)
     args = parser.parse_args()
+    if args.drafts or args.reviews:
+        if not args.drafts or not args.reviews or args.db:
+            parser.error("Provide --drafts and --reviews without --db")
+        drafts = [Reference.model_validate(r) for r in json.loads(args.drafts.read_text())]
+        decisions = [
+            ReviewDecision.model_validate(r) for r in json.loads(args.reviews.read_text())
+        ]
+        reviewed = apply_reviews(drafts, decisions)
+        with args.output.open("x", encoding="utf-8") as stream:
+            json.dump([r.model_dump() for r in reviewed], stream, indent=2)
+        print(json.dumps({"verified": sum(r.status == "VERIFIED" for r in reviewed),
+                          "total": len(reviewed)}))
+        return
+    if not args.db:
+        parser.error("--db is required for candidate generation")
     if not 1 <= args.limit <= 1000:
         raise ValueError("Limit must be 1..1000")
     articles, coverage = verified_articles(args.db, args.limit)
