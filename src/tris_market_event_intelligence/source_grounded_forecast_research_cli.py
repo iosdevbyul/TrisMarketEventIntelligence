@@ -16,7 +16,11 @@ from tris_market_event_intelligence import autonomous_continuous_learning_cli as
 from tris_market_event_intelligence import official_archive_market_cli as archive
 from tris_market_event_intelligence import prospective_channel_validation_cli as forward
 from tris_market_event_intelligence import source_integrity_research_cli as integrity
-from tris_market_event_intelligence.local_ai_adapter import approved_digest, capture_inference, local_chat
+from tris_market_event_intelligence.local_ai_adapter import (
+    approved_digest,
+    capture_inference,
+    local_chat,
+)
 from tris_market_event_intelligence.market_outcome_validation_cli import _mappings, _prices
 
 POLICY = "source-grounded-horizon-v2"
@@ -462,10 +466,10 @@ def evaluate(rows: list[dict]) -> dict:
             recalls = [matrix[a][a] / sum(matrix[a].values()) for a in matrix
                        if sum(matrix[a].values())]
             f1 = []
-            for a in matrix:
-                denom = sum(matrix[a].values()) + sum(matrix[b][a] for b in matrix)
+            for a, values in matrix.items():
+                denom = sum(values.values()) + sum(matrix[b][a] for b in matrix)
                 if denom:
-                    f1.append(2 * matrix[a][a] / denom)
+                    f1.append(2 * values[a] / denom)
             result[f"H{horizon}:{label}"] = {
                 "eligible": len(group), "retained": len(retained), "correct": correct,
                 "coverage": len(retained) / len(group) if group else None,
