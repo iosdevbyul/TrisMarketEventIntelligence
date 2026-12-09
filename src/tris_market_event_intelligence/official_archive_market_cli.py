@@ -226,18 +226,19 @@ def bls_text(probe: integrity.StructureProbe, kind: str, day: date) -> tuple[str
     return title, body, declared_clock(day, match), match.group()
 
 
-def source_candidate(item: dict, original: dict, mappings: dict) -> dict:
+def source_candidate(item: dict, original: dict, mappings: dict, *,
+                     parse=None, extract_fed=fed_text, extract_bls=bls_text) -> dict:
     audit = {**item, "captureSha256": original["recordSha256"], "observedAt": original["observedAt"],
              "captureStatus": original["status"]}
     if original["status"] != "CAPTURED":
         return {**audit, "status": original["status"]}
     try:
         raw = captured_bytes(original)
-        probe = probe_html(raw)
+        probe = probe_html(raw) if parse is None else parse(raw, original)
         day = date.fromisoformat(item["date"])
         kind = item["kind"]
         title, body, published, evidence = (
-            fed_text(probe, day) if kind == "FOMC" else bls_text(probe, kind, day)
+            extract_fed(probe, day) if kind == "FOMC" else extract_bls(probe, kind, day)
         )
         if published > datetime.fromisoformat(original["observedAt"]):
             raise ValueError("DECLARED_TIME_AFTER_CAPTURE")
