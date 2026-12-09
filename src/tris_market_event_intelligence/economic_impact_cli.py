@@ -6,6 +6,8 @@ import hashlib
 import json
 from pathlib import Path
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from tris_market_event_intelligence.economic_impact import Assessment, Reference, score
 from tris_market_event_intelligence.gemma_original_article_batch_cli import (
     evidence_passages,
@@ -21,9 +23,14 @@ SYSTEM = (
     "Magnitude depends on exposure, scale, directness and duration. "
     "Use null for unknown judgments; never guess missing magnitude. "
     "If no impact or unknown impact, both magnitude and direction must be null. "
-    "Return one assessment for the broad equity market or most directly affected target. "
+    "Return separate assessments for up to eight directly affected targets. "
     "Use an evidence_id from the supplied passages. Do not use market expectations."
 )
+
+
+class AnalysisBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    assessments: list[Assessment] = Field(min_length=1, max_length=8)
 
 
 def digest(data: bytes) -> str:
@@ -50,7 +57,7 @@ def analyze(db: Path, output: Path, model: str, limit: int) -> None:
                 "model": model,
                 "stream": False,
                 "think": False,
-                "format": Assessment.model_json_schema(),
+                "format": AnalysisBatch.model_json_schema(),
                 "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 1024},
                 "messages": [
                     {"role": "system", "content": SYSTEM},
@@ -62,17 +69,21 @@ def analyze(db: Path, output: Path, model: str, limit: int) -> None:
         record = {
             "article_id": article["articleId"], "body_sha256": identity,
             "source": article["url"], "published_at": article["publishedAt"],
-            "model": model, "provenance": provenance, "assessment": None,
+            "model": model, "provenance": provenance, "assessments": [],
         }
         try:
             if response.get("done_reason") != "stop":
                 raise ValueError("Incomplete inference")
-            result = Assessment.model_validate_json(response["message"]["content"])
+            batch = AnalysisBatch.model_validate_json(response["message"]["content"])
             evidence = {p["id"]: p["text"] for p in passages}
-            if result.evidence_id not in evidence:
-                raise ValueError("Unknown evidence")
-            record["assessment"] = result.model_dump()
-            record["evidence"] = evidence[result.evidence_id]
+            targets: set[str] = set()
+            for result in batch.assessments:
+                key = result.target.strip().casefold()
+                if result.evidence_id not in evidence or key in targets:
+                    raise ValueError("Unknown evidence or duplicate target")
+                targets.add(key)
+            record["assessments"] = [result.model_dump() for result in batch.assessments]
+            record["evidence"] = evidence
         except (ValueError, TypeError, KeyError) as exc:
             record["error"] = type(exc).__name__
         payload = json.dumps(record, ensure_ascii=False, sort_keys=True).encode()
@@ -100,6 +111,7 @@ def evaluate(output: Path, references: Path) -> None:
         seen.add(key)
         name = f"{ref.article_id}.json"
         if name not in manifest:
+            results.append({"article_id": ref.article_id, **score(None, ref)})
             continue
         raw = (output / name).read_bytes()
         if digest(raw) != manifest[name]:
@@ -107,8 +119,11 @@ def evaluate(output: Path, references: Path) -> None:
         record = json.loads(raw)
         if record["body_sha256"] != ref.body_sha256:
             raise ValueError("Reference source mismatch")
-        prediction = (
-            Assessment.model_validate(record["assessment"]) if record["assessment"] else None
+        if record["article_id"] != ref.article_id:
+            raise ValueError("Article identity mismatch")
+        predictions = [Assessment.model_validate(item) for item in record["assessments"]]
+        prediction = next(
+            (item for item in predictions if item.target.strip().casefold() == key[1]), None
         )
         results.append({"article_id": ref.article_id, **score(prediction, ref)})
     metrics = {}
