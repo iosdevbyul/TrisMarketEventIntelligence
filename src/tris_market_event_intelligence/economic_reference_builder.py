@@ -5,9 +5,9 @@ import argparse
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict
-from typing import Any
 
 from tris_market_event_intelligence.economic_impact import Assessment, Reference
 from tris_market_event_intelligence.gemma_original_article_batch_cli import (
