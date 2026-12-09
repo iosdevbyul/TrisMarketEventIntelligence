@@ -5,6 +5,10 @@ import pytest
 
 from tris_market_event_intelligence.official_archive_market_cli import probe_html
 from tris_market_event_intelligence.source_grounded_forecast_research_cli import (
+    ablation_decisions,
+    ablation_input,
+    ablation_prompt,
+    compare_control,
     decode_probe,
     evaluate,
     fact,
@@ -120,3 +124,41 @@ def test_abstention_does_not_improve_full_denominator():
     assert metric["fullDenominatorAccuracy"] == 0.5
     assert metric["conditionalAccuracy"] == 1
     assert metric["corrected"] == metric["regressed"] == 1
+
+
+def test_ablation_isolates_facts_and_horizon():
+    item = {"packet": {"title": "CPI", "publishedAt": "2026-01-01",
+                       "sourcePassages": [{"id": "E1", "text": "source"}],
+                       "targets": [{"id": "M1", "symbol": "SPY"}],
+                       "verifiedFacts": [{"id": "F1"}]}, "originalBodyTruncated": False}
+    control = ablation_input(item, "A_CONTROL")
+    assert ablation_input(item, "B_FACTS") == {**control, "verifiedFacts": [{"id": "F1"}]}
+    for arm in ("C_TRANSMISSION", "D_HORIZON", "E_UNCERTAINTY"):
+        assert ablation_input(item, arm) == control
+    assert "next few trading sessions" in ablation_prompt("A_CONTROL", None)
+    assert "5 trading session(s)" in ablation_prompt("D_HORIZON", 5)
+    with pytest.raises(ValueError):
+        ablation_prompt("A_CONTROL", 1)
+
+
+def test_ablation_omission_and_failure_distinct():
+    target = {"id": "M1", "symbol": "SPY"}
+    market = ablation_decisions([target], {"1": {"forecasts": [], "error": None},
+                                           "5": {"forecasts": [], "error": "invalid"}})
+    assert [d["direction"] for d in market[0]["decisions"]] == ["ABSTAIN", "FAILED"]
+    shared = {"forecasts": [{"instrument": target, "direction": "DOWN"}], "error": None}
+    market = ablation_decisions([target], {"shared": shared})
+    assert [d["direction"] for d in market[0]["decisions"]] == ["DOWN", "DOWN"]
+
+
+def test_compare_control_counts_abstentions_in_denominator():
+    row = {"articleId": "a", "symbol": "SPY", "horizon": 1, "entryDay": "2026-01-02",
+           "exitDay": "2026-01-05", "actualDirection": "UP", "relativeActualDirection": "DOWN"}
+    control = [{**row, "prediction": "ABSTAIN"}]
+    candidate = [{**row, "prediction": "UP"}]
+    metric = compare_control(candidate, control)["H1:actualDirection"]
+    assert metric["corrected"] == 1
+    assert metric["eventsImproved"] == 1
+    assert metric["regressed"] == 0
+    with pytest.raises(ValueError):
+        compare_control([], control)

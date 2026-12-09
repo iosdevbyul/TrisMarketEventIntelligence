@@ -40,3 +40,27 @@ per-event records and aggregate sealed before evaluation. No operational
 DB writes, media inference, training, model promotion, trading, or
 independent performance claim. Actual recovery and model quality must be
 reviewed using local results; no claim that all 27 originals are repairable.
+
+
+## V3 controlled ablation (after rejected V2)
+
+V2 actual report e5bb6f6b8b67718eb2e8848fc0db5e0af80f8358739668139fdc9baa9bdecf26:
+absolute H1/H5 0/36, no directional forecasts, 20 abstentions and 2
+failed targets per horizon. Preserve the immutable V2 run.
+
+Run --ablation with a separate p1-ablation-v3 directory. All five arms use
+the same original 14 articles and 36 targets, original evidence spans,
+same model and V1 compact output schema. A is a fresh fixed-target V1
+control, not historical V1. B adds only V2 typed facts and their reading
+instruction. C adds only conditional sector-mechanism guidance. D
+changes only the horizon instruction and runs separate H1/H5 calls.
+E changes only uncertainty/neutral guidance. Omitted targets count as
+ABSTAIN, invalid calls as FAILED; both count in the full denominator.
+No direction is forced. A/B/C/E share one forecast across horizons.
+Freeze all arms and source packets before reading the original report
+or prices. Use the existing exact-price-hash matched scoring contract.
+Compare to historical V1 and to fresh A, including event-level changes,
+coverage, decision distributions, call counts and inference costs.
+Keep rejected response excerpts for diagnostics. No winner feedback
+within the run and no training, live collection or promotion. Results
+are exposed development comparisons, not independent validation.
