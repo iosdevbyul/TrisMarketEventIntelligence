@@ -245,7 +245,7 @@ def source_candidate(item: dict, original: dict, mappings: dict) -> dict:
         if set(notices) - {"NO_NOTICE_NOT_PERMISSION"}:
             return {**audit, "status": "RIGHTS_OR_ACCESS_REVIEW_REQUIRED", "noticeCategories": notices}
         if (integrity.indicators(body) or integrity.EXTRA_UI.search(body)
-                or re.search(r"\b(?:corrected release|revised release|correction notice)\b", body, re.I)):
+                or re.search(r"\b(?:corrected release|revised release|correction notice)\b", body, re.IGNORECASE)):
             raise ValueError("SOURCE_QUALITY_OR_REVISION_REVIEW_REQUIRED")
         passages = [p for p in fresh.evidence_passages(body) if fresh.substantive(p["text"])]
         if not passages:
