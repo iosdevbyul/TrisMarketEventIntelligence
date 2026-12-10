@@ -115,3 +115,24 @@ A valid result for this one article is a pipeline sanity check only,
 not independent truth validation. Do not mark DRAFT as VERIFIED to make
 an accuracy metric. Avoid rerunning 100 model requests until format and
 coverage have been audited on real source cohorts.
+
+## Read-only source coverage audit
+
+The one draft from 32,887 verified articles does not support meaningful
+classification accuracy. Before broadening the reference rules, inspect
+the actual source mix and the 16 Fed article titles locally:
+
+```sh
+DATA="$HOME/Library/Application Support/TrisMarketEventIntelligence"
+export PYTHONPATH="$PWD/src"
+python -m tris_market_event_intelligence.economic_reference_builder \
+  --db "$DATA/news.sqlite3" --audit-sources \
+  --output "$DATA/economic-impact-v3/source-audit.json"
+```
+
+The audit counts all captured source types, lists each fed_monetary article
+title and whether the existing conservative rule matched. It produces
+no additional economic ground-truth labels, does not send data to Gemma,
+and does not modify the production DB. Use the source evidence to choose
+which official event families can responsibly yield independently
+reviewed reference candidates.
