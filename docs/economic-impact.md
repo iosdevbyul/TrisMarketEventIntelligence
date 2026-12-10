@@ -136,3 +136,77 @@ no additional economic ground-truth labels, does not send data to Gemma,
 and does not modify the production DB. Use the source evidence to choose
 which official event families can responsibly yield independently
 reviewed reference candidates.
+
+## Official event family expansion after real v3 pilot (2026-12-11)
+
+The v3 local pilot verified 34,069 usable original articles. Its single
+December 9 FOMC candidate generated **one valid response after a single
+schema retry** (one target, no invalid analysis); this verifies response
+format recovery, **not** economic accuracy. The news archive contains
+16 fed_monetary records, 30 fed_all, 103 bok_all, 91 bok_statistics
+and 100 bok_corrections. Do not treat source counts as eligible event counts.
+
+New candidate generation recognizes only the following original official
+release families:
+
+- FOMC *statement* from fed_monetary or fed_all. Minutes, schedules and
+  recaps are excluded. An explicit raise/lower/reduce decision yields a
+  provisional conditional financing-cost direction. Statements without
+  supported action are DRAFT with unknown impact/size/direction.
+- BOK policy and rate-decision titles from bok_all. An explicit decision
+  to raise/lower the policy rate yields only a provisional
+  financing-cost direction; a hold, ambiguous text or missing evidence
+  remains unknown.
+- BOK economic statistics with source-supported event terms in both
+  title and original excerpt from bok_all or bok_statistics. These
+  candidates are entirely unlabeled and require an independent
+  relevance/size/direction judgment.
+- bok_corrections, newspaper recaps, Fed minutes and administrative
+  announcements are not automatically admitted as official reference
+  events.
+
+Every candidate is DRAFT. No market returns, Gemma output or investment
+assumptions enter a reference label. No magnitude category is inferred from
+an isolated policy-rate level or statistical headline. A conditional
+borrowing-cost direction is not an overall equity price forecast.
+
+### Balanced original-source research cohort
+
+Use a fresh output directory and inspect candidate counts before inference.
+`--balanced` samples deterministically across eligible event families
+instead of letting the first news IDs dominate. Sample selection uses
+source families, not model predictions or observed prices.
+
+```sh
+conda activate tris-market-event
+DATA="$HOME/Library/Application Support/TrisMarketEventIntelligence"
+cd "$DATA/market-experience-learning"
+export PYTHONPATH="$PWD/src"
+OUT="$DATA/economic-impact-v4"
+mkdir -p "$OUT"
+
+python -m tris_market_event_intelligence.economic_reference_builder \
+  --db "$DATA/news.sqlite3" --audit-sources \
+  --output "$OUT/source-audit.json"
+
+python -m tris_market_event_intelligence.economic_reference_builder \
+  --db "$DATA/news.sqlite3" --scan-all --balanced --limit 24 \
+  --output "$OUT/drafts.json"
+
+# Only when draft_candidates > 0; inference does NOT see reference labels.
+python -m tris_market_event_intelligence.economic_impact_cli analyze \
+  --db "$DATA/news.sqlite3" --drafts-file "$OUT/drafts.json" \
+  --output-dir "$OUT/predictions" --model gemma4:e2b --limit 24
+
+python -m tris_market_event_intelligence.economic_impact_cli inspect \
+  --output-dir "$OUT/predictions"
+```
+
+The builder reports event-family counts, selected directional DRAFTs,
+review-only unknown DRAFTs, and unmatched articles. **None of these
+is VERIFIED ground truth.** A human or independently governed
+reference review must assess the original economic event without seeing
+Gemma's answer. Do not report accuracy from this run until eligible
+references are verified. This cohort is development evidence, not
+a blind future holdout, and observed price returns remain separately
+available in the existing market evaluation pipeline.
