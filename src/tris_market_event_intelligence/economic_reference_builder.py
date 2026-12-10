@@ -21,8 +21,8 @@ RATE_ACTION = re.compile(
     re.IGNORECASE,
 )
 KOREAN_RATE_ACTION = re.compile(
-    r"기준금리(?:를|가)\\s*[^.!?\\n]{0,100}?"
-    r"(인상|인하)(?:하기로\\s*(?:결정|하였|했)|하였|하였다|했다|했)",
+    r"기준금리(?:를|가)\s*[^.!?\n]{0,100}?"
+    r"(인상|인하)(?:하기로\s*(?:결정|하였|했)|하였|하였다|했다|했)",
 )
 FED_STATEMENT = "federal reserve issues fomc statement"
 BOK_POLICY_TERMS = ("통화정책방향", "기준금리", "금융통화위원회")
@@ -32,7 +32,7 @@ BOK_STATISTIC_TERMS = (
 )
 
 # Explicit change in basis points only; do not infer a change from a rate level.
-CHANGE = re.compile(r"by (\\d+(?:\\.\\d+)?) basis points", re.IGNORECASE)
+CHANGE = re.compile(r"by (\d+(?:\.\d+)?) basis points", re.IGNORECASE)
 FRACTION_CHANGE = re.compile(
     r"by (1/4|1/2|3/4|1) percentage point", re.IGNORECASE,
 )
