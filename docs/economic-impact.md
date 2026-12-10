@@ -17,7 +17,7 @@ Run from the repository root with the existing environment and coordinator.
 
 ```sh
 DATA="$HOME/Library/Application Support/TrisMarketEventIntelligence"
-OUT="$DATA/economic-impact-v1"
+OUT="$DATA/economic-impact-v2"
 mkdir -p "$OUT"
 export PYTHONPATH="$PWD/src"
 python -m tris_market_event_intelligence.economic_reference_builder \
