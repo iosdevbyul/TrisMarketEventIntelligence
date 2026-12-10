@@ -21,7 +21,7 @@ RATE_ACTION = re.compile(
     re.IGNORECASE,
 )
 KOREAN_RATE_ACTION = re.compile(
-    r"기준금리(?:를|가)\s*[^.!?\n]{0,100}?"
+    r"기준금리(?:를|가)\s*[^!?\n]{0,100}?"
     r"(인상|인하)(?:하기로\s*(?:결정|하였|했)|하였|하였다|했다|했)",
 )
 FED_STATEMENT = "federal reserve issues fomc statement"
