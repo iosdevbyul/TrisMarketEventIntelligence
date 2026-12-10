@@ -4,6 +4,7 @@ from tris_market_event_intelligence.economic_reference_builder import (
     ReviewDecision,
     apply_reviews,
     candidate,
+    choose_candidates,
     event_family,
     policy_change_bps,
     source_audit,
@@ -196,3 +197,24 @@ def test_official_family_reporting_preserves_unresolved_counts() -> None:
     assert report["event_family_candidates"] == {"bok_policy": 1, "bok_statistics": 1}
     assert report["directional_drafts"] == 1
     assert report["review_only_unresolved_drafts"] == 1
+
+
+def test_balanced_cohort_samples_each_official_release_family() -> None:
+    def make(article_id: int):
+        return candidate({
+            "source": "fed_monetary", "articleId": article_id,
+            "bodySha256": str(article_id).zfill(64),
+            "body": "The Committee decided to raise the target range for the federal funds rate.",
+        })
+
+    candidates = [
+        ("fed_policy", make(1)), ("fed_policy", make(2)),
+        ("fed_policy", make(3)), ("bok_policy", make(4)),
+        ("bok_statistics", make(5)),
+    ]
+    assert [family for family, _ in choose_candidates(
+        candidates, limit=3, balanced=True,
+    )] == ["bok_policy", "bok_statistics", "fed_policy"]
+    assert [family for family, _ in choose_candidates(
+        candidates, limit=3, balanced=False,
+    )] == ["fed_policy", "fed_policy", "fed_policy"]
