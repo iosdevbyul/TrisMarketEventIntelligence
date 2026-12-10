@@ -64,7 +64,7 @@ def checked_records(output: Path) -> list[dict]:
     """Verify the complete manifest before interpreting any saved inference."""
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
     if not isinstance(manifest, dict):
-        raise ValueError("Invalid prediction manifest")
+        raise TypeError("Invalid prediction manifest")
     records = []
     for name, expected in manifest.items():
         if not name.endswith(".json") or not name[:-5].isdigit():
