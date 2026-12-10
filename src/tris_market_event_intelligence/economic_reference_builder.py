@@ -116,6 +116,10 @@ def main() -> None:
     parser.add_argument("--reviews", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--limit", type=int, default=30)
+    parser.add_argument(
+        "--scan-all", action="store_true",
+        help="Scan all verified articles and select up to --limit eligible draft candidates",
+    )
     args = parser.parse_args()
     if args.drafts or args.reviews:
         if not args.drafts or not args.reviews or args.db:
@@ -134,17 +138,32 @@ def main() -> None:
         parser.error("--db is required for candidate generation")
     if not 1 <= args.limit <= 1000:
         raise ValueError("Limit must be 1..1000")
-    articles, coverage = verified_articles(args.db, args.limit)
+    articles, coverage = verified_articles(
+        args.db, None if args.scan_all else args.limit,
+    )
     references = []
+    eligible_source = 0
+    examined = 0
     for article in articles:
+        examined += 1
+        if article["source"] == "fed_monetary":
+            eligible_source += 1
         ref = candidate(article)
         if ref is not None:
             references.append(ref.model_dump())
+            if args.scan_all and len(references) >= args.limit:
+                break
     with args.output.open("x", encoding="utf-8") as stream:
         json.dump(references, stream, ensure_ascii=False, indent=2)
     print(json.dumps({
-        "coverage": coverage, "draft_candidates": len(references),
-        "verified": 0, "unmatched": len(articles) - len(references),
+        "coverage": coverage,
+        "selection_mode": "eligible_candidates" if args.scan_all else "first_articles",
+        "articles_examined": examined,
+        "fed_source_examined": eligible_source,
+        "draft_candidates": len(references),
+        "verified": 0,
+        "unmatched_examined": examined - len(references),
+        "scan_exhausted": examined == len(articles),
     }))
 
 
