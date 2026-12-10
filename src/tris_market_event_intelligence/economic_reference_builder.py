@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -109,6 +110,27 @@ def apply_reviews(
     return [reviewed.get(key, draft) for key, draft in pending.items()]
 
 
+def source_audit(articles: list[dict[str, Any]]) -> dict[str, Any]:
+    """Audit actual source coverage before extending conservative label rules."""
+    sources = Counter(str(article["source"]) for article in articles)
+    fed = []
+    for article in articles:
+        if article["source"] != "fed_monetary":
+            continue
+        fed.append({
+            "article_id": article["articleId"],
+            "published_at": article["publishedAt"],
+            "title": article["title"],
+            "candidate": candidate(article) is not None,
+        })
+    return {
+        "articles_examined": len(articles),
+        "source_counts": dict(sorted(sources.items(), key=lambda entry: (-entry[1], entry[0]))),
+        "fed_articles": fed,
+        "fed_action_candidates": sum(entry["candidate"] for entry in fed),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path)
@@ -116,6 +138,7 @@ def main() -> None:
     parser.add_argument("--reviews", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--limit", type=int, default=30)
+    parser.add_argument("--audit-sources", action="store_true")
     parser.add_argument(
         "--scan-all", action="store_true",
         help="Scan all verified articles and select up to --limit eligible draft candidates",
@@ -139,8 +162,18 @@ def main() -> None:
     if not 1 <= args.limit <= 1000:
         raise ValueError("Limit must be 1..1000")
     articles, coverage = verified_articles(
-        args.db, None if args.scan_all else args.limit,
+        args.db, None if args.scan_all or args.audit_sources else args.limit,
     )
+    if args.audit_sources:
+        report = {"coverage": coverage, **source_audit(articles)}
+        with args.output.open("x", encoding="utf-8") as stream:
+            json.dump(report, stream, ensure_ascii=False, indent=2)
+        print(json.dumps({
+            "articles_examined": report["articles_examined"],
+            "source_counts": report["source_counts"],
+            "fed_action_candidates": report["fed_action_candidates"],
+        }))
+        return
     references = []
     eligible_source = 0
     examined = 0
