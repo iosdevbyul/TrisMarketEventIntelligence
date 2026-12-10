@@ -233,3 +233,52 @@ def test_incomplete_generation_is_not_accepted() -> None:
             {"done_reason": "length", "message": {"content": '{"assessments": []}'}},
             {"E1": "Official statement"},
         )
+
+
+def test_inspect_recovered_outputs_and_failure_fields(tmp_path) -> None:
+    from tris_market_event_intelligence.economic_impact_cli import digest, inspection
+
+    first = {
+        "article_id": 1, "assessments": [], "inference_attempts": 2,
+        "diagnostics": [{"code": "MODEL_SCHEMA_INVALID",
+                         "detail": "assessments.0.has_impact:missing"}],
+    }
+    second = {
+        "article_id": 2, "assessments": [], "error": "MODEL_SCHEMA_INVALID",
+        "inference_attempts": 2,
+        "diagnostics": [{"code": "MODEL_SCHEMA_INVALID",
+                         "detail": "assessments:missing"}],
+    }
+    manifest = {}
+    for record in (first, second):
+        name = f"{record['article_id']}.json"
+        raw = json.dumps(record).encode()
+        (tmp_path / name).write_bytes(raw)
+        manifest[name] = digest(raw)
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    report = inspection(tmp_path)
+    assert report["valid_analyses"] == 1
+    assert report["invalid_analyses"] == 1
+    assert report["retried_articles"] == 2
+    assert report["recovered_after_retry"] == 1
+    assert report["validation_details"]["assessments.0.has_impact:missing"] == 1
+
+
+def test_local_inference_error_does_not_trigger_retry() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import assess_with_retry
+
+    class FailedAdapter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def chat(self, payload):
+            self.calls += 1
+            raise RuntimeError("Coordinator unavailable")
+
+    adapter = FailedAdapter()
+    with pytest.raises(RuntimeError, match="Coordinator unavailable"):
+        assess_with_retry(
+            adapter, "gemma4:e2b", {"title": "Rate decision"},
+            [{"id": "E1", "text": "Decision"}],
+        )
+    assert adapter.calls == 1
