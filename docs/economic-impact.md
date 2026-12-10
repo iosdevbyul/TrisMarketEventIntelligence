@@ -72,3 +72,46 @@ confusion counts. Zero verified references means no measured accuracy.
 Exact target matching is conservative and can undercount equivalent wording.
 The manifest detects accidental changes but is not an independently timestamped seal.
 No actual inference, independent review or learning result is claimed by this document.
+
+## Observed pilot diagnostics and response repair (2026-12-10)
+
+Local first-100 cohort: 96 persisted records, only 30 valid analyses,
+66 invalid (56 Pydantic ValidationError and 10 ValueError). The first 30
+valid records contain 116 target assessments; this is not accuracy.
+Full-archive official-rate pilot: 32,887 valid articles examined; just
+16 fed_monetary articles, one conservative rate-action draft; this
+single article produced one ValidationError before the response repair.
+No independent reviewer has verified a reference, and no measured
+economic-impact accuracy exists.
+
+The new model response format restricts analysis to at most three equity
+targets, with an explicit flat JSON schema and strictly checked six
+fields per target. Only malformed or contradictory model answers trigger
+one additional generation with schema feedback. LocalAI infrastructure
+errors fail closed and must **not** be retried as model-format failures.
+A model-returned empty assessments array is a valid abstention, whereas
+failed JSON/schema/semantic validation is an invalid analysis. Reports
+show validation field paths and retry recovery counts without retaining
+the raw model response. The old 96 records do not contain those fields;
+do not claim their root causes are known.
+
+To repeat ONLY the single preselected pilot article without altering the
+existing v1 or v2 outputs, use the exact draft source hashes:
+
+```sh
+DATA="$HOME/Library/Application Support/TrisMarketEventIntelligence"
+OUT="$DATA/economic-impact-v3"
+mkdir -p "$OUT"
+export PYTHONPATH="$PWD/src"
+python -m tris_market_event_intelligence.economic_impact_cli analyze \
+  --db "$DATA/news.sqlite3" \
+  --drafts-file "$DATA/economic-impact-v2/drafts.json" \
+  --output-dir "$OUT/predictions" --model gemma4:e2b --limit 1
+python -m tris_market_event_intelligence.economic_impact_cli inspect \
+  --output-dir "$OUT/predictions"
+```
+
+A valid result for this one article is a pipeline sanity check only,
+not independent truth validation. Do not mark DRAFT as VERIFIED to make
+an accuracy metric. Avoid rerunning 100 model requests until format and
+coverage have been audited on real source cohorts.
