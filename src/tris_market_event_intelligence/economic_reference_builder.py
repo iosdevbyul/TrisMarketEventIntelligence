@@ -17,13 +17,22 @@ from tris_market_event_intelligence.gemma_original_article_batch_cli import (
 )
 
 RATE_ACTION = re.compile(
-    r"decided to (raise|lower) the target range for the federal funds rate",
+    r"decided to (raise|lower|reduce) the target range for the federal funds rate",
     re.IGNORECASE,
 )
-
+KOREAN_RATE_ACTION = re.compile(
+    r"기준금리(?:를|가)\\s*[^.!?\\n]{0,100}?"
+    r"(인상|인하)(?:하기로\\s*(?:결정|하였|했)|하였|하였다|했다|했)",
+)
+FED_STATEMENT = "federal reserve issues fomc statement"
+BOK_POLICY_TERMS = ("통화정책방향", "기준금리", "금융통화위원회")
+BOK_STATISTIC_TERMS = (
+    "국내총생산", "경제성장률", "소비자물가", "생산자물가",
+    "물가지수", "통화 및 유동성", "금융시장 동향",
+)
 
 # Explicit change in basis points only; do not infer a change from a rate level.
-CHANGE = re.compile(r"by (\d+(?:\.\d+)?) basis points", re.IGNORECASE)
+CHANGE = re.compile(r"by (\\d+(?:\\.\\d+)?) basis points", re.IGNORECASE)
 FRACTION_CHANGE = re.compile(
     r"by (1/4|1/2|3/4|1) percentage point", re.IGNORECASE,
 )
@@ -39,35 +48,103 @@ def policy_change_bps(text: str) -> float | None:
     return None
 
 
+def event_family(article: dict[str, Any]) -> str | None:
+    """Select official event releases; exclude minutes, corrections and news recaps."""
+    source = article["source"]
+    title = str(article.get("title") or "")
+    if source in {"fed_monetary", "fed_all"}:
+        if not title and source == "fed_monetary":
+            # Legacy callers without title may only produce explicit action candidates.
+            return "fed_rate_action"
+        if title.strip().casefold() == FED_STATEMENT:
+            return "fed_policy"
+        return None
+    if source == "bok_all":
+        if any(term in title for term in BOK_POLICY_TERMS):
+            return "bok_policy"
+        if any(term in title for term in BOK_STATISTIC_TERMS):
+            return "bok_statistics"
+    if source == "bok_statistics" and any(term in title for term in BOK_STATISTIC_TERMS):
+        return "bok_statistics"
+    return None
+
+
 def candidate(article: dict[str, Any]) -> Reference | None:
-    """A conditional financing-cost channel, not a net equity-market prediction."""
-    if article["source"] != "fed_monetary":
+    """Draft policy mechanism labels; other official events remain review-only."""
+    family = event_family(article)
+    if family is None:
         return None
     passages = evidence_passages(article["body"])
-    matches = [(p, RATE_ACTION.search(p["text"])) for p in passages]
-    actions = [(p, m.group(1).lower()) for p, m in matches if m is not None]
-    if not actions or len({action for _, action in actions}) != 1:
+    if not passages:
         return None
-    passage, action = actions[0]
-    direction = "NEGATIVE" if action == "raise" else "POSITIVE"
-    change_bps = policy_change_bps(passage["text"])
+
+    passage = None
+    direction = None
+    change_bps = None
+    target = ""
+    mechanism = ""
+    rationale = ""
+    if family in {"fed_policy", "fed_rate_action"}:
+        matches = [
+            (p, m.group(1).lower())
+            for p in passages if (m := RATE_ACTION.search(p["text"])) is not None
+        ]
+        if len({action for _, action in matches}) > 1:
+            return None
+        if matches:
+            passage, action = matches[0]
+            direction = "NEGATIVE" if action == "raise" else "POSITIVE"
+            change_bps = policy_change_bps(passage["text"])
+        elif family == "fed_rate_action":
+            return None
+        else:
+            passage = next((p for p in passages if "federal funds rate" in p["text"].lower()), None)
+        target = "Rate-sensitive corporate borrowers"
+        mechanism = "Conditional US financing-cost channel, all else equal"
+        rationale = "Official FOMC statement; no change direction inferred from a rate level."
+    elif family == "bok_policy":
+        matches = [
+            (p, m.group(1))
+            for p in passages if (m := KOREAN_RATE_ACTION.search(p["text"])) is not None
+        ]
+        if len({action for _, action in matches}) > 1:
+            return None
+        if matches:
+            passage, action = matches[0]
+            direction = "NEGATIVE" if action == "인상" else "POSITIVE"
+        else:
+            passage = next((p for p in passages if "기준금리" in p["text"]), None)
+        target = "Korean rate-sensitive corporate borrowers"
+        mechanism = "Conditional Korean financing-cost channel, all else equal"
+        rationale = "Official BOK policy release; no action or net equity direction assumed."
+    else:
+        passage = next(
+            (p for p in passages if any(term in p["text"] for term in BOK_STATISTIC_TERMS)),
+            None,
+        )
+        target = "Broad Korean equities"
+        mechanism = "Possible macroeconomic transmission; independent assessment required"
+        rationale = "Official BOK statistical release; no economic direction inferred from level."
+
+    if passage is None:
+        return None
     return Reference(
         article_id=article["articleId"],
         body_sha256=article["bodySha256"],
         assessment=Assessment(
-            target="Rate-sensitive corporate borrowers",
-            has_impact=True,
+            target=target,
+            has_impact=True if direction is not None else None,
             magnitude=None,
             direction=direction,
-            mechanism="Conditional financing-cost channel, all else equal",
+            mechanism=mechanism,
             evidence_id=passage["id"],
         ),
         status="DRAFT",
         reviewer="",
         rationale=(
-            "Official policy action candidate: " + passage["text"]
+            f"Event family: {family}. {rationale} Source excerpt: {passage['text']}"
             + f" | Explicit policy change (bps): {change_bps}."
-            + " Exposure, repricing, duration and offsets require independent review."
+            + " Economic exposure, surprises and offsets require independent review."
         ),
         rubric_version="economic-v1",
     )
@@ -114,7 +191,20 @@ def source_audit(articles: list[dict[str, Any]]) -> dict[str, Any]:
     """Audit actual source coverage before extending conservative label rules."""
     sources = Counter(str(article["source"]) for article in articles)
     fed = []
+    family_counts: Counter[str] = Counter()
+    family_candidates: Counter[str] = Counter()
+    direction_candidates = unresolved_candidates = 0
     for article in articles:
+        family = event_family(article)
+        if family is not None:
+            family_counts[family] += 1
+            draft = candidate(article)
+            if draft is not None:
+                family_candidates[family] += 1
+                if draft.assessment.direction is None:
+                    unresolved_candidates += 1
+                else:
+                    direction_candidates += 1
         if article["source"] != "fed_monetary":
             continue
         fed.append({
@@ -128,6 +218,10 @@ def source_audit(articles: list[dict[str, Any]]) -> dict[str, Any]:
         "source_counts": dict(sorted(sources.items(), key=lambda entry: (-entry[1], entry[0]))),
         "fed_articles": fed,
         "fed_action_candidates": sum(entry["candidate"] for entry in fed),
+        "event_family_counts": dict(sorted(family_counts.items())),
+        "event_family_candidates": dict(sorted(family_candidates.items())),
+        "directional_drafts": direction_candidates,
+        "review_only_unresolved_drafts": unresolved_candidates,
     }
 
 
@@ -172,10 +266,16 @@ def main() -> None:
             "articles_examined": report["articles_examined"],
             "source_counts": report["source_counts"],
             "fed_action_candidates": report["fed_action_candidates"],
+            "event_family_counts": report["event_family_counts"],
+            "event_family_candidates": report["event_family_candidates"],
+            "directional_drafts": report["directional_drafts"],
+            "review_only_unresolved_drafts": report["review_only_unresolved_drafts"],
         }))
         return
     references = []
     eligible_source = 0
+    family_counts: Counter[str] = Counter()
+    unresolved_drafts = directional_drafts = 0
     examined = 0
     for article in articles:
         examined += 1
@@ -183,6 +283,11 @@ def main() -> None:
             eligible_source += 1
         ref = candidate(article)
         if ref is not None:
+            family_counts[event_family(article) or "unknown"] += 1
+            if ref.assessment.direction is None:
+                unresolved_drafts += 1
+            else:
+                directional_drafts += 1
             references.append(ref.model_dump())
             if args.scan_all and len(references) >= args.limit:
                 break
@@ -194,6 +299,9 @@ def main() -> None:
         "articles_examined": examined,
         "fed_source_examined": eligible_source,
         "draft_candidates": len(references),
+        "event_family_candidates": dict(sorted(family_counts.items())),
+        "directional_drafts": directional_drafts,
+        "review_only_unresolved_drafts": unresolved_drafts,
         "verified": 0,
         "unmatched_examined": examined - len(references),
         "scan_exhausted": examined == len(articles),
