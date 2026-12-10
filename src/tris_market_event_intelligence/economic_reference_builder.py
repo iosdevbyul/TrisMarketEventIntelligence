@@ -196,9 +196,9 @@ def source_audit(articles: list[dict[str, Any]]) -> dict[str, Any]:
     direction_candidates = unresolved_candidates = 0
     for article in articles:
         family = event_family(article)
+        draft = candidate(article) if family is not None else None
         if family is not None:
             family_counts[family] += 1
-            draft = candidate(article)
             if draft is not None:
                 family_candidates[family] += 1
                 if draft.assessment.direction is None:
@@ -211,13 +211,19 @@ def source_audit(articles: list[dict[str, Any]]) -> dict[str, Any]:
             "article_id": article["articleId"],
             "published_at": article["publishedAt"],
             "title": article["title"],
-            "candidate": candidate(article) is not None,
+            "candidate": draft is not None,
+            "explicit_direction_candidate": (
+                draft is not None and draft.assessment.direction is not None
+            ),
         })
     return {
         "articles_examined": len(articles),
         "source_counts": dict(sorted(sources.items(), key=lambda entry: (-entry[1], entry[0]))),
         "fed_articles": fed,
-        "fed_action_candidates": sum(entry["candidate"] for entry in fed),
+        "fed_action_candidates": sum(entry["explicit_direction_candidate"] for entry in fed),
+        "fed_review_only_candidates": sum(
+            entry["candidate"] and not entry["explicit_direction_candidate"] for entry in fed
+        ),
         "event_family_counts": dict(sorted(family_counts.items())),
         "event_family_candidates": dict(sorted(family_candidates.items())),
         "directional_drafts": direction_candidates,
@@ -233,6 +239,10 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--limit", type=int, default=30)
     parser.add_argument("--audit-sources", action="store_true")
+    parser.add_argument(
+        "--balanced", action="store_true",
+        help="With --scan-all, round-robin across official event families before limiting",
+    )
     parser.add_argument(
         "--scan-all", action="store_true",
         help="Scan all verified articles and select up to --limit eligible draft candidates",
@@ -255,6 +265,8 @@ def main() -> None:
         parser.error("--db is required for candidate generation")
     if not 1 <= args.limit <= 1000:
         raise ValueError("Limit must be 1..1000")
+    if args.balanced and not args.scan_all:
+        parser.error("--balanced requires --scan-all")
     articles, coverage = verified_articles(
         args.db, None if args.scan_all or args.audit_sources else args.limit,
     )
@@ -272,10 +284,8 @@ def main() -> None:
             "review_only_unresolved_drafts": report["review_only_unresolved_drafts"],
         }))
         return
-    references = []
+    candidates: list[tuple[str, Reference]] = []
     eligible_source = 0
-    family_counts: Counter[str] = Counter()
-    unresolved_drafts = directional_drafts = 0
     examined = 0
     for article in articles:
         examined += 1
@@ -283,14 +293,26 @@ def main() -> None:
             eligible_source += 1
         ref = candidate(article)
         if ref is not None:
-            family_counts[event_family(article) or "unknown"] += 1
-            if ref.assessment.direction is None:
-                unresolved_drafts += 1
-            else:
-                directional_drafts += 1
-            references.append(ref.model_dump())
-            if args.scan_all and len(references) >= args.limit:
+            candidates.append((event_family(article) or "unknown", ref))
+            if args.scan_all and not args.balanced and len(candidates) >= args.limit:
                 break
+    if args.balanced:
+        by_family: dict[str, list[Reference]] = {}
+        for family, ref in candidates:
+            by_family.setdefault(family, []).append(ref)
+        ordered: list[tuple[str, Reference]] = []
+        families = sorted(by_family)
+        while len(ordered) < args.limit and any(by_family.values()):
+            for family in families:
+                if by_family[family] and len(ordered) < args.limit:
+                    ordered.append((family, by_family[family].pop(0)))
+        selected = ordered
+    else:
+        selected = candidates[:args.limit]
+    family_counts = Counter(family for family, _ in selected)
+    references = [ref.model_dump() for _, ref in selected]
+    unresolved_drafts = sum(ref.assessment.direction is None for _, ref in selected)
+    directional_drafts = len(selected) - unresolved_drafts
     with args.output.open("x", encoding="utf-8") as stream:
         json.dump(references, stream, ensure_ascii=False, indent=2)
     print(json.dumps({
@@ -299,11 +321,14 @@ def main() -> None:
         "articles_examined": examined,
         "fed_source_examined": eligible_source,
         "draft_candidates": len(references),
+        "eligible_candidates_examined": len(candidates),
+        "balanced": args.balanced,
         "event_family_candidates": dict(sorted(family_counts.items())),
         "directional_drafts": directional_drafts,
         "review_only_unresolved_drafts": unresolved_drafts,
         "verified": 0,
-        "unmatched_examined": examined - len(references),
+        "unmatched_examined": examined - len(candidates),
+        "eligible_candidates_not_selected": len(candidates) - len(references),
         "scan_exhausted": examined == len(articles),
     }))
 
