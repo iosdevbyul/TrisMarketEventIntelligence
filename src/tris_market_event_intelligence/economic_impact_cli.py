@@ -86,7 +86,8 @@ def validated_assessments(response: dict, evidence: dict[str, str]) -> list[dict
     """Apply schema, semantic and source checks; reject rather than coerce outputs."""
     if response.get("done_reason") != "stop":
         raise ModelAnswerError("MODEL_INCOMPLETE", str(response.get("done_reason")))
-    content = response.get("message", {}).get("content")
+    message = response.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
     if not isinstance(content, str) or not content.strip():
         raise ModelAnswerError("MODEL_CONTENT_EMPTY", "message.content")
     try:
@@ -204,13 +205,24 @@ def checked_records(output: Path) -> list[dict]:
 def inspection(output: Path) -> dict:
     records = checked_records(output)
     failures: dict[str, int] = {}
+    invalid_fields: dict[str, int] = {}
+    retry_recovered = retried = 0
     completed = no_targets = targets = 0
     for record in records:
+        diagnostics = record.get("diagnostics", [])
+        if diagnostics:
+            retried += 1
+        for diagnostic in diagnostics:
+            detail = diagnostic.get("detail", "")
+            if detail:
+                invalid_fields[detail] = invalid_fields.get(detail, 0) + 1
         if "error" in record:
             code = record["error"]
             failures[code] = failures.get(code, 0) + 1
             continue
         analyses = [Assessment.model_validate(item) for item in record["assessments"]]
+        if diagnostics:
+            retry_recovered += 1
         completed += 1
         targets += len(analyses)
         if not analyses:
@@ -218,8 +230,9 @@ def inspection(output: Path) -> dict:
     return {
         "sealed_records": len(records), "valid_analyses": completed,
         "invalid_analyses": sum(failures.values()),
-        "failure_codes": failures, "no_target_articles": no_targets,
-        "target_assessments": targets,
+        "failure_codes": failures, "validation_details": invalid_fields,
+        "retried_articles": retried, "recovered_after_retry": retry_recovered,
+        "no_target_articles": no_targets, "target_assessments": targets,
     }
 
 
@@ -257,9 +270,7 @@ def analyze(
             "article_id": article["articleId"], "body_sha256": identity,
             "source": article["url"], "published_at": article["publishedAt"],
             "model": model, "provenance": provenance,
-            "assessments": assessments, "inference_attempts": len(diagnostics) + (
-                0 if len(diagnostics) == 2 else 1
-            ),
+            "assessments": assessments, "inference_attempts": min(len(diagnostics) + 1, 2),
         }
         if diagnostics:
             record["diagnostics"] = diagnostics
