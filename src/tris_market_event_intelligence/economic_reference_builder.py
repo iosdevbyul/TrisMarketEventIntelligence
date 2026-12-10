@@ -231,6 +231,24 @@ def source_audit(articles: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def choose_candidates(
+    candidates: list[tuple[str, Reference]], *, limit: int, balanced: bool,
+) -> list[tuple[str, Reference]]:
+    """Deterministic release-family selection, without looking at model outputs."""
+    if not balanced:
+        return candidates[:limit]
+    by_family: dict[str, list[Reference]] = {}
+    for family, reference in candidates:
+        by_family.setdefault(family, []).append(reference)
+    ordered: list[tuple[str, Reference]] = []
+    families = sorted(by_family)
+    while len(ordered) < limit and any(by_family.values()):
+        for family in families:
+            if by_family[family] and len(ordered) < limit:
+                ordered.append((family, by_family[family].pop(0)))
+    return ordered
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path)
@@ -296,19 +314,7 @@ def main() -> None:
             candidates.append((event_family(article) or "unknown", ref))
             if args.scan_all and not args.balanced and len(candidates) >= args.limit:
                 break
-    if args.balanced:
-        by_family: dict[str, list[Reference]] = {}
-        for family, ref in candidates:
-            by_family.setdefault(family, []).append(ref)
-        ordered: list[tuple[str, Reference]] = []
-        families = sorted(by_family)
-        while len(ordered) < args.limit and any(by_family.values()):
-            for family in families:
-                if by_family[family] and len(ordered) < args.limit:
-                    ordered.append((family, by_family[family].pop(0)))
-        selected = ordered
-    else:
-        selected = candidates[:args.limit]
+    selected = choose_candidates(candidates, limit=args.limit, balanced=args.balanced)
     family_counts = Counter(family for family, _ in selected)
     references = [ref.model_dump() for _, ref in selected]
     unresolved_drafts = sum(ref.assessment.direction is None for _, ref in selected)
