@@ -5,6 +5,7 @@ from tris_market_event_intelligence.economic_reference_builder import (
     apply_reviews,
     candidate,
     policy_change_bps,
+    source_audit,
 )
 
 
@@ -67,3 +68,28 @@ def test_review_requires_explicit_decision() -> None:
         apply_reviews([draft], [decision, decision])
     with pytest.raises(ValueError):
         apply_reviews([draft], [decision.model_copy(update={"reviewer": ""})])
+
+
+def test_source_audit_reveals_real_coverage_without_new_labels() -> None:
+    rows = [
+        {
+            "source": "fed_monetary", "articleId": 1, "bodySha256": "a" * 64,
+            "title": "Decision", "publishedAt": "2025-01-01",
+            "body": "The Committee decided to raise the target range for the federal funds rate.",
+        },
+        {
+            "source": "fed_monetary", "articleId": 2, "bodySha256": "b" * 64,
+            "title": "Meeting notice", "publishedAt": "2025-02-01",
+            "body": "The Committee will meet next month.",
+        },
+        {
+            "source": "news", "articleId": 3, "bodySha256": "c" * 64,
+            "title": "Company event", "publishedAt": "2025-03-01",
+            "body": "A company announced its results.",
+        },
+    ]
+    audit = source_audit(rows)
+    assert audit["articles_examined"] == 3
+    assert audit["source_counts"] == {"fed_monetary": 2, "news": 1}
+    assert audit["fed_action_candidates"] == 1
+    assert [row["candidate"] for row in audit["fed_articles"]] == [True, False]
