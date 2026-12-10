@@ -6,7 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tris_market_event_intelligence.economic_impact import Assessment, Reference, score
 from tris_market_event_intelligence.gemma_original_article_batch_cli import (
@@ -23,15 +23,137 @@ SYSTEM = (
     "Magnitude depends on exposure, scale, directness and duration. "
     "Use null for unknown judgments; never guess missing magnitude. "
     "If no impact or unknown impact, both magnitude and direction must be null. "
-    "Return zero to eight assessments for distinct directly affected targets; use an empty "
-    "list if the article supplies no identifiable affected equity target. "
+    "Return zero to three distinct source-supported equity targets, never fill a quota. "
+    "Use an empty list when there is no identifiable equity target. "
+    "For each assessment supply ALL SIX fields: target, has_impact, magnitude, "
+    "direction, mechanism, evidence_id. has_impact is true, false or null (not a string); "
+    "magnitude is SMALL, MEDIUM, LARGE or null; direction is POSITIVE, NEGATIVE, "
+    "NEUTRAL or null. If has_impact is false or null, magnitude and direction are null. "
     "Use an evidence_id from the supplied passages. Do not use market expectations."
 )
 
 
 class AnalysisBatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    assessments: list[Assessment] = Field(max_length=8)
+    assessments: list[Assessment] = Field(max_length=3)
+
+
+class ModelAnswerError(ValueError):
+    """Stable model-output error; never retain the raw generated text."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(code)
+        self.code = code
+        self.detail = detail
+
+
+def analysis_schema(evidence_ids: list[str]) -> dict:
+    """Small, flat schema avoids deeply nested Pydantic $defs for local models."""
+    return {
+        "type": "object",
+        "properties": {
+            "assessments": {
+                "type": "array",
+                "maxItems": 3,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string"},
+                        "has_impact": {"type": ["boolean", "null"]},
+                        "magnitude": {
+                            "enum": ["SMALL", "MEDIUM", "LARGE", None],
+                        },
+                        "direction": {
+                            "enum": ["POSITIVE", "NEGATIVE", "NEUTRAL", None],
+                        },
+                        "mechanism": {"type": "string"},
+                        "evidence_id": {"type": "string", "enum": evidence_ids},
+                    },
+                    "required": [
+                        "target", "has_impact", "magnitude", "direction",
+                        "mechanism", "evidence_id",
+                    ],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["assessments"],
+        "additionalProperties": False,
+    }
+
+
+def validated_assessments(response: dict, evidence: dict[str, str]) -> list[dict]:
+    """Apply schema, semantic and source checks; reject rather than coerce outputs."""
+    if response.get("done_reason") != "stop":
+        raise ModelAnswerError("MODEL_INCOMPLETE", str(response.get("done_reason")))
+    content = response.get("message", {}).get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ModelAnswerError("MODEL_CONTENT_EMPTY", "message.content")
+    try:
+        payload = json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise ModelAnswerError("MODEL_JSON_INVALID", "json_syntax") from exc
+    try:
+        result = AnalysisBatch.model_validate(payload)
+    except ValidationError as exc:
+        issues = sorted({
+            f"{'.'.join(str(part) for part in issue['loc'])}:{issue['type']}"
+            for issue in exc.errors(include_url=False)
+        })
+        raise ModelAnswerError(
+            "MODEL_SCHEMA_INVALID", ";".join(issues)[:500],
+        ) from exc
+    targets: set[str] = set()
+    for item in result.assessments:
+        key = item.target.strip().casefold()
+        if key in targets:
+            raise ModelAnswerError("MODEL_DUPLICATE_TARGET", "assessments.target")
+        targets.add(key)
+        if item.evidence_id not in evidence:
+            raise ModelAnswerError("MODEL_EVIDENCE_INVALID", "assessments.evidence_id")
+    return [item.model_dump() for item in result.assessments]
+
+
+def assess_with_retry(
+    adapter: LocalAIAdapter, model: str, article: dict, passages: list[dict[str, str]],
+) -> tuple[list[dict], list[dict[str, str]]]:
+    """One response-only retry; coordinator/infrastructure errors always escape."""
+    evidence = {passage["id"]: passage["text"] for passage in passages}
+    diagnostics: list[dict[str, str]] = []
+    messages = [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content": json.dumps({
+            "title": article["title"], "evidence": passages,
+        }, ensure_ascii=False)},
+    ]
+    for attempt in range(2):
+        payload = {
+            "model": model,
+            "stream": False,
+            "think": False,
+            "format": analysis_schema(list(evidence)),
+            "options": {
+                "temperature": 0, "num_ctx": 8192,
+                "num_predict": 2048 if attempt == 0 else 3072,
+            },
+            "messages": messages,
+        }
+        response = adapter.chat(payload)
+        try:
+            return validated_assessments(response, evidence), diagnostics
+        except ModelAnswerError as exc:
+            diagnostics.append({"code": exc.code, "detail": exc.detail})
+            if attempt == 0:
+                messages = [*messages, {
+                    "role": "system",
+                    "content": (
+                        "The previous output failed validation: " + exc.code
+                        + " (" + exc.detail[:200] + "). Return a shorter complete JSON "
+                        "object matching every required field and evidence ID. "
+                        "Use assessments: [] when no equity target is supported."
+                    ),
+                }]
+    return [], diagnostics
 
 
 def digest(data: bytes) -> str:
@@ -129,40 +251,20 @@ def analyze(
         if not passages:
             no_evidence += 1
             continue
-        with capture_inference("economic-impact-v1", identity) as provenance:
-            response = adapter.chat({
-                "model": model,
-                "stream": False,
-                "think": False,
-                "format": AnalysisBatch.model_json_schema(),
-                "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 1024},
-                "messages": [
-                    {"role": "system", "content": SYSTEM},
-                    {"role": "user", "content": json.dumps({
-                        "title": article["title"], "evidence": passages,
-                    }, ensure_ascii=False)},
-                ],
-            })
+        with capture_inference("economic-impact-v2", [article["articleId"], identity, model]) as provenance:
+            assessments, diagnostics = assess_with_retry(adapter, model, article, passages)
         record = {
             "article_id": article["articleId"], "body_sha256": identity,
             "source": article["url"], "published_at": article["publishedAt"],
-            "model": model, "provenance": provenance, "assessments": [],
+            "model": model, "provenance": provenance,
+            "assessments": assessments, "inference_attempts": len(diagnostics) + (
+                0 if len(diagnostics) == 2 else 1
+            ),
         }
-        try:
-            if response.get("done_reason") != "stop":
-                raise ValueError("Incomplete inference")
-            batch = AnalysisBatch.model_validate_json(response["message"]["content"])
-            evidence = {p["id"]: p["text"] for p in passages}
-            targets: set[str] = set()
-            for result in batch.assessments:
-                key = result.target.strip().casefold()
-                if result.evidence_id not in evidence or key in targets:
-                    raise ValueError("Unknown evidence or duplicate target")
-                targets.add(key)
-            record["assessments"] = [result.model_dump() for result in batch.assessments]
-            record["evidence"] = evidence
-        except (ValueError, TypeError, KeyError) as exc:
-            record["error"] = type(exc).__name__
+        if diagnostics:
+            record["diagnostics"] = diagnostics
+        if len(diagnostics) == 2:
+            record["error"] = diagnostics[-1]["code"]
         payload = json.dumps(record, ensure_ascii=False, sort_keys=True).encode()
         with (output / f"{article['articleId']}.json").open("xb") as stream:
             stream.write(payload)
