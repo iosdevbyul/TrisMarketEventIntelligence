@@ -56,7 +56,7 @@ dispatch must be reconciled, not silently retried.
 An independent reviewer must inspect the original article without seeing the
 model prediction. Create reviews.json as an array of objects containing
 article_id, body_sha256, reviewer, rationale and assessment (same schema as the
-draft assessment). Preserve target and evidence ID. Do not invent reviewers or
+draft assessment). Preserve the original source evidence ID. A reviewer may change the proposed target with a rationale; the original and reviewed targets remain in the audit rationale. Do not invent reviewers or
 fill unknown magnitude labels. Drafts are not ground truth.
 
 ```sh
@@ -210,3 +210,66 @@ Gemma's answer. Do not report accuracy from this run until eligible
 references are verified. This cohort is development evidence, not
 a blind future holdout, and observed price returns remain separately
 available in the existing market evaluation pipeline.
+
+## v4 actual execution and independent review correction (2026-12-11)
+
+Actual v4 local run: 34,672 COMPLETE source rows, 34,558 usable, 114
+excluded. Of 34 eligible article records, 24 were selected
+(17 BOK statistics and 7 FOMC policy), with only 2 directional DRAFTs
+and 22 review-only unknown DRAFTs. During Gemma inference, 8 selected
+article bodies repeated other selected bodies, producing **16 sealed
+distinct analyses**, all format-valid, with 30 target assessments.
+One invalid initial target response was repaired with one retry.
+No reference has yet been independently VERIFIED. The 16/16 statistic
+measures output validity, not factual or economic accuracy.
+
+Candidate selection now deduplicates original body SHA-256 **before**
+balanced selection and before the candidate limit. This keeps the
+reference cohort, inference inputs and coverage denominators aligned.
+Selection reports duplicate_candidate_bodies explicitly. A single
+body appearing under several article IDs must not increase accuracy
+denominators. The historical v4 files remain unchanged.
+
+A source-only review packet can be exported from a new unique cohort.
+It contains source title, URL, original publication field, content
+SHA-256, numbered verbatim source excerpts, and the preliminary DRAFT,
+without any model predictions or realized stock returns. No reviewer
+identity is authenticated by this tool; independent human review and
+source verification remain external obligations.
+
+```sh
+DATA="$HOME/Library/Application Support/TrisMarketEventIntelligence"
+cd "$DATA/market-experience-learning"
+export PYTHONPATH="$PWD/src"
+OUT="$DATA/economic-impact-v5"
+mkdir -p "$OUT"
+
+python -m tris_market_event_intelligence.economic_reference_builder \
+  --db "$DATA/news.sqlite3" --scan-all --balanced --limit 24 \
+  --output "$OUT/drafts.json"
+
+python -m tris_market_event_intelligence.economic_reference_builder \
+  --db "$DATA/news.sqlite3" --drafts "$OUT/drafts.json" \
+  --review-pack --output "$OUT/review-pack.json"
+```
+
+Inspect the reported draft count and duplicated-body count **before**
+running any additional Gemma requests. The independent reviewer must
+check the official primary source and three economic judgments separately,
+including target and any unknown fields. The review command takes a
+separate reviews.json with source body hash, reviewer identity, rationale
+and the revised assessment. It may revise the proposed target (logged)
+but must retain the evidence ID. Never copy the model's output as a
+review decision or automatically promote DRAFT.
+
+The "joint" metric now counts complete three-field correctness only
+when the independent reference includes the relevance decision and,
+for positive-impact cases, both magnitude and direction. If one of
+those reference fields is unknown, joint is null and **excluded from
+its accuracy denominator**, not counted as a win. Non-impact verified
+cases have no applicable magnitude/direction and use the relevance
+decision for joint. Missing predictions against a fully labeled
+reference remain incorrect.
+
+This research remains **development data**, not an independent
+holdout or a claim of better economic forecasting performance.
