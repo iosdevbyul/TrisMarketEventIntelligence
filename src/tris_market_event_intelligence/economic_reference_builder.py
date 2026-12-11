@@ -150,6 +150,42 @@ def candidate(article: dict[str, Any]) -> Reference | None:
     )
 
 
+def build_review_pack(
+    articles: list[dict[str, Any]], drafts: list[Reference],
+) -> list[dict[str, Any]]:
+    """Source-only independent-review packets; never include model predictions."""
+    by_id = {article["articleId"]: article for article in articles}
+    packets: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for draft in drafts:
+        if draft.status != "DRAFT" or draft.article_id in seen:
+            raise ValueError("Expected unique unreviewed article drafts")
+        seen.add(draft.article_id)
+        article = by_id.get(draft.article_id)
+        if article is None or article["bodySha256"] != draft.body_sha256:
+            raise ValueError("Draft identity is absent or source hash changed")
+        passages = evidence_passages(article["body"])
+        excerpts = {p["id"]: p["text"] for p in passages}
+        if draft.assessment.evidence_id not in excerpts:
+            raise ValueError("Draft evidence no longer exists in original article")
+        packets.append({
+            "article_id": draft.article_id,
+            "body_sha256": draft.body_sha256,
+            "title": article["title"],
+            "source": article["source"],
+            "url": article["url"],
+            "published_at": article["publishedAt"],
+            "event_family": event_family(article),
+            "review_status": "REVIEW_REQUIRED",
+            "draft_assessment": draft.assessment.model_dump(),
+            "draft_rationale": draft.rationale,
+            "source_evidence_id": draft.assessment.evidence_id,
+            "source_evidence_excerpt": excerpts[draft.assessment.evidence_id],
+            "available_source_passages": passages,
+        })
+    return packets
+
+
 class ReviewDecision(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     article_id: int
@@ -176,12 +212,18 @@ def apply_reviews(
             raise ValueError("Reviewer and rationale required")
         if decision.assessment.has_impact is None:
             raise ValueError("Unresolved relevance cannot be verified")
-        if (decision.assessment.target != draft.assessment.target
-                or decision.assessment.evidence_id != draft.assessment.evidence_id):
-            raise ValueError("Review must preserve source target and evidence")
+        if decision.assessment.evidence_id != draft.assessment.evidence_id:
+            raise ValueError("Review must preserve source evidence")
         reviewed[key] = draft.model_copy(update={
             "status": "VERIFIED", "reviewer": decision.reviewer,
-            "rationale": draft.rationale + " | Review: " + decision.rationale,
+            "rationale": (
+                draft.rationale + " | Review: " + decision.rationale
+                + (
+                    " | Target revised from " + draft.assessment.target
+                    + " to " + decision.assessment.target
+                    if decision.assessment.target != draft.assessment.target else ""
+                )
+            ),
             "assessment": decision.assessment,
         })
     return [reviewed.get(key, draft) for key, draft in pending.items()]
@@ -258,6 +300,10 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=30)
     parser.add_argument("--audit-sources", action="store_true")
     parser.add_argument(
+        "--review-pack", action="store_true",
+        help="Export source-grounded independent review packets from --db and --drafts",
+    )
+    parser.add_argument(
         "--balanced", action="store_true",
         help="With --scan-all, round-robin across official event families before limiting",
     )
@@ -266,6 +312,18 @@ def main() -> None:
         help="Scan all verified articles and select up to --limit eligible draft candidates",
     )
     args = parser.parse_args()
+    if args.review_pack:
+        if not args.db or not args.drafts or args.reviews or args.audit_sources:
+            parser.error("--review-pack requires --db and --drafts, without --reviews")
+        articles, coverage = verified_articles(args.db, None)
+        drafts = [Reference.model_validate(r) for r in json.loads(args.drafts.read_text())]
+        packets = build_review_pack(articles, drafts)
+        with args.output.open("x", encoding="utf-8") as stream:
+            json.dump(packets, stream, ensure_ascii=False, indent=2)
+        print(json.dumps({
+            "coverage": coverage, "review_packets": len(packets), "verified": 0,
+        }))
+        return
     if args.drafts or args.reviews:
         if not args.drafts or not args.reviews or args.db:
             parser.error("Provide --drafts and --reviews without --db")
