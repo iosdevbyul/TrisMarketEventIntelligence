@@ -66,5 +66,10 @@ def score(prediction: Assessment | None, reference: Reference) -> dict[str, bool
         "impact": impact,
         "magnitude": magnitude,
         "direction": direction,
-        "joint": impact and magnitude is not False and direction is not False,
+        "joint": (
+            (impact and magnitude and direction)
+            if expected.has_impact and expected.magnitude is not None
+            and expected.direction is not None
+            else impact if expected.has_impact is False else None
+        ),
     }
