@@ -239,8 +239,10 @@ def test_builder_excludes_duplicate_bodies_before_balancing(tmp_path, monkeypatc
         for article_id, digest, text in (
             (1, "a" * 64, body),
             (2, "a" * 64, body),
-            (3, "b" * 64, "The Committee decided to lower the target range "
-             "for the federal funds rate."),
+            (3, "b" * 64, (
+                "The Committee decided to lower the target range "
+                "for the federal funds rate."
+            )),
         )
     ]
     monkeypatch.setattr(builder, "verified_articles", lambda db, limit: (rows, {
