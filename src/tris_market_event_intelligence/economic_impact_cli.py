@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import re
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -159,18 +158,35 @@ def assess_with_retry(
 
 
 def context_passages(body: str) -> list[dict[str, str]]:
-    """Keep contiguous original text, including table whitespace and line breaks."""
+    """Preserve every source character in bounded, contiguous passages."""
     passages: list[dict[str, str]] = []
     start = 0
     while start < len(body):
-        end = min(start + 1200, len(body))
+        end = min(start + 700, len(body))
         if end < len(body):
-            boundaries = list(re.finditer(r"\n", body[start:end]))
-            if boundaries and boundaries[-1].end() >= 600:
-                end = start + boundaries[-1].end()
+            boundary = body.rfind("\n", start + 350, end)
+            if boundary >= 0:
+                end = boundary + 1
         passages.append({"id": f"C{start}:{end}", "text": body[start:end]})
         start = end
     return passages
+
+
+def merge_context_assessments(rows: list[dict]) -> list[dict]:
+    """Conservatively combine identical targets; never resolve conflicts by voting."""
+    merged: dict[str, dict] = {}
+    for row in rows:
+        key = row["target"].strip().casefold()
+        if key not in merged:
+            merged[key] = dict(row)
+            continue
+        prior = merged[key]
+        for field in ("has_impact", "magnitude", "direction"):
+            if prior[field] != row[field]:
+                prior[field] = None
+        if prior["has_impact"] is not True:
+            prior["magnitude"] = prior["direction"] = None
+    return list(merged.values())
 
 
 def digest(data: bytes) -> str:
@@ -281,31 +297,42 @@ def analyze(
         if not passages:
             no_evidence += 1
             continue
-        mode = "contiguous-v1" if context_mode else "legacy"
-        # Conservative byte budget: never silently truncate long source documents.
-        if context_mode and len(json.dumps(passages, ensure_ascii=False).encode()) > 3500:
-            assessments, diagnostics = [], [
-                {"code": "CONTEXT_BUDGET_EXCEEDED", "detail": "source_requires_chunking"},
-            ]
-            provenance = None
-        else:
+        mode = "contiguous-v2" if context_mode else "legacy"
+        groups = [[p] for p in passages] if context_mode else [passages]
+        diagnostics = []
+        chunk_results = []
+        provenance = []
+        attempts = 0
+        failed = False
+        for index, group in enumerate(groups):
             with capture_inference(
-                "economic-impact-v2", [article["articleId"], identity, model, mode],
-            ) as provenance:
-                assessments, diagnostics = assess_with_retry(adapter, model, article, passages)
+                "economic-impact-v2", [article["articleId"], identity, model, mode, index],
+            ) as receipt:
+                rows, issues = assess_with_retry(adapter, model, article, group)
+            provenance.append(receipt)
+            attempts += min(len(issues) + 1, 2)
+            diagnostics.extend(issues)
+            chunk_results.append({"evidence_ids": [p["id"] for p in group],
+                                  "assessments": rows, "diagnostics": issues})
+            failed = failed or len(issues) == 2
+        assessments = (
+            merge_context_assessments([
+                row for chunk in chunk_results for row in chunk["assessments"]
+            ]) if context_mode else chunk_results[0]["assessments"]
+        )
         record = {
             "article_id": article["articleId"], "body_sha256": identity,
             "source": article["url"], "published_at": article["publishedAt"],
-            "model": model, "provenance": provenance,
-            "assessments": assessments, "inference_attempts": (
-                0 if provenance is None else min(len(diagnostics) + 1, 2)
-            ),
-            "context_mode": mode, "evidence": passages if provenance is not None else [],
+            "model": model, "provenance": provenance if context_mode else provenance[0],
+            "assessments": [] if failed else assessments, "inference_attempts": attempts,
+            "context_mode": mode, "evidence": passages,
         }
+        if context_mode:
+            record["chunk_results"] = chunk_results
         if diagnostics:
             record["diagnostics"] = diagnostics
-        if len(diagnostics) == 2 or provenance is None:
-            record["error"] = diagnostics[-1]["code"]
+        if failed:
+            record["error"] = "CHUNK_ANALYSIS_FAILED" if context_mode else diagnostics[-1]["code"]
         payload = json.dumps(record, ensure_ascii=False, sort_keys=True).encode()
         with (output / f"{article['articleId']}.json").open("xb") as stream:
             stream.write(payload)
