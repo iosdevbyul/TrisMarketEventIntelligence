@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -157,6 +158,21 @@ def assess_with_retry(
     return [], diagnostics
 
 
+def context_passages(body: str) -> list[dict[str, str]]:
+    """Keep contiguous original text, including table whitespace and line breaks."""
+    passages: list[dict[str, str]] = []
+    start = 0
+    while start < len(body):
+        end = min(start + 1200, len(body))
+        if end < len(body):
+            boundaries = list(re.finditer(r"\n", body[start:end]))
+            if boundaries and boundaries[-1].end() >= 600:
+                end = start + boundaries[-1].end()
+        passages.append({"id": f"C{start}:{end}", "text": body[start:end]})
+        start = end
+    return passages
+
+
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -238,7 +254,7 @@ def inspection(output: Path) -> dict:
 
 def analyze(
     db: Path, output: Path, model: str, limit: int, *,
-    drafts_file: Path | None = None,
+    drafts_file: Path | None = None, context_mode: bool = False,
 ) -> None:
     if not 1 <= limit <= 1000:
         raise ValueError("Limit must be 1..1000")
@@ -260,21 +276,35 @@ def analyze(
             skipped_duplicates += 1
             continue
         seen.add(identity)
-        passages = evidence_passages(article["body"])
+        passages = (context_passages(article["body"]) if context_mode
+                    else evidence_passages(article["body"]))
         if not passages:
             no_evidence += 1
             continue
-        with capture_inference("economic-impact-v2", [article["articleId"], identity, model]) as provenance:
-            assessments, diagnostics = assess_with_retry(adapter, model, article, passages)
+        mode = "contiguous-v1" if context_mode else "legacy"
+        # Conservative byte budget: never silently truncate long source documents.
+        if context_mode and len(json.dumps(passages, ensure_ascii=False).encode()) > 3500:
+            assessments, diagnostics = [], [
+                {"code": "CONTEXT_BUDGET_EXCEEDED", "detail": "source_requires_chunking"},
+            ]
+            provenance = None
+        else:
+            with capture_inference(
+                "economic-impact-v2", [article["articleId"], identity, model, mode],
+            ) as provenance:
+                assessments, diagnostics = assess_with_retry(adapter, model, article, passages)
         record = {
             "article_id": article["articleId"], "body_sha256": identity,
             "source": article["url"], "published_at": article["publishedAt"],
             "model": model, "provenance": provenance,
-            "assessments": assessments, "inference_attempts": min(len(diagnostics) + 1, 2),
+            "assessments": assessments, "inference_attempts": (
+                0 if provenance is None else min(len(diagnostics) + 1, 2)
+            ),
+            "context_mode": mode, "evidence": passages if provenance is not None else [],
         }
         if diagnostics:
             record["diagnostics"] = diagnostics
-        if len(diagnostics) == 2:
+        if len(diagnostics) == 2 or provenance is None:
             record["error"] = diagnostics[-1]["code"]
         payload = json.dumps(record, ensure_ascii=False, sort_keys=True).encode()
         with (output / f"{article['articleId']}.json").open("xb") as stream:
@@ -358,6 +388,7 @@ def main() -> None:
     run.add_argument("--model", default="gemma4:e2b")
     run.add_argument("--limit", type=int, default=30)
     run.add_argument("--drafts-file", type=Path)
+    run.add_argument("--context-mode", action="store_true")
     review = sub.add_parser("evaluate")
     review.add_argument("--output-dir", type=Path, required=True)
     review.add_argument("--references", type=Path, required=True)
@@ -366,7 +397,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "analyze":
         analyze(args.db, args.output_dir, args.model, args.limit,
-                drafts_file=args.drafts_file)
+                drafts_file=args.drafts_file, context_mode=args.context_mode)
     elif args.command == "inspect":
         print(json.dumps(inspection(args.output_dir)))
     else:
