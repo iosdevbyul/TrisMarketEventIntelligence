@@ -282,3 +282,22 @@ def test_local_inference_error_does_not_trigger_retry() -> None:
             [{"id": "E1", "text": "Decision"}],
         )
     assert adapter.calls == 1
+
+
+def test_partial_independent_labels_do_not_count_as_full_joint_accuracy():
+    expected = reference().model_copy(update={
+        "assessment": assessment().model_copy(update={
+            "magnitude": None,
+        }),
+    })
+    outcome = score(assessment(), expected)
+    assert outcome["impact"] is True
+    assert outcome["direction"] is True
+    assert outcome["magnitude"] is None
+    assert outcome["joint"] is None
+
+
+def test_complete_independent_labels_count_joint_accuracy():
+    assert score(assessment(), reference())["joint"] is True
+    wrong = assessment().model_copy(update={"direction": "POSITIVE"})
+    assert score(wrong, reference())["joint"] is False
