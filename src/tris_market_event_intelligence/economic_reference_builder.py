@@ -303,6 +303,8 @@ def main() -> None:
         }))
         return
     candidates: list[tuple[str, Reference]] = []
+    seen_body_hashes: set[str] = set()
+    duplicate_candidates = 0
     eligible_source = 0
     examined = 0
     for article in articles:
@@ -311,6 +313,10 @@ def main() -> None:
             eligible_source += 1
         ref = candidate(article)
         if ref is not None:
+            if ref.body_sha256 in seen_body_hashes:
+                duplicate_candidates += 1
+                continue
+            seen_body_hashes.add(ref.body_sha256)
             candidates.append((event_family(article) or "unknown", ref))
             if args.scan_all and not args.balanced and len(candidates) >= args.limit:
                 break
@@ -328,12 +334,13 @@ def main() -> None:
         "fed_source_examined": eligible_source,
         "draft_candidates": len(references),
         "eligible_candidates_examined": len(candidates),
+        "duplicate_candidate_bodies": duplicate_candidates,
         "balanced": args.balanced,
         "event_family_candidates": dict(sorted(family_counts.items())),
         "directional_drafts": directional_drafts,
         "review_only_unresolved_drafts": unresolved_drafts,
         "verified": 0,
-        "unmatched_examined": examined - len(candidates),
+        "unmatched_examined": examined - len(candidates) - duplicate_candidates,
         "eligible_candidates_not_selected": len(candidates) - len(references),
         "scan_exhausted": examined == len(articles),
     }))
