@@ -1,8 +1,12 @@
+import json
+import sys
+
 import pytest
 
 from tris_market_event_intelligence.economic_reference_builder import (
     ReviewDecision,
     apply_reviews,
+    build_review_pack,
     candidate,
     choose_candidates,
     event_family,
@@ -218,3 +222,94 @@ def test_balanced_cohort_samples_each_official_release_family() -> None:
     assert [family for family, _ in choose_candidates(
         candidates, limit=3, balanced=False,
     )] == ["fed_policy", "fed_policy", "fed_policy"]
+
+
+def test_builder_excludes_duplicate_bodies_before_balancing(tmp_path, monkeypatch, capsys):
+    from tris_market_event_intelligence import economic_reference_builder as builder
+
+    body = "The Committee decided to raise the target range for the federal funds rate."
+    rows = [
+        {
+            "source": "fed_monetary",
+            "title": "Federal Reserve issues FOMC statement",
+            "articleId": article_id,
+            "bodySha256": digest,
+            "body": text,
+        }
+        for article_id, digest, text in (
+            (1, "a" * 64, body),
+            (2, "a" * 64, body),
+            (3, "b" * 64, "The Committee decided to lower the target range "
+             "for the federal funds rate."),
+        )
+    ]
+    monkeypatch.setattr(builder, "verified_articles", lambda db, limit: (rows, {
+        "selected": 3, "completeRows": 3, "validCompleteRows": 3,
+        "invalidRowsExcluded": 0,
+    }))
+    output = tmp_path / "drafts.json"
+    monkeypatch.setattr(sys, "argv", [
+        "economic_reference_builder", "--db", str(tmp_path / "news.sqlite3"),
+        "--scan-all", "--balanced", "--limit", "2",
+        "--output", str(output),
+    ])
+    builder.main()
+    report = json.loads(capsys.readouterr().out)
+    draft_rows = json.loads(output.read_text())
+    assert report["draft_candidates"] == 2
+    assert report["duplicate_candidate_bodies"] == 1
+    assert report["eligible_candidates_examined"] == 2
+    assert len({row["body_sha256"] for row in draft_rows}) == 2
+
+
+def test_source_review_packet_requires_exact_original_article():
+    original = {
+        "source": "fed_monetary",
+        "title": "Federal Reserve issues FOMC statement",
+        "articleId": 7, "bodySha256": "f" * 64,
+        "publishedAt": "2026-12-09T19:00:00+00:00",
+        "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary.htm",
+        "body": "The Committee decided to raise the target range for the federal funds rate.",
+    }
+    draft = candidate(original)
+    assert draft is not None
+    pack = build_review_pack([original], [draft])
+    assert len(pack) == 1
+    assert pack[0]["review_status"] == "REVIEW_REQUIRED"
+    assert pack[0]["source_evidence_excerpt"].startswith("The Committee")
+    assert "assessments" not in pack[0]
+    assert "model" not in pack[0]
+    assert "body" not in pack[0]
+    with pytest.raises(ValueError, match="hash changed"):
+        build_review_pack([
+            {**original, "bodySha256": "0" * 64},
+        ], [draft])
+
+
+def test_reviewer_can_correct_generic_draft_target_with_audit_trail():
+    article = {
+        "source": "bok_statistics", "title": "생산자물가지수",
+        "articleId": 9, "bodySha256": "a" * 64,
+        "body": "생산자물가지수 통계가 발표되었다.",
+    }
+    draft = candidate(article)
+    assert draft is not None
+    revised = draft.assessment.model_copy(update={
+        "target": "Korean producers", "has_impact": True,
+        "direction": "NEGATIVE",
+    })
+    decision = ReviewDecision(
+        article_id=9, body_sha256="a" * 64,
+        reviewer="source-reviewer", rationale="Evidence reviewed independently",
+        assessment=revised,
+    )
+    verified = apply_reviews([draft], [decision])[0]
+    assert verified.status == "VERIFIED"
+    assert verified.assessment.target == "Korean producers"
+    assert "Target revised from Broad Korean equities" in verified.rationale
+    with pytest.raises(ValueError, match="preserve source evidence"):
+        apply_reviews([draft], [
+            decision.model_copy(update={
+                "assessment": revised.model_copy(update={"evidence_id": "E99"}),
+            }),
+        ])
