@@ -15,9 +15,13 @@ from tris_market_event_intelligence.economic_magnitude_cli import assess, factor
 def sample(level: int | None) -> FactorAssessment:
     return FactorAssessment.model_validate({
         "event_type": "RATE",
+        "target_role": "PRODUCER", "mechanism": "Financing costs",
+        "metric": "Rate change", "comparison_period": "Previous decision",
+        "metric_status": "CONSISTENT",
         "factors": {
             name: {"level": level, "rationale": "Example",
-                   "evidence_id": "SUMMARY" if level is not None else None}
+                   "evidence_id": "SUMMARY" if level is not None else None,
+                   "support": "SUPPORTED" if level is not None else "INSUFFICIENT"}
             for name in WEIGHTS
         },
     })
@@ -74,3 +78,31 @@ def test_assess_recovers_invalid_evidence() -> None:
     request = adapter.chat.call_args_list[0].args[0]
     packet = json.loads(request["messages"][1]["content"])
     assert packet["evidence"] == [{"id": "SUMMARY", "text": "Example"}]
+
+
+@pytest.mark.parametrize("name", ["duration", "limited_offsets"])
+def test_missing_support_cannot_be_scored(name: str) -> None:
+    data = sample(2).model_dump()
+    data["factors"][name]["support"] = "INSUFFICIENT"
+    with pytest.raises(ValueError, match="requires null level"):
+        FactorAssessment.model_validate(data)
+    data["factors"][name]["level"] = None
+    result = calculate(FactorAssessment.model_validate(data), {"SUMMARY": "Example"})
+    assert result["magnitude"] is None
+    assert name in result["unknown_factors"]
+
+
+def test_conflicting_metric_blocks_scale() -> None:
+    data = sample(2).model_dump()
+    data["metric_status"] = "CONFLICTING"
+    result = calculate(FactorAssessment.model_validate(data), {"SUMMARY": "Example"})
+    assert result["magnitude"] is None
+    assert result["contributions"]["scale"] is None
+
+
+def test_unknown_role_blocks_exposure() -> None:
+    data = sample(2).model_dump()
+    data["target_role"] = "UNKNOWN"
+    result = calculate(FactorAssessment.model_validate(data), {"SUMMARY": "Example"})
+    assert result["magnitude"] is None
+    assert {"exposure", "directness", "limited_offsets"} <= set(result["unknown_factors"])
