@@ -1,3 +1,6 @@
+import json
+from unittest.mock import Mock
+
 import pytest
 
 from tris_market_event_intelligence.economic_magnitude import (
@@ -6,6 +9,9 @@ from tris_market_event_intelligence.economic_magnitude import (
     calculate,
     classify,
 )
+
+
+from tris_market_event_intelligence.economic_magnitude_cli import assess, factor_schema
 
 
 def sample(level: int | None) -> FactorAssessment:
@@ -44,3 +50,29 @@ def test_unknown_is_not_zero() -> None:
 def test_invalid_evidence() -> None:
     with pytest.raises(ValueError, match="Unknown evidence"):
         calculate(sample(2), {})
+
+
+def test_schema_constrains_evidence() -> None:
+    fields = factor_schema()["properties"]["factors"]["properties"]
+    assert set(fields) == set(WEIGHTS)
+    for field in fields.values():
+        assert field["properties"]["evidence_id"]["enum"] == ["SUMMARY", None]
+
+
+def test_assess_recovers_invalid_evidence() -> None:
+    valid = sample(2).model_dump()
+    invalid = sample(2).model_dump()
+    invalid["factors"]["scale"]["evidence_id"] = "invented"
+    adapter = Mock()
+    adapter.chat.side_effect = [
+        {"done_reason": "stop", "message": {"content": json.dumps(invalid)}},
+        {"done_reason": "stop", "message": {"content": json.dumps(valid)}},
+    ]
+    result = assess(adapter, "gemma4:e2b", {"summary": "Example"},
+                    {"target": "Example", "magnitude": "MEDIUM"})
+    assert result["magnitude"] == "MEDIUM"
+    assert result["attempts"][0]["error"] == "Unknown evidence ID"
+    assert len(result["attempts"]) == 2
+    request = adapter.chat.call_args_list[0].args[0]
+    packet = json.loads(request["messages"][1]["content"])
+    assert packet["evidence"] == [{"id": "SUMMARY", "text": "Example"}]
