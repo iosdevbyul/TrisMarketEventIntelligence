@@ -9,7 +9,12 @@ from tris_market_event_intelligence.economic_magnitude import (
     calculate,
     classify,
 )
-from tris_market_event_intelligence.economic_magnitude_cli import assess, factor_schema
+from tris_market_event_intelligence.economic_magnitude_cli import (
+    assess,
+    factor_schema,
+    observed_mentions,
+    validate_metric_quotes,
+)
 
 
 def sample(level: int | None) -> FactorAssessment:
@@ -18,6 +23,7 @@ def sample(level: int | None) -> FactorAssessment:
         "target_role": "PRODUCER", "mechanism": "Financing costs",
         "metric": "Rate change", "comparison_period": "Previous decision",
         "metric_status": "CONSISTENT",
+        "metric_quote": "Example", "conflict_quote": None,
         "factors": {
             name: {"level": level, "rationale": "Example",
                    "evidence_id": "SUMMARY" if level is not None else None,
@@ -88,15 +94,19 @@ def test_missing_support_cannot_be_scored(name: str) -> None:
         FactorAssessment.model_validate(data)
     data["factors"][name]["level"] = None
     result = calculate(FactorAssessment.model_validate(data), {"SUMMARY": "Example"})
-    assert result["magnitude"] is None
+    assert result["magnitude"] == "MEDIUM"
+    assert result["score"] is None
+    assert result["magnitude_basis"] == "BOUNDED"
     assert name in result["unknown_factors"]
 
 
 def test_conflicting_metric_blocks_scale() -> None:
     data = sample(2).model_dump()
-    data["metric_status"] = "CONFLICTING"
+    data.update(metric_status="CONFLICTING", metric_quote="Example 1%",
+                conflict_quote="Example 2%")
     result = calculate(FactorAssessment.model_validate(data), {"SUMMARY": "Example"})
-    assert result["magnitude"] is None
+    assert result["magnitude"] == "MEDIUM"
+    assert result["magnitude_basis"] == "BOUNDED"
     assert result["contributions"]["scale"] is None
 
 
@@ -106,3 +116,66 @@ def test_unknown_role_blocks_exposure() -> None:
     result = calculate(FactorAssessment.model_validate(data), {"SUMMARY": "Example"})
     assert result["magnitude"] is None
     assert {"exposure", "directness", "limited_offsets"} <= set(result["unknown_factors"])
+
+
+@pytest.mark.parametrize(("null_fields", "expected"), [
+    (["duration", "limited_offsets"], "LARGE"),
+    (["duration", "limited_offsets", "directness"], None),
+])
+def test_partial_bounds_allow_only_certain_grades(
+    null_fields: list[str], expected: str | None,
+) -> None:
+    data = sample(4).model_dump()
+    for name in null_fields:
+        data["factors"][name].update(level=None, support="INSUFFICIENT")
+    result = calculate(FactorAssessment.model_validate(data), {"SUMMARY": "Example"})
+    assert result["score"] is None
+    assert result["magnitude"] == expected
+    assert result["magnitude_basis"] == ("BOUNDED" if expected else "UNRESOLVED")
+
+
+def test_source_exact_target_price_mentions() -> None:
+    summary = (
+        "화학제품은 1.0% 상승했습니다. DRAM이 418.1% 상승했습니다. "
+        "주택용전력 등이 13.4% 상승했습니다."
+    )
+    for target, expected in [
+        ("화학제품 관련 주식", "1.0%"),
+        ("DRAM 관련 주식", "418.1%"),
+        ("주택용전력 관련 주식", "13.4%"),
+    ]:
+        rows = observed_mentions(summary, target)
+        assert rows[0]["percentage_text"] == expected
+        assert rows[0]["source_quote"] in summary
+        assert rows[0]["status"] == "SUMMARY_MENTION_ONLY"
+
+
+def test_metric_quote_must_be_in_summary() -> None:
+    data = sample(2).model_dump()
+    data["metric_quote"] = "invented"
+    factors = FactorAssessment.model_validate(data)
+    with pytest.raises(ValueError, match="not found verbatim"):
+        validate_metric_quotes(factors, "Example", "Example")
+
+
+def test_conflict_cannot_compare_different_products() -> None:
+    summary = "DRAM이 418.1% 상승. 화학제품은 1.0% 상승."
+    data = sample(2).model_dump()
+    data.update(
+        event_type="INFLATION",
+        metric_status="CONFLICTING",
+        metric_quote="DRAM이 418.1% 상승",
+        conflict_quote="화학제품은 1.0% 상승",
+    )
+    factors = FactorAssessment.model_validate(data)
+    with pytest.raises(ValueError, match="same target product"):
+        validate_metric_quotes(factors, summary, "DRAM 관련 주식")
+
+
+def test_insufficient_metric_requires_no_fabricated_quote() -> None:
+    data = sample(None).model_dump()
+    data.update(metric_status="INSUFFICIENT", metric_quote=None)
+    factors = FactorAssessment.model_validate(data)
+    validate_metric_quotes(factors, "Example", "Example")
+    result = calculate(factors, {"SUMMARY": "Example"})
+    assert result["magnitude"] is None

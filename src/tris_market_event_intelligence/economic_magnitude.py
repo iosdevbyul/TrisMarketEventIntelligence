@@ -5,7 +5,7 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-VERSION = "economic-magnitude-experimental-v2"
+VERSION = "economic-magnitude-experimental-v3"
 WEIGHTS = {"scale": 25, "exposure": 25, "directness": 20,
            "duration": 15, "limited_offsets": 15}
 EVENT_GUIDANCE = {
@@ -56,6 +56,8 @@ class FactorAssessment(BaseModel):
     mechanism: str = Field(min_length=1)
     metric: str | None
     comparison_period: str | None
+    metric_quote: str | None
+    conflict_quote: str | None
     metric_status: Literal["CONSISTENT", "CONFLICTING", "INSUFFICIENT"]
 
     @model_validator(mode="after")
@@ -65,8 +67,15 @@ class FactorAssessment(BaseModel):
         if self.metric_status == "CONSISTENT" and not (
             self.metric and self.metric.strip()
             and self.comparison_period and self.comparison_period.strip()
+            and self.metric_quote and self.metric_quote.strip()
         ):
             raise ValueError("Consistent metric requires metric and comparison period")
+        if self.metric_status == "CONFLICTING" and not (
+            self.metric_quote and self.metric_quote.strip()
+            and self.conflict_quote and self.conflict_quote.strip()
+            and self.metric_quote.strip() != self.conflict_quote.strip()
+        ):
+            raise ValueError("Conflicting metric requires two distinct source quotes")
         return self
 
 
@@ -93,10 +102,18 @@ def calculate(assessment: FactorAssessment, evidence: dict[str, str]) -> dict:
             lower += points
             upper += points
             contributions[name] = points
-    magnitude = None if unknown else classify(lower)
+    # A partial assessment can still determine a grade if every feasible
+    # completion of its unknown factors falls inside the same threshold band.
+    low_grade = classify(lower)
+    high_grade = classify(upper)
+    magnitude = low_grade if low_grade == high_grade else None
     return {
         "rubric_version": VERSION, "score": None if unknown else lower,
         "score_bounds": [lower, upper], "magnitude": magnitude,
+        "magnitude_basis": (
+            "COMPLETE" if not unknown else
+            "BOUNDED" if magnitude is not None else "UNRESOLVED"
+        ),
         "unknown_factors": unknown, "contributions": contributions,
         "calibrated": False, "evidence_semantically_verified": False,
     }
