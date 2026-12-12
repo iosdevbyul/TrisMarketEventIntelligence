@@ -1,0 +1,396 @@
+import hashlib
+import json
+
+import pytest
+from pydantic import ValidationError
+
+from tris_market_event_intelligence.economic_impact import Assessment, Reference, score
+
+
+def assessment() -> Assessment:
+    return Assessment(
+        target="Equities", has_impact=True, magnitude="MEDIUM",
+        direction="NEGATIVE", mechanism="Funding costs", evidence_id="E1",
+    )
+
+
+def reference() -> Reference:
+    return Reference(
+        article_id=1, body_sha256="a" * 64, assessment=assessment(),
+        status="VERIFIED", reviewer="Independent reviewer",
+        rationale="Reviewed economic mechanism", rubric_version="economic-v1",
+    )
+
+
+def test_exact_match() -> None:
+    assert all(score(assessment(), reference()).values())
+
+
+def test_missing_prediction_is_failure() -> None:
+    assert not any(score(None, reference()).values())
+
+
+def test_draft_cannot_be_scored() -> None:
+    ref = reference().model_copy(update={"status": "DRAFT"})
+    with pytest.raises(ValueError, match="Independent review"):
+        score(assessment(), ref)
+
+
+def test_unknown_is_not_no_impact() -> None:
+    prediction = Assessment(
+        target="Equities", has_impact=None, magnitude=None,
+        direction=None, mechanism="Insufficient evidence", evidence_id="E1",
+    )
+    assert score(prediction, reference())["impact"] is False
+
+
+def test_no_impact_cannot_have_direction() -> None:
+    with pytest.raises(ValidationError):
+        Assessment(
+            target="Equities", has_impact=False, magnitude=None,
+            direction="NEGATIVE", mechanism="None", evidence_id="E1",
+        )
+
+
+def test_select_draft_articles_pins_article_and_hash(tmp_path) -> None:
+    from tris_market_event_intelligence.economic_impact_cli import select_draft_articles
+
+    body = "The Committee decided to raise the target range for the federal funds rate."
+    source_hash = hashlib.sha256(body.encode()).hexdigest()
+    article = {"articleId": 42, "bodySha256": source_hash, "body": body}
+    draft = reference().model_copy(update={
+        "article_id": 42, "body_sha256": source_hash, "status": "DRAFT",
+        "reviewer": "",
+    })
+    path = tmp_path / "drafts.json"
+    path.write_text(json.dumps([draft.model_dump()]), encoding="utf-8")
+    assert select_draft_articles([article], path) == [article]
+    path.write_text(json.dumps([draft.model_copy(update={
+        "body_sha256": "b" * 64,
+    }).model_dump()]), encoding="utf-8")
+    with pytest.raises(ValueError, match="hash changed"):
+        select_draft_articles([article], path)
+
+
+def test_empty_drafts_prevent_wasted_inference(tmp_path) -> None:
+    from tris_market_event_intelligence.economic_impact_cli import select_draft_articles
+
+    path = tmp_path / "drafts.json"
+    path.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="No draft candidates"):
+        select_draft_articles([], path)
+
+
+def test_inspect_distinguishes_sealing_from_validity(tmp_path) -> None:
+    from tris_market_event_intelligence.economic_impact_cli import digest, inspection
+
+    a = {"article_id": 1, "assessments": [], "error": "ValidationError"}
+    b = {"article_id": 2, "assessments": []}
+    raw_a = json.dumps(a).encode()
+    raw_b = json.dumps(b).encode()
+    (tmp_path / "1.json").write_bytes(raw_a)
+    (tmp_path / "2.json").write_bytes(raw_b)
+    (tmp_path / "manifest.json").write_text(json.dumps({
+        "1.json": digest(raw_a), "2.json": digest(raw_b),
+    }), encoding="utf-8")
+    report = inspection(tmp_path)
+    assert report["sealed_records"] == 2
+    assert report["valid_analyses"] == 1
+    assert report["invalid_analyses"] == 1
+    assert report["no_target_articles"] == 1
+    (tmp_path / "2.json").write_text("tampered", encoding="utf-8")
+    with pytest.raises(ValueError, match="integrity"):
+        inspection(tmp_path)
+
+
+def test_analysis_schema_is_flat_and_source_bounded() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import analysis_schema
+
+    schema = analysis_schema(["E1", "E2"])
+    assert "$defs" not in json.dumps(schema)
+    assert schema["properties"]["assessments"]["maxItems"] == 3
+    properties = schema["properties"]["assessments"]["items"]["properties"]
+    assert properties["evidence_id"]["enum"] == ["E1", "E2"]
+    assert "null" in properties["has_impact"]["type"]
+
+
+def test_empty_assessments_are_valid_abstention() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import validated_assessments
+
+    response = {"done_reason": "stop", "message": {"content": '{"assessments": []}'}}
+    assert validated_assessments(response, {"E1": "Official source"}) == []
+
+
+def test_model_missing_field_has_safe_diagnostic() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import (
+        ModelAnswerError,
+        validated_assessments,
+    )
+
+    response = {"done_reason": "stop", "message": {"content": json.dumps({
+        "assessments": [{
+            "target": "Corporate borrowers", "magnitude": None, "direction": "NEGATIVE",
+            "mechanism": "Financing costs", "evidence_id": "E1",
+        }],
+    })}}
+    with pytest.raises(ModelAnswerError) as exc:
+        validated_assessments(response, {"E1": "Official text"})
+    assert exc.value.code == "MODEL_SCHEMA_INVALID"
+    assert "has_impact" in exc.value.detail
+    assert "Financing costs" not in exc.value.detail
+
+
+def test_semantic_contradiction_is_not_silently_corrected() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import (
+        ModelAnswerError,
+        validated_assessments,
+    )
+
+    response = {"done_reason": "stop", "message": {"content": json.dumps({
+        "assessments": [{
+            "target": "Corporate borrowers", "has_impact": False,
+            "magnitude": None, "direction": "NEGATIVE",
+            "mechanism": "Contradiction", "evidence_id": "E1",
+        }],
+    })}}
+    with pytest.raises(ModelAnswerError, match="MODEL_SCHEMA_INVALID"):
+        validated_assessments(response, {"E1": "Official text"})
+
+
+def test_model_invalid_evidence_id_is_rejected() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import (
+        ModelAnswerError,
+        validated_assessments,
+    )
+
+    response = {"done_reason": "stop", "message": {"content": json.dumps({
+        "assessments": [{
+            "target": "Corporate borrowers", "has_impact": True,
+            "magnitude": None, "direction": "NEGATIVE",
+            "mechanism": "Financing costs", "evidence_id": "E99",
+        }],
+    })}}
+    with pytest.raises(ModelAnswerError, match="MODEL_EVIDENCE_INVALID"):
+        validated_assessments(response, {"E1": "Official text"})
+
+
+def test_bounded_retry_recovers_invalid_model_answer() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import assess_with_retry
+
+    class FakeAdapter:
+        def __init__(self) -> None:
+            self.requests = []
+
+        def chat(self, payload):
+            self.requests.append(payload)
+            if len(self.requests) == 1:
+                return {"done_reason": "stop", "message": {
+                    "content": '{"assessments": [{"target": "Borrowers"}]}',
+                }}
+            return {"done_reason": "stop", "message": {"content": json.dumps({
+                "assessments": [{
+                    "target": "Borrowers", "has_impact": True,
+                    "magnitude": None, "direction": "NEGATIVE",
+                    "mechanism": "Financing costs", "evidence_id": "E1",
+                }],
+            })}}
+
+    adapter = FakeAdapter()
+    analyses, diagnostics = assess_with_retry(
+        adapter, "gemma4:e2b", {"title": "Federal Reserve decision"},
+        [{"id": "E1", "text": "The Committee decided to raise rates."}],
+    )
+    assert len(analyses) == 1
+    assert diagnostics[0]["code"] == "MODEL_SCHEMA_INVALID"
+    assert len(adapter.requests) == 2
+    assert adapter.requests[1]["options"]["num_predict"] == 3072
+
+
+def test_failed_retry_is_not_a_valid_empty_abstention() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import assess_with_retry
+
+    class InvalidAdapter:
+        def chat(self, payload):
+            return {"done_reason": "stop", "message": {"content": "{}"}}
+
+    result, diagnostics = assess_with_retry(
+        InvalidAdapter(), "gemma4:e2b", {"title": "Event"},
+        [{"id": "E1", "text": "Official statement"}],
+    )
+    assert result == []
+    assert len(diagnostics) == 2
+    assert all(row["code"] == "MODEL_SCHEMA_INVALID" for row in diagnostics)
+
+
+def test_incomplete_generation_is_not_accepted() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import (
+        ModelAnswerError,
+        validated_assessments,
+    )
+
+    with pytest.raises(ModelAnswerError, match="MODEL_INCOMPLETE"):
+        validated_assessments(
+            {"done_reason": "length", "message": {"content": '{"assessments": []}'}},
+            {"E1": "Official statement"},
+        )
+
+
+def test_inspect_recovered_outputs_and_failure_fields(tmp_path) -> None:
+    from tris_market_event_intelligence.economic_impact_cli import digest, inspection
+
+    first = {
+        "article_id": 1, "assessments": [], "inference_attempts": 2,
+        "diagnostics": [{"code": "MODEL_SCHEMA_INVALID",
+                         "detail": "assessments.0.has_impact:missing"}],
+    }
+    second = {
+        "article_id": 2, "assessments": [], "error": "MODEL_SCHEMA_INVALID",
+        "inference_attempts": 2,
+        "diagnostics": [{"code": "MODEL_SCHEMA_INVALID",
+                         "detail": "assessments:missing"}],
+    }
+    manifest = {}
+    for record in (first, second):
+        name = f"{record['article_id']}.json"
+        raw = json.dumps(record).encode()
+        (tmp_path / name).write_bytes(raw)
+        manifest[name] = digest(raw)
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    report = inspection(tmp_path)
+    assert report["valid_analyses"] == 1
+    assert report["invalid_analyses"] == 1
+    assert report["retried_articles"] == 2
+    assert report["recovered_after_retry"] == 1
+    assert report["validation_details"]["assessments.0.has_impact:missing"] == 1
+
+
+def test_local_inference_error_does_not_trigger_retry() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import assess_with_retry
+
+    class FailedAdapter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def chat(self, payload):
+            self.calls += 1
+            raise RuntimeError("Coordinator unavailable")
+
+    adapter = FailedAdapter()
+    with pytest.raises(RuntimeError, match="Coordinator unavailable"):
+        assess_with_retry(
+            adapter, "gemma4:e2b", {"title": "Rate decision"},
+            [{"id": "E1", "text": "Decision"}],
+        )
+    assert adapter.calls == 1
+
+
+def test_partial_independent_labels_do_not_count_as_full_joint_accuracy():
+    expected = reference().model_copy(update={
+        "assessment": assessment().model_copy(update={
+            "magnitude": None,
+        }),
+    })
+    outcome = score(assessment(), expected)
+    assert outcome["impact"] is True
+    assert outcome["direction"] is True
+    assert outcome["magnitude"] is None
+    assert outcome["joint"] is None
+
+
+def test_complete_independent_labels_count_joint_accuracy():
+    assert score(assessment(), reference())["joint"] is True
+    wrong = assessment().model_copy(update={"direction": "POSITIVE"})
+    assert score(wrong, reference())["joint"] is False
+
+
+def test_summary_recovers_output_limit() -> None:
+    from unittest.mock import Mock
+
+    from tris_market_event_intelligence.economic_impact_cli import summarize_news
+
+    adapter = Mock()
+    adapter.chat.side_effect = [
+        {"done_reason": "length", "message": {"content": "unfinished"}},
+        {"done_reason": "stop", "message": {"content": "Rate increased."}},
+    ]
+    history: list[dict] = []
+    assert summarize_news(adapter, "gemma4:e2b", {"title": "Rates"},
+                          "Rate decision", history=history) == "Rate increased."
+    assert [row["budget"] for row in history] == [1024, 2048]
+    assert history[0]["response"] == "unfinished"
+    assert not history[0]["accepted"]
+    assert history[1]["accepted"]
+
+
+def test_summary_splits_after_two_truncated_responses() -> None:
+    from unittest.mock import Mock
+
+    from tris_market_event_intelligence.economic_impact_cli import summarize_news
+
+    adapter = Mock()
+    adapter.chat.side_effect = [
+        {"done_reason": "length", "message": {"content": "partial"}},
+        {"done_reason": "length", "message": {"content": "partial again"}},
+        {"done_reason": "stop", "message": {"content": "First"}},
+        {"done_reason": "stop", "message": {"content": "Second"}},
+    ]
+    history: list[dict] = []
+    assert summarize_news(adapter, "gemma4:e2b", {"title": "Report"},
+                          "a" * 800, history=history) == "First\nSecond"
+    assert adapter.chat.call_count == 4
+    assert [row["depth"] for row in history] == [0, 0, 1, 1]
+
+
+def test_summary_exhaustion_is_not_success() -> None:
+    from unittest.mock import Mock
+
+    from tris_market_event_intelligence.economic_impact_cli import (
+        ModelAnswerError,
+        summarize_news,
+    )
+
+    adapter = Mock()
+    adapter.chat.return_value = {"done_reason": "length", "message": {"content": "partial"}}
+    history: list[dict] = []
+    with pytest.raises(ModelAnswerError, match="SUMMARY_RECOVERY_EXHAUSTED"):
+        summarize_news(adapter, "gemma4:e2b", {"title": "Report"},
+                       "short", history=history)
+    assert len(history) == 2
+    assert not any(row["accepted"] for row in history)
+
+
+def test_summary_checkpoint_resume(tmp_path) -> None:
+    from unittest.mock import Mock, patch
+
+    from tris_market_event_intelligence.economic_impact_cli import event_analysis
+
+    article = {
+        "articleId": 42, "bodySha256": "a" * 64, "title": "Rates",
+        "url": "https://example.com", "publishedAt": "2026-01-01",
+    }
+    passages = [{"id": "C0:10", "text": "Rate rises"}]
+    checkpoint = tmp_path / "42.json"
+    adapter = Mock()
+    adapter.chat.return_value = {
+        "done_reason": "stop", "message": {"content": "Rate rises"},
+    }
+    with patch(
+        "tris_market_event_intelligence.economic_impact_cli.assess_with_retry",
+        side_effect=KeyboardInterrupt,
+    ), pytest.raises(KeyboardInterrupt):
+        event_analysis(adapter, "gemma4:e2b", article, passages, checkpoint=checkpoint)
+    assert checkpoint.exists()
+    assert adapter.chat.call_count == 1
+    with patch(
+        "tris_market_event_intelligence.economic_impact_cli.assess_with_retry",
+        return_value=([], []),
+    ):
+        result = event_analysis(
+            adapter, "gemma4:e2b", article, passages, checkpoint=checkpoint,
+        )
+    assert adapter.chat.call_count == 1
+    assert result["summary"] == "Rate rises"
+    assert result["summary_coverage"] == "COMPLETE"
+    assert len(result["summary_attempts"]) == 1
+    with pytest.raises(ValueError, match="Checkpoint identity mismatch"):
+        event_analysis(adapter, "different-model", article, passages, checkpoint=checkpoint)
