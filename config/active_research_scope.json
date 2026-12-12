@@ -43,7 +43,6 @@
     "docs/economic-impact.md",
     "src/tris_market_event_intelligence/economic_magnitude.py",
     "src/tris_market_event_intelligence/economic_magnitude_cli.py",
-    "tests/test_economic_magnitude.py",
-    "config/active_research_scope.json"
+    "tests/test_economic_magnitude.py"
   ]
 }
