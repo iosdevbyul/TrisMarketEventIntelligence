@@ -4,9 +4,9 @@
   "mission": "Separate intrinsic economic impact relevance, magnitude and direction from market expectations and observed returns. Build independently reviewed reference labels and retain actual market outcomes as a separate research channel.",
   "decision": {
     "previous": "P1-2b",
-    "userApproval": "User requested separation of news impact and market expectations, instructed direct implementation, and approved the governance-first remediation by saying 다음.",
+    "userApproval": "User approved Economic Impact Magnitude Validation Engine; preserve P1 economic impact scope.",
     "evidence": "PR319 merged ca6cf2853cf81eb8f437ed2153a6916743d20e6f; actual report 8f02ce013dc005333b10dd368b2fcbd7923d92f0c077330cb5d55108e54c77dc; 41 original captures, 14 admitted, 36 paired forecasts, H1 absolute 7/36, H5 5/36, relative 11/36 and 8/36. 26 neutral forecasts, zero observed absolute neutral; all absolute correct from XLE. CPI cited monthly acceleration misdescribed as cooling. Rejected 27 originals: BLS clock22, Fed boundary4, encoding1.",
-    "status": "Initial implementation; no verified labels or actual inference results yet."
+    "status": "Experimental rubric implementation; independent calibration pending."
   },
   "orderedProblems": [
     "P1 Economic-market mismatch",
@@ -40,6 +40,10 @@
     "src/tris_market_event_intelligence/economic_reference_builder.py",
     "tests/test_economic_impact.py",
     "tests/test_economic_reference_builder.py",
-    "docs/economic-impact.md"
+    "docs/economic-impact.md",
+    "src/tris_market_event_intelligence/economic_magnitude.py",
+    "src/tris_market_event_intelligence/economic_magnitude_cli.py",
+    "tests/test_economic_magnitude.py",
+    "config/active_research_scope.json"
   ]
 }
