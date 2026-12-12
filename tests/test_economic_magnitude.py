@@ -179,3 +179,39 @@ def test_insufficient_metric_requires_no_fabricated_quote() -> None:
     validate_metric_quotes(factors, "Example", "Example")
     result = calculate(factors, {"SUMMARY": "Example"})
     assert result["magnitude"] is None
+
+
+@pytest.mark.parametrize("support", ["INSUFFICIENT", "CONFLICTING"])
+def test_assess_discards_unsupported_level_without_retry(support: str) -> None:
+    data = sample(2).model_dump()
+    data["factors"]["duration"]["support"] = support
+    raw = json.dumps(data)
+    adapter = Mock()
+    adapter.chat.return_value = {"done_reason": "stop", "message": {"content": raw}}
+    result = assess(adapter, "gemma4:e2b", {"summary": "Example"},
+                    {"target": "Example", "magnitude": "MEDIUM"})
+    assert adapter.chat.call_count == 1
+    assert result["score"] is None
+    assert result["contributions"]["duration"] is None
+    assert result["contributions"]["scale"] == 12.5
+    assert result["attempts"][0]["response"] == raw
+    assert result["attempts"][0]["normalizations"] == [{
+        "factor": "duration", "original_level": 2,
+        "normalized_level": None, "support": support,
+    }]
+
+
+def test_assess_all_unsupported_levels_abstains() -> None:
+    data = sample(2).model_dump()
+    for factor in data["factors"].values():
+        factor["support"] = "INSUFFICIENT"
+    adapter = Mock()
+    adapter.chat.return_value = {
+        "done_reason": "stop", "message": {"content": json.dumps(data)},
+    }
+    result = assess(adapter, "gemma4:e2b", {"summary": "Example"},
+                    {"target": "Example", "magnitude": "MEDIUM"})
+    assert adapter.chat.call_count == 1
+    assert result["magnitude"] is None
+    assert result["score_bounds"] == [0, 100]
+    assert len(result["attempts"][0]["normalizations"]) == 5
