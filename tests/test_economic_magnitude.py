@@ -9,8 +9,6 @@ from tris_market_event_intelligence.economic_magnitude import (
     calculate,
     classify,
 )
-
-
 from tris_market_event_intelligence.economic_magnitude_cli import assess, factor_schema
 
 
