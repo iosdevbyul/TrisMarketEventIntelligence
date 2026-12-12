@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -246,6 +247,7 @@ def summarize_news(
 
 def event_analysis(
     adapter: LocalAIAdapter, model: str, article: dict, passages: list[dict[str, str]],
+    *, checkpoint: Path | None = None,
 ) -> dict:
     """Summarize news first, then assess the economic impact of the summary."""
     import sys
@@ -272,18 +274,50 @@ def event_analysis(
         "summaries": summaries, "assessments": [], "provenance": receipts,
         "diagnostics": diagnostics, "summary_attempts": recovery,
     }
+    pin = digest(json.dumps({
+        "article": article["articleId"], "body": article["bodySha256"],
+        "model": model, "version": "summary-v3-checkpoint-v1",
+        "source": digest(Path(__file__).read_bytes()),
+    }, sort_keys=True).encode())
+    cached: dict[str, dict] = {}
+    if checkpoint is not None and checkpoint.exists():
+        saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+        if saved["pin"] != pin:
+            raise ValueError("Checkpoint identity mismatch")
+        cached = saved["groups"]
+
+    def run_summary(key: str, group: str, stage: str, identity: list) -> str:
+        input_hash = digest(group.encode())
+        if key in cached:
+            entry = cached[key]
+            if entry["input_hash"] != input_hash:
+                raise ValueError("Checkpoint input mismatch")
+            recovery.extend(entry["attempts"])
+            receipts.append(entry["receipt"])
+            return entry["summary"]
+        start = len(recovery)
+        with capture_inference(stage, identity) as receipt:
+            result = summarize_news(adapter, model, article, group, history=recovery)
+        receipts.append(receipt)
+        cached[key] = {
+            "input_hash": input_hash, "summary": result,
+            "attempts": recovery[start:], "receipt": receipt,
+        }
+        if checkpoint is not None:
+            atomic_json(checkpoint, {"pin": pin, "groups": cached})
+        return result
+
     for index, group in enumerate(groups):
         print(f"Article {article['articleId']}: summary {index + 1}/{len(groups)}",
               file=sys.stderr, flush=True)
-        with capture_inference(
-            "economic-summary-v2", [article["articleId"], article["bodySha256"], model, index],
-        ) as receipt:
-            try:
-                summaries.append(summarize_news(adapter, model, article, group, history=recovery))
-            except ModelAnswerError as exc:
-                diagnostics.append({"code": exc.code, "detail": exc.detail,
-                                    "group": str(index)})
-        receipts.append(receipt)
+        try:
+            summaries.append(run_summary(
+                str(index), group, "economic-summary-v3-checkpoint",
+                [article["articleId"], article["bodySha256"], model, pin, index],
+            ))
+        except ModelAnswerError as exc:
+            diagnostics.append({"code": exc.code, "detail": exc.detail,
+                                "group": str(index)})
     record["inference_attempts"] = len(recovery)
     if not summaries:
         record["error"] = "SUMMARY_ALL_FAILED"
@@ -314,22 +348,21 @@ def event_analysis(
             parts.append(buffer)
         reduced: list[str] = []
         for index, part in enumerate(parts):
-            with capture_inference(
-                "economic-summary-reduce-v2",
-                [article["articleId"], article["bodySha256"], model, level, index],
-            ) as receipt:
-                try:
-                    reduced.append(summarize_news(adapter, model, article, part, history=recovery))
-                except ModelAnswerError as exc:
-                    diagnostics.append({"code": exc.code, "detail": exc.detail,
-                                        "group": f"reduce:{level}:{index}"})
-            receipts.append(receipt)
+            try:
+                reduced.append(run_summary(
+                    f"reduce:{level}:{index}", part, "economic-summary-reduce-v3-checkpoint",
+                    [article["articleId"], article["bodySha256"], model, pin, level, index],
+                ))
+            except ModelAnswerError as exc:
+                diagnostics.append({"code": exc.code, "detail": exc.detail,
+                                    "group": f"reduce:{level}:{index}"})
             record["inference_attempts"] = len(recovery)
         if len(reduced) != len(parts):
             record["error"] = "SUMMARY_COMPRESSION_FAILED"
             return record
         combined = "\n\n".join(reduced)
     record["summary"] = combined
+    record["evidence"] = [*passages, {"id": "SUMMARY", "text": combined}]
     print(f"Article {article['articleId']}: economic impact", file=sys.stderr, flush=True)
     with capture_inference(
         "economic-summary-impact-v2", [article["articleId"], article["bodySha256"], model],
@@ -345,6 +378,15 @@ def event_analysis(
     else:
         record["assessments"] = rows
     return record
+
+
+def atomic_json(path: Path, value: dict) -> None:
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w", encoding="utf-8") as stream:
+        json.dump(value, stream, ensure_ascii=False, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
 
 
 def digest(data: bytes) -> str:
@@ -397,8 +439,13 @@ def inspection(output: Path) -> dict:
     failures: dict[str, int] = {}
     invalid_fields: dict[str, int] = {}
     retry_recovered = retried = 0
+    summary_calls = summary_truncated = summary_rejected = 0
     completed = no_targets = targets = 0
     for record in records:
+        attempts = record.get("summary_attempts", [])
+        summary_calls += len(attempts)
+        summary_truncated += sum(a.get("done_reason") == "length" for a in attempts)
+        summary_rejected += sum(not a.get("accepted") for a in attempts)
         diagnostics = record.get("diagnostics", [])
         if diagnostics:
             retried += 1
@@ -418,6 +465,8 @@ def inspection(output: Path) -> dict:
         if not analyses:
             no_targets += 1
     return {
+        "summary_calls": summary_calls, "summary_truncated": summary_truncated,
+        "summary_rejected": summary_rejected,
         "sealed_records": len(records), "valid_analyses": completed,
         "invalid_analyses": sum(failures.values()),
         "failure_codes": failures, "validation_details": invalid_fields,
@@ -429,6 +478,7 @@ def inspection(output: Path) -> dict:
 def analyze(
     db: Path, output: Path, model: str, limit: int, *,
     drafts_file: Path | None = None, context_mode: bool = False, event_mode: bool = False,
+    resume: bool = False,
 ) -> None:
     if not 1 <= limit <= 1000:
         raise ValueError("Limit must be 1..1000")
@@ -440,7 +490,13 @@ def analyze(
         if len(articles) > limit:
             raise ValueError("Draft cohort exceeds --limit; use the same limit for both stages")
         coverage["selected"] = len(articles)
-    output.mkdir(parents=True, exist_ok=False)
+    if resume and not event_mode:
+        raise ValueError("Resume requires --event-mode")
+    output.mkdir(parents=True, exist_ok=resume)
+    if (output / "manifest.json").exists():
+        raise ValueError("Completed run is immutable")
+    if event_mode:
+        (output / "checkpoints").mkdir(exist_ok=True)
     adapter = LocalAIAdapter()
     seen: set[str] = set()
     skipped_duplicates = no_evidence = 0
@@ -456,10 +512,19 @@ def analyze(
             no_evidence += 1
             continue
         if event_mode:
-            record = event_analysis(adapter, model, article, passages)
-            payload = json.dumps(record, ensure_ascii=False, sort_keys=True).encode()
-            with (output / f"{article['articleId']}.json").open("xb") as stream:
-                stream.write(payload)
+            target = output / f"{article['articleId']}.json"
+            if target.exists():
+                prior = json.loads(target.read_text(encoding="utf-8"))
+                if (prior["body_sha256"] != identity or prior["model"] != model
+                        or prior["article_id"] != article["articleId"]):
+                    raise ValueError("Saved article identity mismatch")
+                if "error" not in prior:
+                    continue
+            record = event_analysis(
+                adapter, model, article, passages,
+                checkpoint=output / "checkpoints" / target.name,
+            )
+            atomic_json(target, record)
             continue
         mode = "contiguous-v2" if context_mode else "legacy"
         groups = [[p] for p in passages] if context_mode else [passages]
@@ -579,6 +644,7 @@ def main() -> None:
     run.add_argument("--model", default="gemma4:e2b")
     run.add_argument("--limit", type=int, default=30)
     run.add_argument("--drafts-file", type=Path)
+    run.add_argument("--resume", action="store_true")
     modes = run.add_mutually_exclusive_group()
     modes.add_argument("--context-mode", action="store_true")
     modes.add_argument("--event-mode", action="store_true")
@@ -591,7 +657,7 @@ def main() -> None:
     if args.command == "analyze":
         analyze(args.db, args.output_dir, args.model, args.limit,
                 drafts_file=args.drafts_file, context_mode=args.context_mode,
-                event_mode=args.event_mode)
+                event_mode=args.event_mode, resume=args.resume)
     elif args.command == "inspect":
         print(json.dumps(inspection(args.output_dir)))
     else:
