@@ -199,7 +199,7 @@ def assess(adapter: LocalAIAdapter, model: str, record: dict, target: dict) -> d
                 raise ValueError("Incomplete factor response")
             payload = json.loads(response["message"]["content"])
             if not isinstance(payload, dict):
-                raise ValueError("Expected factor assessment object")
+                raise TypeError("Expected factor assessment object")
             attempt["normalizations"] = normalize_factor_levels(payload)
             factors = FactorAssessment.model_validate(payload)
             validate_metric_quotes(factors, summary, target["target"])
