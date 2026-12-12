@@ -94,15 +94,19 @@ def test_missing_support_cannot_be_scored(name: str) -> None:
         FactorAssessment.model_validate(data)
     data["factors"][name]["level"] = None
     result = calculate(FactorAssessment.model_validate(data), {"SUMMARY": "Example"})
-    assert result["magnitude"] is None
+    assert result["magnitude"] == "MEDIUM"
+    assert result["score"] is None
+    assert result["magnitude_basis"] == "BOUNDED"
     assert name in result["unknown_factors"]
 
 
 def test_conflicting_metric_blocks_scale() -> None:
     data = sample(2).model_dump()
-    data["metric_status"] = "CONFLICTING"
+    data.update(metric_status="CONFLICTING", metric_quote="Example 1%",
+                conflict_quote="Example 2%")
     result = calculate(FactorAssessment.model_validate(data), {"SUMMARY": "Example"})
-    assert result["magnitude"] is None
+    assert result["magnitude"] == "MEDIUM"
+    assert result["magnitude_basis"] == "BOUNDED"
     assert result["contributions"]["scale"] is None
 
 
