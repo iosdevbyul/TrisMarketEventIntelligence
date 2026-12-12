@@ -357,3 +357,40 @@ def test_summary_exhaustion_is_not_success() -> None:
                        "short", history=history)
     assert len(history) == 2
     assert not any(row["accepted"] for row in history)
+
+
+def test_summary_checkpoint_resume(tmp_path) -> None:
+    from unittest.mock import Mock, patch
+
+    from tris_market_event_intelligence.economic_impact_cli import event_analysis
+
+    article = {
+        "articleId": 42, "bodySha256": "a" * 64, "title": "Rates",
+        "url": "https://example.com", "publishedAt": "2026-01-01",
+    }
+    passages = [{"id": "C0:10", "text": "Rate rises"}]
+    checkpoint = tmp_path / "42.json"
+    adapter = Mock()
+    adapter.chat.return_value = {
+        "done_reason": "stop", "message": {"content": "Rate rises"},
+    }
+    with patch(
+        "tris_market_event_intelligence.economic_impact_cli.assess_with_retry",
+        side_effect=KeyboardInterrupt,
+    ), pytest.raises(KeyboardInterrupt):
+        event_analysis(adapter, "gemma4:e2b", article, passages, checkpoint=checkpoint)
+    assert checkpoint.exists()
+    assert adapter.chat.call_count == 1
+    with patch(
+        "tris_market_event_intelligence.economic_impact_cli.assess_with_retry",
+        return_value=([], []),
+    ):
+        result = event_analysis(
+            adapter, "gemma4:e2b", article, passages, checkpoint=checkpoint,
+        )
+    assert adapter.chat.call_count == 1
+    assert result["summary"] == "Rate rises"
+    assert result["summary_coverage"] == "COMPLETE"
+    assert len(result["summary_attempts"]) == 1
+    with pytest.raises(ValueError, match="Checkpoint identity mismatch"):
+        event_analysis(adapter, "different-model", article, passages, checkpoint=checkpoint)
