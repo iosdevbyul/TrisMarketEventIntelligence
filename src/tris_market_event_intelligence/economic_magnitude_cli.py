@@ -9,6 +9,7 @@ from pathlib import Path
 from tris_market_event_intelligence.economic_impact_cli import checked_records, digest
 from tris_market_event_intelligence.economic_magnitude import (
     EVENT_GUIDANCE,
+    WEIGHTS,
     FactorAssessment,
     calculate,
 )
@@ -145,6 +146,27 @@ def validate_metric_quotes(
         raise ValueError("Conflict requires distinct quoted percentages")
 
 
+def normalize_factor_levels(payload: dict) -> list[dict]:
+    """Discard unsupported numeric levels, never manufacture evidence or scores."""
+    changes = []
+    factors = payload.get("factors")
+    if not isinstance(factors, dict):
+        return changes
+    for name in WEIGHTS:
+        factor = factors.get(name)
+        if not isinstance(factor, dict):
+            continue
+        level = factor.get("level")
+        if (factor.get("support") in ("INSUFFICIENT", "CONFLICTING")
+                and type(level) is int and 0 <= level <= 4):
+            changes.append({
+                "factor": name, "original_level": level,
+                "normalized_level": None, "support": factor["support"],
+            })
+            factor["level"] = None
+    return changes
+
+
 def assess(adapter: LocalAIAdapter, model: str, record: dict, target: dict) -> dict:
     summary = record["summary"]
     evidence = {"SUMMARY": summary}
@@ -175,7 +197,11 @@ def assess(adapter: LocalAIAdapter, model: str, record: dict, target: dict) -> d
         try:
             if response.get("done_reason") != "stop":
                 raise ValueError("Incomplete factor response")
-            factors = FactorAssessment.model_validate_json(response["message"]["content"])
+            payload = json.loads(response["message"]["content"])
+            if not isinstance(payload, dict):
+                raise ValueError("Expected factor assessment object")
+            attempt["normalizations"] = normalize_factor_levels(payload)
+            factors = FactorAssessment.model_validate(payload)
             validate_metric_quotes(factors, summary, target["target"])
             result = calculate(factors, evidence)
             return {
@@ -209,7 +235,7 @@ def run(analysis: Path, output: Path, model: str) -> dict:
             if target["has_impact"] is not True:
                 continue
             with capture_inference(
-                "economic-magnitude-v4",
+                "economic-magnitude-v5",
                 [record["article_id"], record["body_sha256"], index, model],
             ) as provenance:
                 result = assess(adapter, model, record, target)
@@ -226,6 +252,10 @@ def run(analysis: Path, output: Path, model: str) -> dict:
         "targets": len(rows), "skipped_articles": skipped,
         "errors": sum("error" in row for row in rows),
         "scored": sum(row.get("magnitude") is not None for row in rows),
+        "normalized_factors": sum(
+            len(row["attempts"][-1].get("normalizations", []))
+            for row in rows if "error" not in row
+        ),
         "bounded": sum(row.get("magnitude_basis") == "BOUNDED" for row in rows),
         "observed_mentions": sum(len(row.get("observed_mentions", [])) for row in rows),
         "abstained": sum("error" not in row and row.get("magnitude") is None for row in rows),
