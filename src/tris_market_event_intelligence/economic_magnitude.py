@@ -5,7 +5,7 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-VERSION = "economic-magnitude-experimental-v1"
+VERSION = "economic-magnitude-experimental-v2"
 WEIGHTS = {"scale": 25, "exposure": 25, "directness": 20,
            "duration": 15, "limited_offsets": 15}
 EVENT_GUIDANCE = {
@@ -24,11 +24,16 @@ class Factor(BaseModel):
     level: Literal[0, 1, 2, 3, 4] | None
     rationale: str = Field(min_length=1)
     evidence_id: str | None
+    support: Literal["SUPPORTED", "INSUFFICIENT", "CONFLICTING"]
 
     @model_validator(mode="after")
     def evidence_required(self) -> Self:
         if not self.rationale.strip():
             raise ValueError("Missing rationale")
+        if self.support != "SUPPORTED" and self.level is not None:
+            raise ValueError("Insufficient or conflicting evidence requires null level")
+        if self.support == "SUPPORTED" and self.level is None:
+            raise ValueError("Supported factor requires level")
         if self.level is not None and not self.evidence_id:
             raise ValueError("Scored factor requires evidence")
         return self
@@ -47,6 +52,22 @@ class FactorAssessment(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     event_type: Literal["RATE", "INFLATION", "EMPLOYMENT", "GDP", "EARNINGS", "OTHER"]
     factors: Factors
+    target_role: Literal["PRODUCER", "BUYER", "INTERMEDIARY", "MIXED", "UNKNOWN"]
+    mechanism: str = Field(min_length=1)
+    metric: str | None
+    comparison_period: str | None
+    metric_status: Literal["CONSISTENT", "CONFLICTING", "INSUFFICIENT"]
+
+    @model_validator(mode="after")
+    def check_target_context(self) -> Self:
+        if not self.mechanism.strip():
+            raise ValueError("Missing economic mechanism")
+        if self.metric_status == "CONSISTENT" and not (
+            self.metric and self.metric.strip()
+            and self.comparison_period and self.comparison_period.strip()
+        ):
+            raise ValueError("Consistent metric requires metric and comparison period")
+        return self
 
 
 def calculate(assessment: FactorAssessment, evidence: dict[str, str]) -> dict:
@@ -58,7 +79,12 @@ def calculate(assessment: FactorAssessment, evidence: dict[str, str]) -> dict:
         factor = getattr(assessment.factors, name)
         if factor.evidence_id is not None and not evidence.get(factor.evidence_id, "").strip():
             raise ValueError("Unknown evidence ID")
-        if factor.level is None:
+        blocked = (
+            (name == "scale" and assessment.metric_status != "CONSISTENT")
+            or (name in {"exposure", "directness", "limited_offsets"}
+                and assessment.target_role == "UNKNOWN")
+        )
+        if factor.level is None or blocked:
             unknown.append(name)
             upper += weight
             contributions[name] = None
