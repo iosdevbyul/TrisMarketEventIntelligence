@@ -27,18 +27,48 @@ SYSTEM = (
 )
 
 
+def factor_schema() -> dict:
+    """Flat schema with an explicit evidence vocabulary for the local model."""
+    factor = {
+        "type": "object",
+        "properties": {
+            "level": {"enum": [0, 1, 2, 3, 4, None]},
+            "rationale": {"type": "string"},
+            "evidence_id": {"enum": ["SUMMARY", None]},
+        },
+        "required": ["level", "rationale", "evidence_id"],
+        "additionalProperties": False,
+    }
+    names = ["scale", "exposure", "directness", "duration", "limited_offsets"]
+    return {
+        "type": "object",
+        "properties": {
+            "event_type": {"enum": list(EVENT_GUIDANCE)},
+            "factors": {
+                "type": "object",
+                "properties": {name: factor for name in names},
+                "required": names,
+                "additionalProperties": False,
+            },
+        },
+        "required": ["event_type", "factors"],
+        "additionalProperties": False,
+    }
+
+
 def assess(adapter: LocalAIAdapter, model: str, record: dict, target: dict) -> dict:
     summary = record["summary"]
     evidence = {"SUMMARY": summary}
     packet = {
-        "summary": summary, "target": target["target"],
+        "evidence": [{"id": "SUMMARY", "text": summary}], "target": target["target"],
         "event_guidance": EVENT_GUIDANCE,
     }
     error = ""
+    attempts = []
     for _ in range(2):
         response = adapter.chat({
             "model": model, "stream": False, "think": False,
-            "format": FactorAssessment.model_json_schema(),
+            "format": factor_schema(),
             "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 2048},
             "messages": [
                 {"role": "system", "content": SYSTEM},
@@ -47,13 +77,17 @@ def assess(adapter: LocalAIAdapter, model: str, record: dict, target: dict) -> d
                 }, ensure_ascii=False)},
             ],
         })
+        attempt = {"done_reason": response.get("done_reason"),
+                   "request_id": response.get("request_id"),
+                   "response": response.get("message", {}).get("content")}
+        attempts.append(attempt)
         try:
             if response.get("done_reason") != "stop":
                 raise ValueError("Incomplete factor response")
             factors = FactorAssessment.model_validate_json(response["message"]["content"])
             result = calculate(factors, evidence)
             return {
-                "factors": factors.model_dump(), **result,
+                "factors": factors.model_dump(), **result, "attempts": attempts,
                 "original_magnitude": target["magnitude"],
                 "agreement": (result["magnitude"] == target["magnitude"]
                               if result["magnitude"] is not None
@@ -61,7 +95,9 @@ def assess(adapter: LocalAIAdapter, model: str, record: dict, target: dict) -> d
             }
         except (ValueError, KeyError, TypeError) as exc:
             error = str(exc)[:300]
-    return {"error": error, "original_magnitude": target["magnitude"]}
+            attempt["error"] = error
+    return {"error": error, "attempts": attempts,
+            "original_magnitude": target["magnitude"]}
 
 
 def run(analysis: Path, output: Path, model: str) -> dict:
@@ -79,7 +115,7 @@ def run(analysis: Path, output: Path, model: str) -> dict:
             if target["has_impact"] is not True:
                 continue
             with capture_inference(
-                "economic-magnitude-v1",
+                "economic-magnitude-v2",
                 [record["article_id"], record["body_sha256"], index, model],
             ) as provenance:
                 result = assess(adapter, model, record, target)
@@ -112,7 +148,10 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--model", default="gemma4:e2b")
     args = parser.parse_args()
-    print(json.dumps(run(args.analysis, args.output_dir, args.model), ensure_ascii=False))
+    report = run(args.analysis, args.output_dir, args.model)
+    print(json.dumps(report, ensure_ascii=False))
+    if report["errors"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
