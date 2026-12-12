@@ -301,3 +301,59 @@ def test_complete_independent_labels_count_joint_accuracy():
     assert score(assessment(), reference())["joint"] is True
     wrong = assessment().model_copy(update={"direction": "POSITIVE"})
     assert score(wrong, reference())["joint"] is False
+
+
+def test_summary_recovers_output_limit() -> None:
+    from unittest.mock import Mock
+
+    from tris_market_event_intelligence.economic_impact_cli import summarize_news
+
+    adapter = Mock()
+    adapter.chat.side_effect = [
+        {"done_reason": "length", "message": {"content": "unfinished"}},
+        {"done_reason": "stop", "message": {"content": "Rate increased."}},
+    ]
+    history: list[dict] = []
+    assert summarize_news(adapter, "gemma4:e2b", {"title": "Rates"},
+                          "Rate decision", history=history) == "Rate increased."
+    assert [row["budget"] for row in history] == [1024, 2048]
+    assert history[0]["response"] == "unfinished"
+    assert not history[0]["accepted"]
+    assert history[1]["accepted"]
+
+
+def test_summary_splits_after_two_truncated_responses() -> None:
+    from unittest.mock import Mock
+
+    from tris_market_event_intelligence.economic_impact_cli import summarize_news
+
+    adapter = Mock()
+    adapter.chat.side_effect = [
+        {"done_reason": "length", "message": {"content": "partial"}},
+        {"done_reason": "length", "message": {"content": "partial again"}},
+        {"done_reason": "stop", "message": {"content": "First"}},
+        {"done_reason": "stop", "message": {"content": "Second"}},
+    ]
+    history: list[dict] = []
+    assert summarize_news(adapter, "gemma4:e2b", {"title": "Report"},
+                          "a" * 800, history=history) == "First\nSecond"
+    assert adapter.chat.call_count == 4
+    assert [row["depth"] for row in history] == [0, 0, 1, 1]
+
+
+def test_summary_exhaustion_is_not_success() -> None:
+    from unittest.mock import Mock
+
+    from tris_market_event_intelligence.economic_impact_cli import (
+        ModelAnswerError,
+        summarize_news,
+    )
+
+    adapter = Mock()
+    adapter.chat.return_value = {"done_reason": "length", "message": {"content": "partial"}}
+    history: list[dict] = []
+    with pytest.raises(ModelAnswerError, match="SUMMARY_RECOVERY_EXHAUSTED"):
+        summarize_news(adapter, "gemma4:e2b", {"title": "Report"},
+                       "short", history=history)
+    assert len(history) == 2
+    assert not any(row["accepted"] for row in history)
