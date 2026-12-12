@@ -1,0 +1,86 @@
+"""Experimental magnitude rubric; reproducibility is not economic validity."""
+from __future__ import annotations
+
+from typing import Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+VERSION = "economic-magnitude-experimental-v1"
+WEIGHTS = {"scale": 25, "exposure": 25, "directness": 20,
+           "duration": 15, "limited_offsets": 15}
+EVENT_GUIDANCE = {
+    "RATE": "Rate change in percentage points, policy level and financing exposure.",
+    "INFLATION": "Price change, comparison period, affected input or output prices.",
+    "EMPLOYMENT": "Employment or wage change, labor intensity and demand exposure.",
+    "GDP": "Real growth change, comparison period and sector demand exposure.",
+    "EARNINGS": "Revenue, profit or cash-flow change relative to a stated comparator.",
+    "OTHER": "Explicit measurable event scale and relevant comparator.",
+}
+Magnitude = Literal["SMALL", "MEDIUM", "LARGE"]
+
+
+class Factor(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    level: Literal[0, 1, 2, 3, 4] | None
+    rationale: str = Field(min_length=1)
+    evidence_id: str | None
+
+    @model_validator(mode="after")
+    def evidence_required(self) -> Self:
+        if not self.rationale.strip():
+            raise ValueError("Missing rationale")
+        if self.level is not None and not self.evidence_id:
+            raise ValueError("Scored factor requires evidence")
+        return self
+
+
+class Factors(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    scale: Factor
+    exposure: Factor
+    directness: Factor
+    duration: Factor
+    limited_offsets: Factor
+
+
+class FactorAssessment(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    event_type: Literal["RATE", "INFLATION", "EMPLOYMENT", "GDP", "EARNINGS", "OTHER"]
+    factors: Factors
+
+
+def calculate(assessment: FactorAssessment, evidence: dict[str, str]) -> dict:
+    """Unknown factors yield bounds, not fabricated point estimates."""
+    lower = upper = 0.0
+    unknown = []
+    contributions = {}
+    for name, weight in WEIGHTS.items():
+        factor = getattr(assessment.factors, name)
+        if factor.evidence_id is not None and not evidence.get(factor.evidence_id, "").strip():
+            raise ValueError("Unknown evidence ID")
+        if factor.level is None:
+            unknown.append(name)
+            upper += weight
+            contributions[name] = None
+        else:
+            points = weight * factor.level / 4
+            lower += points
+            upper += points
+            contributions[name] = points
+    magnitude = None if unknown else classify(lower)
+    return {
+        "rubric_version": VERSION, "score": None if unknown else lower,
+        "score_bounds": [lower, upper], "magnitude": magnitude,
+        "unknown_factors": unknown, "contributions": contributions,
+        "calibrated": False, "evidence_semantically_verified": False,
+    }
+
+
+def classify(score: float) -> Magnitude:
+    if not 0 <= score <= 100:
+        raise ValueError("Score outside rubric")
+    if score < 35:
+        return "SMALL"
+    if score < 70:
+        return "MEDIUM"
+    return "LARGE"
