@@ -35,7 +35,7 @@ SYSTEM = (
     "profit, demand or supply. Do not assume producers and buyers have the same exposure. "
     "Use UNKNOWN role when ambiguous. Identify target-specific metric with its value, "
     "unit and comparison period; do not substitute aggregate inflation for product prices. "
-    "If the summary gives incompatible values or periods for the same metric, mark "
+    "If exact quotes give incompatible values for the same metric and period, mark "
     "CONFLICTING; if missing, mark INSUFFICIENT. Do not resolve conflicts by guessing. "
     "For each factor set support first: SUPPORTED, INSUFFICIENT or CONFLICTING. "
     "Only SUPPORTED permits a numeric level. Otherwise level must be null. "
@@ -91,7 +91,7 @@ def factor_schema() -> dict:
 
 def observed_mentions(summary: str, target: str) -> list[dict]:
     """Extract source-exact target price-change candidates, not return estimates."""
-    label = re.sub(r"\\s*관련\\s*주식\\s*$", "", target).strip()
+    label = re.sub(r"\s*관련\s*주식\s*$", "", target).strip()
     if len(label) < 2:
         return []
     found: list[dict] = []
@@ -99,7 +99,7 @@ def observed_mentions(summary: str, target: str) -> list[dict]:
         # Restrict proximity so a percentage for the next product is not assigned
         # to the named target. This is only a textual candidate, not validation.
         following = summary[match.end():match.end() + 40]
-        percent = re.search(r"([+-]?\\d+(?:\\.\\d+)?)\\s*%", following)
+        percent = re.search(r"([+-]?\d+(?:\.\d+)?)\s*%", following)
         if percent is None or percent.start() > 20:
             continue
         span_end = min(len(summary), match.end() + percent.end() + 8)
@@ -128,7 +128,7 @@ def validate_metric_quotes(
         raise ValueError("Missing metric quote")
     # For price changes, require an observation of the named product, not an
     # unrelated aggregate PPI. Other event types need not name the equity target.
-    label = re.sub(r"\\s*관련\\s*주식\\s*$", "", target).strip()
+    label = re.sub(r"\s*관련\s*주식\s*$", "", target).strip()
     if (assessment.event_type == "INFLATION" and len(label) >= 2
             and label.casefold() not in assessment.metric_quote.casefold()):
         raise ValueError("Metric quote does not name target product")
@@ -139,8 +139,8 @@ def validate_metric_quotes(
     if (assessment.event_type == "INFLATION" and len(label) >= 2
             and label.casefold() not in assessment.conflict_quote.casefold()):
         raise ValueError("Conflict quote does not name same target product")
-    first = set(re.findall(r"[+-]?\\d+(?:\\.\\d+)?\\s*%", assessment.metric_quote))
-    second = set(re.findall(r"[+-]?\\d+(?:\\.\\d+)?\\s*%", assessment.conflict_quote))
+    first = set(re.findall(r"[+-]?\d+(?:\.\d+)?\s*%", assessment.metric_quote))
+    second = set(re.findall(r"[+-]?\d+(?:\.\d+)?\s*%", assessment.conflict_quote))
     if not first or not second or first == second:
         raise ValueError("Conflict requires distinct quoted percentages")
 
