@@ -1420,7 +1420,7 @@ def exposure_paths_v2(rows: list[dict], evidence: dict[str, str]) -> list[dict]:
             r"importers|retailers|banks|lenders|borrowers|operators|utilities|sector|industry|"
             r"equities|stocks|suppliers|developers|insurers)\b|기업|업체|산업|업종|"
             r"제조사|생산자|수출사|수입사|은행|증권|보험|관련주|건설사|공급사|판매사",
-            path.target, re.I,
+            path.target, re.IGNORECASE,
         ):
             raise ValueError(f"Exposure {i}: industry must name exposed businesses")
         # Narrow structural guard only; company/index identity still requires review.
