@@ -176,7 +176,7 @@ def select_news_core(body: str) -> tuple[str, dict]:
     Keep the untouched full source in the sealed evidence; record what was omitted
     from the summarization input. Non-paginated articles are never shortened.
     """
-    pages = list(re.finditer(r"(?m)^\\[PDF PAGE \\d+\\]\\s*$", body))
+    pages = list(re.finditer(r"(?m)^\[PDF PAGE \d+\]\s*$", body))
     details = {"strategy": "FULL_SOURCE", "original_chars": len(body),
                "selected_chars": len(body), "excluded_pages": 0}
     if len(pages) < 3:
@@ -184,7 +184,7 @@ def select_news_core(body: str) -> tuple[str, dict]:
     for index, page in enumerate(pages):
         head = body[page.end():pages[index + 1].start()
                     if index + 1 < len(pages) else len(body)].lstrip()
-        if index >= 2 and re.match(r"\\[\\s*(?:통계표|부\\s*록)\\s*\\]", head):
+        if index >= 2 and re.match(r"\[\s*(?:통계표|부\s*록)\s*\]", head):
             selected = body[:page.start()].rstrip()
             details.update(strategy="ANNOUNCEMENT_BEFORE_REFERENCE",
                            selected_chars=len(selected),
@@ -199,12 +199,12 @@ def label_two_period_rows(body: str) -> str:
     Leave multi-column time series and unrecognised layouts unchanged rather
     than guessing their headings. The original document is retained separately.
     """
-    pages = re.split(r"(?=^\\[PDF PAGE \\d+\\])", body, flags=re.MULTILINE)
+    pages = re.split(r"(?=^\[PDF PAGE \d+\])", body, flags=re.MULTILINE)
     labelled: list[str] = []
     for page in pages:
         lines = page.splitlines()
         for index, header in enumerate(lines):
-            if re.sub(r"\\s+", "", header) != "전월대비전년동월대비":
+            if re.sub(r"\s+", "", header) != "전월대비전년동월대비":
                 continue
             boundary = header.index("전년동월대비") - 7
             rows: list[tuple[int, str, str]] = []
@@ -217,9 +217,9 @@ def label_two_period_rows(body: str) -> str:
                     continue
                 scanned += 1
                 left, right = row[:boundary].strip(), row[boundary:].strip()
-                figures = re.findall(r"(?<![\\w.])[+-]?\\d+(?:\\.\\d+)?", row)
-                if len(figures) == 2 and re.search(r"[+-]?\\d+(?:\\.\\d+)?,?$", left) and re.search(
-                    r"[+-]?\\d+(?:\\.\\d+)?,?$", right
+                figures = re.findall(r"(?<![\w.])[+-]?\d+(?:\.\d+)?", row)
+                if len(figures) == 2 and re.search(r"[+-]?\d+(?:\.\d+)?,?$", left) and re.search(
+                    r"[+-]?\d+(?:\.\d+)?,?$", right
                 ):
                     rows.append((position, left, right))
             if len(rows) < 4 or len(rows) * 2 < scanned:
@@ -227,8 +227,8 @@ def label_two_period_rows(body: str) -> str:
             for position, left, right in rows:
                 lines[position] = f"전월대비: {left} | 전년동월대비: {right}"
             break
-        labelled.append("\\n".join(lines))
-    return "\\n".join(labelled)
+        labelled.append("\n".join(lines))
+    return "\n".join(labelled)
 
 
 def context_passages(body: str) -> list[dict[str, str]]:

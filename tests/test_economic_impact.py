@@ -424,28 +424,28 @@ def test_summary_prompt_preserves_metric_identity_and_period() -> None:
 def test_core_selection_excludes_historical_appendix_but_not_evidence() -> None:
     from tris_market_event_intelligence.economic_impact_cli import select_news_core
 
-    source = ("[PDF PAGE 1]\\nCurrent release\\n"
-              "[PDF PAGE 2]\\nImportant monthly announcement\\n"
-              "[PDF PAGE 3]\\n[통계표]\\nHistorical series\\n"
-              "[PDF PAGE 4]\\n[부 록]\\nMethods")
+    source = ("[PDF PAGE 1]\nCurrent release\n"
+              "[PDF PAGE 2]\nImportant monthly announcement\n"
+              "[PDF PAGE 3]\n[통계표]\nHistorical series\n"
+              "[PDF PAGE 4]\n[부 록]\nMethods")
     core, selection = select_news_core(source)
     assert "Important monthly announcement" in core
     assert "Historical series" not in core
     assert selection["excluded_pages"] == 2
-    plain, metadata = select_news_core("Short report\\nHistorical information")
-    assert plain == "Short report\\nHistorical information"
+    plain, metadata = select_news_core("Short report\nHistorical information")
+    assert plain == "Short report\nHistorical information"
     assert metadata["strategy"] == "FULL_SOURCE"
 
 
 def test_comparison_table_retains_distinct_monthly_and_annual_columns() -> None:
     from tris_market_event_intelligence.economic_impact_cli import label_two_period_rows
 
-    text = ("[PDF PAGE 6]\\n주요 등락 품목\\n"
-            "                       전월대비                    전년동월대비\\n"
-            "      화학제품    에틸렌   8.2,                황산  254.3,\\n"
-            "      전자제품    기억장치   -11.8,             DRAM  418.1,\\n"
-            "      전력서비스  주택용전력 13.4,           도시가스 38.9,\\n"
-            "      식품       배추      42.9              시금치 -19.3\\n"
+    text = ("[PDF PAGE 6]\n주요 등락 품목\n"
+            "                       전월대비                    전년동월대비\n"
+            "      화학제품    에틸렌   8.2,                황산  254.3,\n"
+            "      전자제품    기억장치   -11.8,             DRAM  418.1,\n"
+            "      전력서비스  주택용전력 13.4,           도시가스 38.9,\n"
+            "      식품       배추      42.9              시금치 -19.3\n"
             "주 :기여도 순으로 나열")
     output = label_two_period_rows(text)
     assert "전월대비: 전자제품    기억장치   -11.8," in output
