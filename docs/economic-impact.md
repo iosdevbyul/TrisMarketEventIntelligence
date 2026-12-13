@@ -373,3 +373,59 @@ paired wins/ties/losses and unreviewed cases. It does not authenticate
 reviewers or claim improvement. Compare target and directional coverage
 alongside review metrics. Shared-summary failures are reported in
 comparison.json but have no reviewable A/B output.
+
+
+## Issue #337: v1 failure evidence and v2 repair
+
+Actual Mac v1: 4/4 matched inputs, baseline 4 completed / 7 targets,
+candidate 0 completed / 0 targets. All nine candidate responses ended
+normally (384–704 completion tokens); not a token-budget failure.
+Five retries/attempts were rejected for the combined target/quote check,
+one for too many distinct targets, and two for inconsistent decision
+fields. The accepted article 100 pathway batch also contained commodity
+names, keyword-only mechanisms and unsupported financing-cost channels.
+Those are actual reasoning failures, not merely formatting failures.
+Prior rejected rows were not retained, so the combined diagnostic cannot
+distinguish target vs copied quotation retrospectively.
+
+V2 uses Python-numbered evidence, a schema-enforced maximum of three
+primary exposures, typed equity targets, a narrow industry-label guard,
+placeholder and copied-fact rejection, and a separate countereffect
+decision. Python derives conditional net direction from the signed
+primary channel and the explicit resolution rather than asking for
+redundant potentially contradictory direction fields. Magnitude still
+requires evidence and explanation. These are structural guards, not
+verified causal reasoning; a model may still misclassify a commodity
+as a company, invent a mechanism or incorrectly declare dominance.
+The primary-path restriction may miss competing pathways; the second
+stage must discuss them and uncertainty. Measure missed targets and
+abstentions, not just successful JSON.
+
+Replay the exact four frozen inputs without recomputing summaries or
+baseline inference:
+
+```sh
+python -m tris_market_event_intelligence.economic_impact_cli causal-replay \
+  --db "$DATA/news.sqlite3" --previous "$DATA/economic-causal-v1" \
+  --output-dir "$DATA/economic-causal-v2" --model gemma4:e2b
+```
+
+V1 summaries themselves contain suspect factual transfers (article 63
+intermediate/final goods versus aggregate; article 100 aggregate versus
+product-level figures). Frozen-summary replay cannot fix that upstream
+problem. A separate matched source-grounded experiment bypasses AI
+summary generation, using the existing release-core/fact-packet selection
+for BOTH arms. It does not mix results with frozen-summary comparisons:
+
+```sh
+python -m tris_market_event_intelligence.economic_impact_cli causal-replay \
+  --db "$DATA/news.sqlite3" --previous "$DATA/economic-causal-v1" \
+  --output-dir "$DATA/economic-causal-source-v2" --model gemma4:e2b --source-grounded
+```
+
+Oversized or unavailable source briefs are explicitly skipped; do not
+interpret smaller cohorts as improved accuracy. Existing fact-packet
+selection can still omit or mislabel source information; review original
+source evidence independently. Both runs preserve earlier artifacts and
+use a new output directory. Neither is an independent holdout, market
+forecast, price comparison, verified causal improvement or learning.

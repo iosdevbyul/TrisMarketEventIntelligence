@@ -747,3 +747,132 @@ def test_causal_case_review_requires_matching_sealed_pair(tmp_path) -> None:
     path.write_text(json.dumps(reviews), encoding="utf-8")
     with pytest.raises(ValueError, match="mismatched source"):
         causal_review_report(tmp_path, path)
+
+
+def v2_exposure(**changes):
+    return {
+        "target": "Listed steel-consuming equipment manufacturers", "target_kind": "INDUSTRY",
+        "role": "BUYER", "evidence_id": "S1", "channel": "COST", "change": "INCREASE",
+        "mechanism": "Equipment makers pay more for purchased steel, reducing margins.",
+        "condition": "Selling prices do not immediately offset higher purchase costs.",
+        **changes,
+    }
+
+
+def v2_conclusion(**changes):
+    return {
+        "target_id": "T1", "has_impact": True, "resolution": "NO_MATERIAL_OFFSET",
+        "countereffect": "Existing inventory could delay higher input costs.",
+        "reason": "Margins decline under the stated no-pass-through condition.",
+        "magnitude": None, "magnitude_evidence_id": None, "magnitude_basis": None,
+        **changes,
+    }
+
+
+def test_v2_evidence_and_placeholder_guards():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        exposure_paths_v2,
+        numbered_brief,
+    )
+
+    evidence = numbered_brief("Steel prices increased.\nOther news.\n")
+    paths = exposure_paths_v2([v2_exposure()], evidence)
+    assert paths[0]["fact_quote"] == evidence["S1"]
+    assert paths[0]["contribution"] == "NEGATIVE"
+    with pytest.raises(ValueError, match="unknown evidence ID"):
+        exposure_paths_v2([v2_exposure(evidence_id="S99")], evidence)
+    with pytest.raises(ValueError, match="explanatory sentences"):
+        exposure_paths_v2([v2_exposure(mechanism="persistence")], evidence)
+    with pytest.raises(ValueError, match="copied fact"):
+        exposure_paths_v2([v2_exposure(mechanism="Steel prices increased.")], evidence)
+    with pytest.raises(ValueError, match="exposed businesses"):
+        exposure_paths_v2([v2_exposure(target="화학제품")], evidence)
+    with pytest.raises(ValueError, match="duplicate target"):
+        exposure_paths_v2([v2_exposure(), v2_exposure(channel="REVENUE")], evidence)
+
+
+def test_v2_derived_direction_and_materiality():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        exposure_decisions_v2,
+        exposure_paths_v2,
+    )
+
+    evidence = {"S1": "Steel prices increased."}
+    paths = exposure_paths_v2([v2_exposure()], evidence)
+    result = exposure_decisions_v2([v2_conclusion()], paths, evidence)
+    assert result[0]["assessment"]["direction"] == "NEGATIVE"
+    assert result[0]["assessment"]["magnitude"] is None
+    unresolved = exposure_decisions_v2([
+        v2_conclusion(resolution="UNRESOLVED"),
+    ], paths, evidence)
+    assert unresolved[0]["assessment"]["direction"] is None
+    assert unresolved[0]["assessment"]["has_impact"] is True
+    with pytest.raises(ValueError, match="materiality evidence"):
+        exposure_decisions_v2([v2_conclusion(magnitude="LARGE")], paths, evidence)
+    with pytest.raises(ValueError, match="immateriality"):
+        exposure_decisions_v2([v2_conclusion(resolution="IMMATERIAL")], paths, evidence)
+
+
+def test_v2_replay_reuses_sealed_baseline(tmp_path, monkeypatch):
+    from tris_market_event_intelligence import economic_impact_cli as cli
+
+    article = {
+        "articleId": 7, "bodySha256": "a" * 64, "url": "https://example.com/source",
+        "publishedAt": "2026-01-01", "title": "Steel", "body": "Steel prices increased.",
+    }
+    summary = article["body"]
+    control = {
+        "article_id": 7, "body_sha256": article["bodySha256"], "summary": summary,
+        "model": "gemma4:e2b", "assessments": [], "inference_attempts": 1,
+        "input_sha256": cli.digest(json.dumps({
+            "title": article["title"], "summary": summary,
+        }, ensure_ascii=False, sort_keys=True).encode()),
+    }
+    previous = tmp_path / "v1"
+    previous.mkdir()
+    comparison = {}
+    for arm in ("baseline", "candidate"):
+        directory = previous / arm
+        directory.mkdir()
+        cli.atomic_json(directory / "7.json", control)
+        cli.seal_causal_arm(directory)
+        comparison[f"{arm}_manifest_sha256"] = cli.digest(
+            (directory / "manifest.json").read_bytes()
+        )
+    cli.atomic_json(previous / "comparison.json", comparison)
+    monkeypatch.setattr(cli, "verified_articles", lambda *_: ([article], {}))
+    calls = []
+
+    class Adapter:
+        def chat(self, payload):
+            calls.append(payload)
+            response = ({"pathways": [v2_exposure()]} if len(calls) == 1
+                        else {"decisions": [v2_conclusion()]})
+            return {"done_reason": "stop", "message": {"content": json.dumps(response)}}
+
+    monkeypatch.setattr(cli, "LocalAIAdapter", Adapter)
+    output = tmp_path / "v2"
+    cli.causal_replay(tmp_path / "db", previous, output, "gemma4:e2b")
+    report = json.loads((output / "comparison.json").read_text())
+    assert len(calls) == 2
+    assert report["baseline_new_inference_calls"] == 0
+    assert report["summary_new_inference_calls"] == 0
+    assert report["baseline_manifest_sha256"] == comparison["baseline_manifest_sha256"]
+    assert report["pairs"][0]["candidate"]["directional"] == 1
+    assert report["economic_accuracy_verified"] is False
+    assert report["market_returns_analyzed"] is False
+    assert (output / "baseline" / "7.json").read_bytes() == (
+        previous / "baseline" / "7.json"
+    ).read_bytes()
+    props = calls[0]["format"]["properties"]["pathways"]["items"]["properties"]
+    assert props["evidence_id"]["enum"] == ["S1"]
+    assert calls[0]["format"]["properties"]["pathways"]["maxItems"] == 3
+
+
+def test_v2_original_release_brief_refuses_oversized_input(monkeypatch):
+    from tris_market_event_intelligence import economic_impact_cli as cli
+
+    monkeypatch.setattr(cli, "select_news_core", lambda body: (body, {}))
+    monkeypatch.setattr(cli, "extract_release_fact_packet", lambda body: (body, True))
+    with pytest.raises(ValueError, match="too large"):
+        cli.original_release_brief("x" * 6001)

@@ -175,3 +175,66 @@ class CausalCaseReview(BaseModel):
         if not self.reviewer.strip():
             raise ValueError("Independent reviewer required")
         return self
+
+
+def explanatory_text(value: str) -> bool:
+    """Reject obvious placeholders; not a semantic correctness classifier."""
+    value = value.strip()
+    return 16 <= len(value) <= 500 and len(set(value.casefold())) >= 8
+
+
+class CausalExposureV2(BaseModel):
+    """A specific business exposure and its primary conditional contribution."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    target: str
+    target_kind: Literal["COMPANY", "INDUSTRY", "INDEX", "ETF"]
+    role: Literal["SELLER", "BUYER", "BORROWER", "LENDER", "INVESTOR", "OTHER"]
+    evidence_id: str
+    channel: Literal["REVENUE", "COST", "DEMAND", "FINANCING_COST", "DISCOUNT_RATE", "PROFIT"]
+    change: Literal["INCREASE", "DECREASE", "UNCHANGED", "UNKNOWN"]
+    mechanism: str
+    condition: str
+
+    @model_validator(mode="after")
+    def check_explanation(self) -> Self:
+        if not self.target.strip() or len(self.target) > 180:
+            raise ValueError("Invalid equity target")
+        if not explanatory_text(self.mechanism) or not explanatory_text(self.condition):
+            raise ValueError("Pathway needs explanatory sentences, not keywords")
+        if self.mechanism.strip().casefold() == self.condition.strip().casefold():
+            raise ValueError("Mechanism duplicates condition")
+        return self
+
+    def contribution(self) -> str | None:
+        if self.change == "UNKNOWN":
+            return None
+        if self.change == "UNCHANGED":
+            return "NEUTRAL"
+        adverse = self.channel in {"COST", "FINANCING_COST", "DISCOUNT_RATE"}
+        return "POSITIVE" if (self.change == "INCREASE") != adverse else "NEGATIVE"
+
+
+class CausalConclusionV2(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    target_id: str
+    has_impact: bool | None
+    countereffect: str
+    resolution: Literal["NO_MATERIAL_OFFSET", "UNRESOLVED", "IMMATERIAL"]
+    reason: str
+    magnitude: Literal["SMALL", "MEDIUM", "LARGE"] | None
+    magnitude_evidence_id: str | None
+    magnitude_basis: str | None
+
+    @model_validator(mode="after")
+    def check_explanation(self) -> Self:
+        if not explanatory_text(self.countereffect) or not explanatory_text(self.reason):
+            raise ValueError("Decision needs explanatory sentences")
+        if self.magnitude is not None:
+            if (self.has_impact is not True or self.resolution != "NO_MATERIAL_OFFSET"
+                    or not self.magnitude_evidence_id
+                    or not explanatory_text(self.magnitude_basis or "")):
+                raise ValueError("Magnitude requires resolved impact and materiality evidence")
+        elif self.magnitude_evidence_id is not None or self.magnitude_basis is not None:
+            raise ValueError("Unknown magnitude has no materiality claim")
+        return self
