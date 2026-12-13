@@ -343,3 +343,33 @@ capacity ceiling. A separately approved model/digest and matched experiment
 would be needed to isolate that variable. Market forecasts, precommitted
 horizons and actual market returns remain a distinct subsequent validation
 using the existing pipeline, never input to these economic assessments.
+
+### Independent case review
+
+After committing source-only reference labels, open blind-pairs.json. Its
+A/B order is assigned from the paired input hash, not the quality of
+either answer. This reduces method-label bias but cannot guarantee full
+blinding (a reviewer might recognize writing style). Prepare a separate
+case-reviews.json array, one object per reviewed article, with article_id,
+body_sha256, input_sha256, reviewer and a/b objects. Each a/b object has
+factual_errors (array of concrete descriptions), target_quality,
+mechanism_quality, direction_quality, magnitude_quality and rationale.
+Grades are CORRECT, PARTIAL, INCORRECT or UNASSESSABLE. Missing expected
+targets, false targets, unsupported directional conclusions and avoidable
+abstentions should not be scored correct. Failed model responses should
+be graded as misses for source-supported expected judgments, not omitted.
+Use UNASSESSABLE only when an independent economic judgment truly cannot
+be made. The source-only reference evaluation remains separate.
+
+```sh
+python -m tris_market_event_intelligence.economic_impact_cli causal-review \
+  --output-dir "$DATA/economic-causal-v1" \
+  --reviews "$DATA/economic-causal-v1/case-reviews.json"
+```
+
+The report checks both sealed manifests and per-case identities, reveals
+the method mapping, reports grade distributions, factual error counts,
+paired wins/ties/losses and unreviewed cases. It does not authenticate
+reviewers or claim improvement. Compare target and directional coverage
+alongside review metrics. Shared-summary failures are reported in
+comparison.json but have no reviewable A/B output.

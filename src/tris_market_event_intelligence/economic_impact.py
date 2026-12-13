@@ -119,6 +119,7 @@ class CausalDecision(BaseModel):
     target_id: str
     counter_status: Literal["NOT_IDENTIFIED", "UNRESOLVED", "OUTWEIGHED", "BALANCED"]
     counter_effect: str
+    has_impact: bool | None
     direction: Literal["POSITIVE", "NEGATIVE", "NEUTRAL"] | None
     net_reason: str
     dominance_quote: str | None
@@ -134,7 +135,43 @@ class CausalDecision(BaseModel):
         for optional in (self.dominance_quote, self.magnitude_quote, self.magnitude_basis):
             if optional is not None and (not optional.strip() or len(optional) > 500):
                 raise ValueError("Invalid optional decision field")
+        if self.has_impact is not True and self.direction is not None:
+            raise ValueError("Known direction requires economic relevance")
         if self.magnitude is not None and self.direction is None:
             raise ValueError("Unsupported magnitude on unknown net direction")
         return self
 
+
+
+class CausalReviewArm(BaseModel):
+    """Independent case-level judgments, not model-generated ground truth."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    factual_errors: list[str]
+    target_quality: Literal["CORRECT", "PARTIAL", "INCORRECT", "UNASSESSABLE"]
+    mechanism_quality: Literal["CORRECT", "PARTIAL", "INCORRECT", "UNASSESSABLE"]
+    direction_quality: Literal["CORRECT", "PARTIAL", "INCORRECT", "UNASSESSABLE"]
+    magnitude_quality: Literal["CORRECT", "PARTIAL", "INCORRECT", "UNASSESSABLE"]
+    rationale: str
+
+    @model_validator(mode="after")
+    def check_review(self) -> Self:
+        if not self.rationale.strip() or any(not e.strip() for e in self.factual_errors):
+            raise ValueError("Review needs rationale and nonempty error descriptions")
+        return self
+
+
+class CausalCaseReview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    article_id: int
+    body_sha256: str
+    input_sha256: str
+    reviewer: str
+    a: CausalReviewArm
+    b: CausalReviewArm
+
+    @model_validator(mode="after")
+    def check_reviewer(self) -> Self:
+        if not self.reviewer.strip():
+            raise ValueError("Independent reviewer required")
+        return self

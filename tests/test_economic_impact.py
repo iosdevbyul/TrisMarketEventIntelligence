@@ -554,8 +554,8 @@ def example_causal_path(**changes) -> dict:
 def example_causal_decision(**changes) -> dict:
     return {
         "target_id": "T1", "counter_status": "NOT_IDENTIFIED",
-        "counter_effect": "Pass-through may mitigate the increase",
-        "direction": "NEGATIVE", "net_reason": "Higher input costs pressure margins",
+        "counter_effect": "No material offset identified under the stated assumption",
+        "has_impact": True, "direction": "NEGATIVE", "net_reason": "Higher input costs pressure margins",
         "dominance_quote": None, "magnitude": None, "magnitude_quote": None,
         "magnitude_basis": None, **changes,
     }
@@ -599,7 +599,7 @@ def test_causal_conflicting_contributions_are_not_silently_dropped() -> None:
         direction=None, counter_status="UNRESOLVED",
     )], paths, summary)
     assert result[0]["assessment"]["direction"] is None
-    assert result[0]["assessment"]["has_impact"] is None
+    assert result[0]["assessment"]["has_impact"] is True
     assert result[0]["path_ids"] == ["P1", "P2"]
 
 
@@ -683,3 +683,67 @@ def test_causal_empty_output_is_not_economic_accuracy() -> None:
     assert result["economic_accuracy_verified"] is False
     assert "error" not in result
 
+
+
+def test_causal_relevance_and_direction_remain_separate() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import causal_decisions, causal_paths
+
+    summary = "Steel prices increased"
+    paths = causal_paths([example_causal_path()], summary)
+    with pytest.raises(ValueError, match="No impact"):
+        causal_decisions([example_causal_decision(
+            has_impact=False, direction=None,
+        )], paths, summary)
+    result = causal_decisions([example_causal_decision(
+        has_impact=True, direction=None, counter_status="UNRESOLVED",
+    )], paths, summary)
+    assert result[0]["assessment"]["has_impact"] is True
+    assert result[0]["assessment"]["direction"] is None
+
+
+def test_causal_case_review_requires_matching_sealed_pair(tmp_path) -> None:
+    from tris_market_event_intelligence.economic_impact_cli import (
+        atomic_json,
+        causal_review_packets,
+        causal_review_report,
+        digest,
+        seal_causal_arm,
+    )
+
+    source = {
+        "article_id": 1, "body_sha256": "a" * 64, "input_sha256": "b" * 64,
+        "summary": "Steel prices increased", "model": "gemma4:e2b", "assessments": [],
+    }
+    comparison = {}
+    for arm in ("baseline", "candidate"):
+        directory = tmp_path / arm
+        directory.mkdir()
+        atomic_json(directory / "1.json", source)
+        seal_causal_arm(directory)
+        comparison[f"{arm}_manifest_sha256"] = digest(
+            (directory / "manifest.json").read_bytes()
+        )
+    atomic_json(tmp_path / "comparison.json", comparison)
+    packets, keys = causal_review_packets(tmp_path)
+    assert len(packets) == 1
+    assert keys == {1: "candidate"}
+    judgment = {
+        "factual_errors": [], "target_quality": "CORRECT", "mechanism_quality": "CORRECT",
+        "direction_quality": "UNASSESSABLE", "magnitude_quality": "UNASSESSABLE",
+        "rationale": "Fixture review",
+    }
+    reviews = [{
+        "article_id": 1, "body_sha256": "a" * 64, "input_sha256": "b" * 64,
+        "reviewer": "Fixture reviewer", "a": judgment,
+        "b": {**judgment, "mechanism_quality": "INCORRECT"},
+    }]
+    path = tmp_path / "reviews.json"
+    path.write_text(json.dumps(reviews), encoding="utf-8")
+    report = causal_review_report(tmp_path, path)
+    assert report["paired"]["mechanism_quality"]["candidate_better"] == 1
+    assert report["paired"]["direction_quality"]["unassessable"] == 1
+    assert report["economic_accuracy_verified"] is False
+    reviews[0]["input_sha256"] = "c" * 64
+    path.write_text(json.dumps(reviews), encoding="utf-8")
+    with pytest.raises(ValueError, match="mismatched source"):
+        causal_review_report(tmp_path, path)
