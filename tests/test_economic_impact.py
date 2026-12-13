@@ -394,3 +394,28 @@ def test_summary_checkpoint_resume(tmp_path) -> None:
     assert len(result["summary_attempts"]) == 1
     with pytest.raises(ValueError, match="Checkpoint identity mismatch"):
         event_analysis(adapter, "different-model", article, passages, checkpoint=checkpoint)
+
+
+def test_economic_reasoning_prompt_preserves_roles_and_channels() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import SYSTEM
+
+    assert "distinguish them" in SYSTEM
+    assert "revenue, cost, demand" in SYSTEM
+    assert "not merely repeat a figure" in SYSTEM
+    assert "not the raw percentage" in SYSTEM
+
+
+def test_summary_prompt_preserves_metric_identity_and_period() -> None:
+    from unittest.mock import Mock
+
+    from tris_market_event_intelligence.economic_impact_cli import summarize_news
+
+    adapter = Mock()
+    adapter.chat.return_value = {
+        "done_reason": "stop", "message": {"content": "Summary"},
+    }
+    summarize_news(adapter, "gemma4:e2b", {"title": "Price report"}, "Table")
+    prompt = adapter.chat.call_args.args[0]["messages"][0]["content"]
+    assert "month-on-month from year-on-year" in prompt
+    assert "index levels from changes" in prompt
+    assert "column headers" in prompt
