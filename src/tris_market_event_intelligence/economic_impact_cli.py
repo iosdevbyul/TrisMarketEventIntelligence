@@ -29,6 +29,11 @@ SYSTEM = (
     "Consider opposing channels; use null direction when net direction is unclear. "
     "A mechanism must explain the economic consequence, not merely repeat a figure. "
     "A quoted historical price increase does not establish a new monthly shock. "
+    "Distinguish product selling prices (seller revenue potential) from input "
+    "costs (buyer margin pressure). An energy producer is not automatically "
+    "hurt by rising energy sale prices; a food producer is not automatically "
+    "hurt by rising food selling prices. A broad producer sector with mixed "
+    "exposures must not be assigned one confident direction. "
     "Equity targets are exposed producers, customers, or sectors, not the name "
     "of a commodity or an index alone. If the comparison period or earnings "
     "exposure is unknown, do not assert a confident net direction or magnitude. "
@@ -251,6 +256,75 @@ def label_two_period_rows(body: str) -> str:
     return "\n".join(labelled)
 
 
+def extract_release_fact_packet(body: str) -> tuple[str, bool]:
+    """Build a concise source-grounded reading view for paginated releases.
+
+    Preserve explicitly explained headline and sector changes. Never interpret
+    numeric time-series cells as percentages. A two-period notable-items table
+    is included only when the headers and both values can be distinguished.
+    The original source remains unchanged in the record's evidence.
+    """
+    markers = list(re.finditer(r"(?m)^\[PDF PAGE (\d+)\]\s*$", body))
+    if len(markers) < 3:
+        return body, False
+    sections: list[str] = []
+    for i, marker in enumerate(markers):
+        page = body[marker.end():markers[i + 1].start()
+                    if i + 1 < len(markers) else len(body)]
+        page_id = marker.group(1)
+        if ("주요" in page and "등락" in page and "품목" in page
+                and "전월대비" in page and "전년동월대비" in page):
+            rows: list[str] = []
+            for line in page.splitlines():
+                figures = list(re.finditer(r"(?<![\w.])[+-]?\d+\.\d+", line))
+                if len(figures) != 2:
+                    continue
+                first, second = figures
+                between = line[first.end():second.start()]
+                column = re.search(r"\s{3,}(\S.*?)\s*$", between)
+                if column is None:
+                    continue
+                annual_name = column.group(1).strip()
+                if re.search(r"[가-힣A-Za-z]", annual_name) is None:
+                    continue
+                monthly_name = line[:first.start()].strip()
+                if re.search(r"[가-힣A-Za-z]", monthly_name) is None:
+                    continue
+                rows.append(
+                    f"전월대비 {monthly_name} {first.group()}%; "
+                    f"전년동월대비 {annual_name} {second.group()}%"
+                )
+            if rows:
+                sections.append(
+                    f"[PDF PAGE {page_id}] 주요 품목 등락률 "
+                    "(전월대비와 전년동월대비는 별개의 품목 열)\n"
+                    + "\n".join(rows)
+                )
+            continue
+        if re.search(r"(?m)^\s*[▣□ㅇ―]", page) is None:
+            continue
+        lines = page.splitlines()
+        end = len(lines)
+        for j, line in enumerate(lines):
+            compact = re.sub(r"\s+", "", line)
+            if j and (
+                re.search(
+                    r"(?:생산자물가지수|국내공급물가지수|총산출물가지수|"
+                    r"특수분류지수)등락률$", compact
+                )
+                or re.match(r"^\d+(?:-\d+)?\..*등락률$", compact)
+            ):
+                end = j
+                break
+        excerpt = "\n".join(line.rstrip() for line in lines[:end]).strip()
+        if excerpt:
+            sections.append(f"[PDF PAGE {page_id}]\n{excerpt}")
+    packet = "\n\n".join(sections)
+    if len(sections) < 2 or len(packet) < 200:
+        return body, False
+    return packet, True
+
+
 def context_passages(body: str) -> list[dict[str, str]]:
     """Preserve every source character in bounded, contiguous passages."""
     passages: list[dict[str, str]] = []
@@ -305,6 +379,10 @@ def summarize_news(
                     "Read table values under their own column headers; if headers are "
                     "missing or ambiguous, omit the ambiguous figure. Never infer a "
                     "comparison period from a neighboring row or another index. "
+                    "The source text may distinguish a MONTHLY product change "
+                    "from a DIFFERENT product's YEAR-ON-YEAR change in the same row. "
+                    "Do not transfer a value between products or periods. "
+                    "Keep index weights, index levels and percentage changes distinct. "
                     "Do not report chart axis tick marks as observed changes. "
                     "Do not label a year-on-year item as month-on-month. "
                     "Preserve sector and product distinctions. Omit boilerplate, repeated headings "
@@ -364,12 +442,20 @@ def event_analysis(
     # Summarize the current announcement, not archival history and appendices.
     full_text = "".join(passage["text"] for passage in passages)
     focus, selection = select_news_core(full_text)
-    focus = omit_chart_axis_text(focus)
-    selection["chart_axis_chars_removed"] = (
-        selection["selected_chars"] - len(focus)
-    )
+    packet, fact_view = extract_release_fact_packet(focus)
+    if fact_view:
+        focus = packet
+        selection["strategy"] += "_FACT_PACKET"
+        selection["fact_packet"] = True
+        selection["chart_axis_chars_removed"] = 0
+    else:
+        focus = omit_chart_axis_text(focus)
+        selection["chart_axis_chars_removed"] = (
+            selection["selected_chars"] - len(focus)
+        )
+        focus = label_two_period_rows(focus)
+        selection["fact_packet"] = False
     selection["selected_chars"] = len(focus)
-    focus = label_two_period_rows(focus)
     summary_passages = context_passages(focus)
     # Bound UTF-8 input size conservatively for the local context window.
     groups: list[str] = []
@@ -393,6 +479,7 @@ def event_analysis(
         "summaries": summaries, "assessments": [], "provenance": receipts,
         "diagnostics": diagnostics, "summary_attempts": recovery,
         "summary_source_selection": selection,
+        "summary_source_excerpt": focus,
     }
     pin = digest(json.dumps({
         "article": article["articleId"], "body": article["bodySha256"],
