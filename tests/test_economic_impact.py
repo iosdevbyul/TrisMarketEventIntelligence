@@ -540,3 +540,146 @@ def test_fact_packet_does_not_change_plain_article() -> None:
     packet, selected = extract_release_fact_packet(article)
     assert not selected
     assert packet == article
+
+def example_causal_path(**changes) -> dict:
+    return {
+        "target": "Listed equipment manufacturers", "role": "BUYER",
+        "fact_quote": "Steel prices increased", "exposure": "Purchases steel",
+        "channel": "COST", "change": "INCREASE",
+        "transmission": "Higher purchased steel costs compress margins",
+        "assumption": "No immediate pass-through", **changes,
+    }
+
+
+def example_causal_decision(**changes) -> dict:
+    return {
+        "target_id": "T1", "counter_status": "NOT_IDENTIFIED",
+        "counter_effect": "Pass-through may mitigate the increase",
+        "direction": "NEGATIVE", "net_reason": "Higher input costs pressure margins",
+        "dominance_quote": None, "magnitude": None, "magnitude_quote": None,
+        "magnitude_basis": None, **changes,
+    }
+
+
+def test_causal_seller_buyer_and_discount_rate() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import causal_paths
+
+    rows = [
+        example_causal_path(),
+        example_causal_path(target="Listed steel mills", role="SELLER",
+                            channel="REVENUE", exposure="Sells steel"),
+        example_causal_path(target="Listed growth equities", role="INVESTOR",
+                            channel="DISCOUNT_RATE"),
+    ]
+    paths = causal_paths(rows, "Steel prices increased")
+    assert [p["contribution"] for p in paths] == ["NEGATIVE", "POSITIVE", "NEGATIVE"]
+    assert [p["target_id"] for p in paths] == ["T1", "T2", "T3"]
+
+
+def test_causal_quote_and_repetition_are_rejected() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import causal_paths
+
+    with pytest.raises(ValueError, match="fact quote"):
+        causal_paths([example_causal_path(fact_quote="Steel prices fell")],
+                     "Steel prices increased")
+    with pytest.raises(ValueError, match="Fact repetition"):
+        causal_paths([example_causal_path(transmission="Steel prices increased")],
+                     "Steel prices increased")
+
+
+def test_causal_conflicting_contributions_are_not_silently_dropped() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import causal_decisions, causal_paths
+
+    summary = "Steel prices increased"
+    paths = causal_paths([example_causal_path(),
+                          example_causal_path(channel="REVENUE")], summary)
+    with pytest.raises(ValueError, match="Mixed contributions"):
+        causal_decisions([example_causal_decision()], paths, summary)
+    result = causal_decisions([example_causal_decision(
+        direction=None, counter_status="UNRESOLVED",
+    )], paths, summary)
+    assert result[0]["assessment"]["direction"] is None
+    assert result[0]["assessment"]["has_impact"] is None
+    assert result[0]["path_ids"] == ["P1", "P2"]
+
+
+def test_causal_sign_magnitude_and_target_guards() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import causal_decisions, causal_paths
+
+    summary = "Steel prices increased"
+    paths = causal_paths([example_causal_path()], summary)
+    with pytest.raises(ValueError, match="contradicts"):
+        causal_decisions([example_causal_decision(direction="POSITIVE")], paths, summary)
+    with pytest.raises(ValueError, match="Magnitude requires"):
+        causal_decisions([example_causal_decision(magnitude="LARGE")], paths, summary)
+    with pytest.raises(ValueError, match="Missing decision"):
+        causal_decisions([], paths, summary)
+    with pytest.raises(ValueError, match="Unknown or duplicate"):
+        causal_decisions([example_causal_decision(target_id="T9")], paths, summary)
+    result = causal_decisions([example_causal_decision()], paths, summary)
+    assert result[0]["assessment"]["direction"] == "NEGATIVE"
+    assert result[0]["assessment"]["magnitude"] is None
+
+
+def test_causal_inference_is_staged_and_excludes_extra_fields() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import causal_analysis
+
+    class Adapter:
+        def __init__(self):
+            self.requests = []
+
+        def chat(self, payload):
+            self.requests.append(payload)
+            response = ({"pathways": [example_causal_path()]} if len(self.requests) == 1
+                        else {"decisions": [example_causal_decision()]})
+            return {"done_reason": "stop", "message": {"content": json.dumps(response)}}
+
+    adapter = Adapter()
+    result = causal_analysis(adapter, "gemma4:e2b", {
+        "articleId": 1, "bodySha256": "a" * 64, "url": "https://example.com/source",
+        "publishedAt": "2026-01-01", "title": "Steel",
+        "future_return": "secret", "reference": "secret",
+    }, "Steel prices increased")
+    assert result["inference_attempts"] == 2
+    assert result["assessments"][0]["direction"] == "NEGATIVE"
+    assert result["economic_accuracy_verified"] is False
+    assert result["market_returns_analyzed"] is False
+    assert len(adapter.requests) == 2
+    first = json.loads(adapter.requests[0]["messages"][1]["content"])
+    second = json.loads(adapter.requests[1]["messages"][1]["content"])
+    assert set(first) == {"title", "summary"}
+    assert set(second) == {"title", "summary", "pathways"}
+    assert "secret" not in json.dumps(adapter.requests)
+
+
+def test_causal_infrastructure_failure_is_not_retried() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import causal_analysis
+    from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
+
+    class Adapter:
+        def chat(self, payload):
+            raise LocalInferenceFailure("LOCAL_AI_QUEUE_FULL", uncertain=False)
+
+    with pytest.raises(LocalInferenceFailure):
+        causal_analysis(Adapter(), "gemma4:e2b", {
+            "articleId": 1, "bodySha256": "a" * 64, "url": "https://example.com/source",
+            "publishedAt": "2026-01-01", "title": "Steel",
+        }, "Steel prices increased")
+
+
+def test_causal_empty_output_is_not_economic_accuracy() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import causal_analysis
+
+    class Adapter:
+        def chat(self, payload):
+            return {"done_reason": "stop", "message": {"content": '{"pathways": []}'}}
+
+    result = causal_analysis(Adapter(), "gemma4:e2b", {
+        "articleId": 1, "bodySha256": "a" * 64, "url": "https://example.com/source",
+        "publishedAt": "2026-01-01", "title": "Steel",
+    }, "Steel prices increased")
+    assert result["assessments"] == []
+    assert result["inference_attempts"] == 1
+    assert result["economic_accuracy_verified"] is False
+    assert "error" not in result
+
