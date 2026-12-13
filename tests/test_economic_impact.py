@@ -495,3 +495,48 @@ def test_chart_axes_do_not_become_reported_percentage_facts() -> None:
     assert "전월대비 0.2% 상승" in selected
     assert "3 (%) 10 (%)" not in selected
     assert "6 (%) 18 (%)" not in selected
+
+
+def test_fact_packet_keeps_release_figures_without_table_weights() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import (
+        extract_release_fact_packet,
+    )
+
+    report = (
+        "[PDF PAGE 1]\nNotice\n"
+        "[PDF PAGE 2]\n▣ 생산자물가지수는 전월대비 0.2% 상승, 전년동월대비 7.7% 상승\n"
+        "1. 생산자물가지수 등락률\n3 (%) 10 (%)\n"
+        "[PDF PAGE 3]\n2. 국내공급물가지수 등락률\n6 (%) 18 (%)\n"
+        "[PDF PAGE 4]\n□ 2026년 생산자물가지수는 전월대비 0.2% 상승\n"
+        "ㅇ 공산품 : 화학제품(1.0%) 상승\n"
+        "                    생산자물가지수 등락률\n"
+        "                    가중치    2026년\n"
+        "식료품 68.1 0.4 0.7 2.1 1.1 2.9 0.8 1.2 2.6\n"
+        "[PDF PAGE 5]\n□ 특수분류별로는\nㅇ 에너지는 전월대비 1.3% 상승\n"
+        "                    특수분류지수 등락률\n"
+        "에너지 78.3 0.0 -3.6 1.0 1.3 13.4 9.7 11.2 11.4\n"
+        "[PDF PAGE 6]\n주요 등락 품목\n"
+        "              전월대비                    전년동월대비\n"
+        "  화학제품 에틸렌 8.2,                 황산 254.3,\n"
+        "  컴퓨터·전자 기억장치 -11.8,         DRAM 418.1,\n"
+    )
+    packet, selected = extract_release_fact_packet(report)
+    assert selected
+    assert "전월대비 0.2% 상승" in packet
+    assert "에너지는 전월대비 1.3% 상승" in packet
+    assert "전년동월대비 DRAM 418.1%" in packet
+    assert "전년동월대비 황산 254.3%" in packet
+    assert "식료품 68.1" not in packet
+    assert "에너지 78.3" not in packet
+    assert "3 (%) 10 (%)" not in packet
+
+
+def test_fact_packet_does_not_change_plain_article() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import (
+        extract_release_fact_packet,
+    )
+
+    article = "The central bank raised rates by 25 basis points."
+    packet, selected = extract_release_fact_packet(article)
+    assert not selected
+    assert packet == article
