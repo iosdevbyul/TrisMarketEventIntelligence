@@ -11,7 +11,12 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tris_market_event_intelligence.economic_impact import (
-    Assessment, CausalCaseReview, CausalDecision, CausalPath, Reference, score,
+    Assessment,
+    CausalCaseReview,
+    CausalDecision,
+    CausalPath,
+    Reference,
+    score,
 )
 from tris_market_event_intelligence.gemma_original_article_batch_cli import (
     evidence_passages,
