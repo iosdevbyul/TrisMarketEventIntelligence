@@ -224,7 +224,6 @@ def label_two_period_rows(body: str) -> str:
         for index, header in enumerate(lines):
             if re.sub(r"\s+", "", header) != "전월대비전년동월대비":
                 continue
-            boundary = header.index("전년동월대비") - 7
             rows: list[tuple[int, str, str]] = []
             scanned = 0
             for position in range(index + 1, len(lines)):
@@ -234,12 +233,15 @@ def label_two_period_rows(body: str) -> str:
                 if not row.strip():
                     continue
                 scanned += 1
-                left, right = row[:boundary].strip(), row[boundary:].strip()
                 figures = re.findall(r"(?<![\w.])[+-]?\d+(?:\.\d+)?", row)
-                if len(figures) == 2 and re.search(r"[+-]?\d+(?:\.\d+)?,?$", left) and re.search(
-                    r"[+-]?\d+(?:\.\d+)?,?$", right
-                ):
-                    rows.append((position, left, right))
+                separator = re.search(
+                    r"([+-]?\d+(?:\.\d+)?,?)\s{3,}(?=\S)", row,
+                )
+                if len(figures) == 2 and separator is not None:
+                    left = row[:separator.end(1)].strip()
+                    right = row[separator.end():].strip()
+                    if re.search(r"[+-]?\d+(?:\.\d+)?,?$", right):
+                        rows.append((position, left, right))
             if len(rows) < 4 or len(rows) * 2 < scanned:
                 continue
             for position, left, right in rows:
