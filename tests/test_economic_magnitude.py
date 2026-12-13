@@ -215,3 +215,40 @@ def test_assess_all_unsupported_levels_abstains() -> None:
     assert result["magnitude"] is None
     assert result["score_bounds"] == [0, 100]
     assert len(result["attempts"][0]["normalizations"]) == 5
+
+
+@pytest.mark.parametrize("second_quote", [None, "DRAM 2% again"])
+def test_unproven_conflict_preserves_other_factors(second_quote: str | None) -> None:
+    data = sample(2).model_dump()
+    data.update(
+        event_type="INFLATION", metric_status="CONFLICTING",
+        metric_quote="DRAM 2%", conflict_quote=second_quote,
+    )
+    raw = json.dumps(data)
+    adapter = Mock()
+    adapter.chat.return_value = {"done_reason": "stop", "message": {"content": raw}}
+    result = assess(adapter, "gemma4:e2b", {"summary": "DRAM 2% and DRAM 2% again"},
+                    {"target": "DRAM 관련 주식", "magnitude": "MEDIUM"})
+    assert adapter.chat.call_count == 1
+    assert result["factors"]["metric_status"] == "INSUFFICIENT"
+    assert result["contributions"]["scale"] is None
+    assert result["contributions"]["exposure"] == 12.5
+    assert result["attempts"][0]["response"] == raw
+    assert len(result["attempts"][0]["metric_normalizations"]) == 1
+
+
+def test_distinct_conflict_quotes_are_retained() -> None:
+    data = sample(2).model_dump()
+    data.update(
+        event_type="INFLATION", metric_status="CONFLICTING",
+        metric_quote="DRAM 2%", conflict_quote="DRAM 3%",
+    )
+    adapter = Mock()
+    adapter.chat.return_value = {
+        "done_reason": "stop", "message": {"content": json.dumps(data)},
+    }
+    result = assess(adapter, "gemma4:e2b", {"summary": "DRAM 2% and DRAM 3%"},
+                    {"target": "DRAM 관련 주식", "magnitude": "MEDIUM"})
+    assert result["factors"]["metric_status"] == "CONFLICTING"
+    assert result["contributions"]["scale"] is None
+    assert result["attempts"][0]["metric_normalizations"] == []
