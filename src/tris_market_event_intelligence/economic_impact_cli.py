@@ -193,6 +193,24 @@ def select_news_core(body: str) -> tuple[str, dict]:
     return body, details
 
 
+def omit_chart_axis_text(body: str) -> str:
+    """Do not summarize plotted axis ticks as observed economic measurements."""
+    pages = re.split(r"(?=^\[PDF PAGE \d+\])", body, flags=re.MULTILINE)
+    cleaned: list[str] = []
+    for page in pages:
+        if "전월대비(좌축)" in page and "전년동월대비(우축)" in page:
+            chart = re.search(
+                r"(?m)^\s*\d+(?:-\d+)?\.\s*[^\n]*등락률\s*$", page,
+            )
+            if chart is not None:
+                prior = page[:chart.start()]
+                # Preserve the release narrative above a chart, if present.
+                page = prior if re.search(r"[▣□]", prior) else ""
+        if page.strip():
+            cleaned.append(page)
+    return "\n".join(cleaned)
+
+
 def label_two_period_rows(body: str) -> str:
     """Annotate the two comparison columns of a text-extracted percentage table.
 
@@ -344,6 +362,11 @@ def event_analysis(
     # Summarize the current announcement, not archival history and appendices.
     full_text = "".join(passage["text"] for passage in passages)
     focus, selection = select_news_core(full_text)
+    focus = omit_chart_axis_text(focus)
+    selection["chart_axis_chars_removed"] = (
+        selection["selected_chars"] - len(focus)
+    )
+    selection["selected_chars"] = len(focus)
     focus = label_two_period_rows(focus)
     summary_passages = context_passages(focus)
     # Bound UTF-8 input size conservatively for the local context window.

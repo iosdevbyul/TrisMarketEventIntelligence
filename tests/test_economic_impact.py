@@ -479,3 +479,19 @@ def test_event_summary_consolidates_multiple_groups(tmp_path) -> None:
     assert any("one concise event brief" in call.args[0]["messages"][0]["content"]
                for call in adapter.chat.call_args_list)
     assert result["summary_source_selection"]["strategy"] == "FULL_SOURCE"
+
+
+def test_chart_axes_do_not_become_reported_percentage_facts() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import omit_chart_axis_text
+
+    source = ("[PDF PAGE 2]\n▣ 지수는 전월대비 0.2% 상승\n"
+              "1. 생산자물가지수 등락률\n"
+              "전월대비(좌축) 전년동월대비(우축)\n"
+              "3 (%) 10 (%)\n"
+              "[PDF PAGE 3]\n2. 국내공급물가지수 등락률\n"
+              "전월대비(좌축) 전년동월대비(우축)\n"
+              "6 (%) 18 (%)")
+    selected = omit_chart_axis_text(source)
+    assert "전월대비 0.2% 상승" in selected
+    assert "3 (%) 10 (%)" not in selected
+    assert "6 (%) 18 (%)" not in selected
