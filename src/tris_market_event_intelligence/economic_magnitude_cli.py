@@ -167,6 +167,31 @@ def normalize_factor_levels(payload: dict) -> list[dict]:
     return changes
 
 
+def normalize_unproven_conflict(payload: dict, summary: str, target: str) -> list[dict]:
+    """Downgrade only an unproven conflict; retain the original response in the audit."""
+    if payload.get("metric_status") != "CONFLICTING":
+        return []
+    # Validate the remaining structure before considering a metric-only repair.
+    candidate = {
+        **payload, "metric_status": "INSUFFICIENT",
+        "metric_quote": None, "conflict_quote": None,
+    }
+    FactorAssessment.model_validate(candidate)
+    try:
+        assessment = FactorAssessment.model_validate(payload)
+        validate_metric_quotes(assessment, summary, target)
+    except ValueError as exc:
+        change = {
+            "field": "metric_status", "original_status": "CONFLICTING",
+            "normalized_status": "INSUFFICIENT", "reason": str(exc)[:300],
+            "original_metric_quote": payload.get("metric_quote"),
+            "original_conflict_quote": payload.get("conflict_quote"),
+        }
+        payload.update(metric_status="INSUFFICIENT", metric_quote=None, conflict_quote=None)
+        return [change]
+    return []
+
+
 def assess(adapter: LocalAIAdapter, model: str, record: dict, target: dict) -> dict:
     summary = record["summary"]
     evidence = {"SUMMARY": summary}
@@ -201,6 +226,9 @@ def assess(adapter: LocalAIAdapter, model: str, record: dict, target: dict) -> d
             if not isinstance(payload, dict):
                 raise TypeError("Expected factor assessment object")
             attempt["normalizations"] = normalize_factor_levels(payload)
+            attempt["metric_normalizations"] = normalize_unproven_conflict(
+                payload, summary, target["target"],
+            )
             factors = FactorAssessment.model_validate(payload)
             validate_metric_quotes(factors, summary, target["target"])
             result = calculate(factors, evidence)
@@ -235,7 +263,7 @@ def run(analysis: Path, output: Path, model: str) -> dict:
             if target["has_impact"] is not True:
                 continue
             with capture_inference(
-                "economic-magnitude-v5",
+                "economic-magnitude-v6",
                 [record["article_id"], record["body_sha256"], index, model],
             ) as provenance:
                 result = assess(adapter, model, record, target)
@@ -254,6 +282,10 @@ def run(analysis: Path, output: Path, model: str) -> dict:
         "scored": sum(row.get("magnitude") is not None for row in rows),
         "normalized_factors": sum(
             len(row["attempts"][-1].get("normalizations", []))
+            for row in rows if "error" not in row
+        ),
+        "normalized_metrics": sum(
+            len(row["attempts"][-1].get("metric_normalizations", []))
             for row in rows if "error" not in row
         ),
         "bounded": sum(row.get("magnitude_basis") == "BOUNDED" for row in rows),
