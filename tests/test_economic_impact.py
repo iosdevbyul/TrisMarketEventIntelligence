@@ -419,3 +419,63 @@ def test_summary_prompt_preserves_metric_identity_and_period() -> None:
     assert "month-on-month from year-on-year" in prompt
     assert "index levels from changes" in prompt
     assert "column headers" in prompt
+
+
+def test_core_selection_excludes_historical_appendix_but_not_evidence() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import select_news_core
+
+    source = ("[PDF PAGE 1]\\nCurrent release\\n"
+              "[PDF PAGE 2]\\nImportant monthly announcement\\n"
+              "[PDF PAGE 3]\\n[통계표]\\nHistorical series\\n"
+              "[PDF PAGE 4]\\n[부 록]\\nMethods")
+    core, selection = select_news_core(source)
+    assert "Important monthly announcement" in core
+    assert "Historical series" not in core
+    assert selection["excluded_pages"] == 2
+    plain, metadata = select_news_core("Short report\\nHistorical information")
+    assert plain == "Short report\\nHistorical information"
+    assert metadata["strategy"] == "FULL_SOURCE"
+
+
+def test_comparison_table_retains_distinct_monthly_and_annual_columns() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import label_two_period_rows
+
+    text = ("[PDF PAGE 6]\\n주요 등락 품목\\n"
+            "                       전월대비                    전년동월대비\\n"
+            "      화학제품    에틸렌   8.2,                황산  254.3,\\n"
+            "      전자제품    기억장치   -11.8,             DRAM  418.1,\\n"
+            "      전력서비스  주택용전력 13.4,           도시가스 38.9,\\n"
+            "      식품       배추      42.9              시금치 -19.3\\n"
+            "주 :기여도 순으로 나열")
+    output = label_two_period_rows(text)
+    assert "전월대비: 전자제품    기억장치   -11.8," in output
+    assert "전년동월대비: DRAM  418.1," in output
+    assert "전월대비: 전력서비스  주택용전력 13.4," in output
+    assert "전년동월대비: 도시가스 38.9," in output
+
+
+def test_event_summary_consolidates_multiple_groups(tmp_path) -> None:
+    from unittest.mock import Mock, patch
+
+    from tris_market_event_intelligence.economic_impact_cli import event_analysis
+
+    article = {
+        "articleId": 42, "bodySha256": "a" * 64,
+        "title": "Release", "url": "https://example.com",
+        "publishedAt": "2026-01-01",
+    }
+    passages = [{"id": "E1", "text": "New announcement. " * 320},
+                {"id": "E2", "text": "Price changes. " * 320}]
+    adapter = Mock()
+    adapter.chat.return_value = {
+        "done_reason": "stop", "message": {"content": "Key economic change"},
+    }
+    with patch(
+        "tris_market_event_intelligence.economic_impact_cli.assess_with_retry",
+        return_value=([], []),
+    ):
+        result = event_analysis(adapter, "gemma4:e2b", article, passages)
+    assert result["summary"] == "Key economic change"
+    assert any("one concise event brief" in call.args[0]["messages"][0]["content"]
+               for call in adapter.chat.call_args_list)
+    assert result["summary_source_selection"]["strategy"] == "FULL_SOURCE"
