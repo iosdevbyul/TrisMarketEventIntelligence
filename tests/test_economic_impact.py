@@ -1434,3 +1434,114 @@ def test_repair_failed_affiliations_reuses_other_records(tmp_path, monkeypatch):
     assert repaired["facts"][0]["subject"] == "Bank of Hawaii"
     assert repaired["error"] == "ECONOMIC_IMPACT_UNRESOLVED"
     assert json.loads((candidate / "60155.json").read_text())["facts"] == []
+
+
+def test_pilot_existing_universe_geographic_and_regulatory_boundaries():
+    from tris_market_event_intelligence.economic_impact_cli import existing_instrument_options
+
+    article = {"source": "bok_ppi", "url": "https://www.bok.or.kr/example",
+               "title": "2026년 9월 생산자물가지수(잠정)", "body": "농산물 가격"}
+    options = existing_instrument_options(article, [{"metric": "PRODUCER_PRICE"}], {})
+    assert {o["symbol"] for o in options} == {"^KS11", "^KQ11"}
+    article.update(source="fed_monetary", url="https://www.federalreserve.gov/example",
+                   title="Federal Reserve issues FOMC statement")
+    options = existing_instrument_options(article, [{"metric": "POLICY_RATE"}], {})
+    assert len(options) == 6
+    assert all(o["market"] in {"XNAS", "XNYS"} for o in options)
+    article.update(title="Former employee of BancFirst, Bank of Hawaii, Frost Bank",
+                   body=ACTUAL_AFFILIATION_EXCERPT)
+    options = existing_instrument_options(
+        article, [{"metric": "REGULATORY_EVENT", "subject": "Bank of Hawaii"}], {},
+    )
+    assert options == []
+
+
+def test_pilot_separates_economic_and_market_direction_and_rejects_bad_ids():
+    from tris_market_event_intelligence.economic_impact_cli import bind_instrument_pilot
+
+    options = [{"id": "M2", "name": "US technology stocks", "symbol": "XLK",
+                "mappingKind": "SECTOR_ETF_PROXY"}]
+    facts = [{"evidence_id": "F1", "metric": "POLICY_RATE", "quote": "raise by 1/4 percentage point"}]
+    row = {"instrument_id": "M2", "fact_id": "F1", "economic_direction": "NEGATIVE",
+           "mechanism": "Discount-rate sensitivity", "countereffect": "Expected move may be priced in",
+           "market_direction": "UP", "market_reason": "Possible relief if less hawkish than feared"}
+    economic, forecasts = bind_instrument_pilot({"candidates": [row]}, options, facts)
+    assert economic[0]["model_net_direction_unverified"] == "NEGATIVE"
+    assert economic[0]["magnitude"] is None
+    assert forecasts[0]["direction"] == "UP"
+    assert bind_instrument_pilot({"candidates": []}, options, facts) == ([], [])
+    with pytest.raises(ValueError, match="UNBOUND_OR_DUPLICATE"):
+        bind_instrument_pilot({"candidates": [{**row, "fact_id": "F99"}]}, options, facts)
+    with pytest.raises(ValueError, match="UNBOUND_OR_DUPLICATE"):
+        bind_instrument_pilot({"candidates": [row, row]}, options, facts)
+
+
+def test_pilot_uses_all_facts_not_old_h1_h3_selection():
+    from tris_market_event_intelligence import economic_impact_cli as cli
+
+    source = ("생산자물가지수는 전월대비 0.2% 상승\n"
+              "ㅇ 농림수산품 : 농산물(3.7%), 축산물(2.7%) 등이 올라 전월대비 1.0% 상승")
+    article = {
+        "articleId": 63, "bodySha256": cli.digest(source.encode()),
+        "source": "bok_ppi", "url": "https://www.bok.or.kr/example",
+        "title": "2026년 9월 생산자물가지수(잠정)", "body": source,
+        "publishedAt": "2026-09-01T08:00:00+09:00", "detectedAt": "2026-09-01T09:00:00+09:00",
+    }
+    facts = cli.source_facts_v4(source, basis_aware=True, source_repair=True)
+    record = {
+        "body_sha256": article["bodySha256"], "summary": source, "facts": facts,
+        "input_sha256": cli.digest(json.dumps({
+            "title": article["title"], "summary": source,
+        }, ensure_ascii=False, sort_keys=True).encode()),
+        "selected_ids": ["H1", "H2", "H3"],
+        "model_explanation_unverified": "H1 H2 H3 H4",
+    }
+    prepared = cli.instrument_pilot_input(article, record, {})
+    assert prepared["packet"]["facts"] == facts
+    assert "selected_ids" not in prepared["packet"]
+    assert "model_explanation_unverified" not in prepared["packet"]
+    with pytest.raises(ValueError, match="Prior fact source binding mismatch"):
+        cli.instrument_pilot_input(article, {
+            **record, "facts": [{**facts[0], "quote": "invented"}],
+        }, {})
+
+
+def test_pilot_no_regulatory_proxy_does_not_call_model():
+    from tris_market_event_intelligence.economic_impact_cli import infer_instrument_pilot
+
+    class NoCalls:
+        def chat(self, payload):
+            pytest.fail("Missing direct issuer mapping must not trigger inference")
+
+    article = {"articleId": 60155, "bodySha256": "a" * 64, "rawSha256": "a" * 64,
+               "packet": {"instruments": [], "facts": [{"metric": "REGULATORY_EVENT"}]}}
+    economic, market = infer_instrument_pilot(NoCalls(), "gemma4:e2b", article, "b" * 64)
+    assert economic["status"] == market["status"] == "NO_EXISTING_INSTRUMENT"
+    assert market["inferenceAttempts"] == 0
+    assert market["forecasts"] == []
+
+
+def test_pilot_evaluation_refuses_unsealed_or_changed_records(tmp_path, monkeypatch):
+    from tris_market_event_intelligence import autonomous_continuous_learning_cli as engine
+    from tris_market_event_intelligence import economic_impact_cli as cli
+    from tris_market_event_intelligence import source_integrity_research_cli as integrity
+
+    def forbidden(*args):
+        pytest.fail("Prices cannot be read before artifact validation")
+
+    monkeypatch.setattr(integrity, "score_pilot", forbidden)
+    with pytest.raises(ValueError):
+        cli.evaluate_instrument_pilot(tmp_path, tmp_path / "prices.csv")
+    plan = engine.seal(tmp_path / "plan.json", {
+        "policy": cli.INSTRUMENT_PILOT,
+        "selected": [{"articleId": 5, "packet": {"instruments": []}}],
+    })
+    economic = engine.seal(tmp_path / "economic-drafts.json", {
+        "planSha256": plan["recordSha256"], "records": [],
+    })
+    assert economic["records"] == []
+    engine.seal(tmp_path / "market-forecasts.json", {
+        "planSha256": plan["recordSha256"], "records": [],
+    })
+    with pytest.raises(ValueError, match="Incomplete pilot record coverage"):
+        cli.evaluate_instrument_pilot(tmp_path, tmp_path / "prices.csv")

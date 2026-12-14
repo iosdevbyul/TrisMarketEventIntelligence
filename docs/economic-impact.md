@@ -609,3 +609,45 @@ The existing eight-instrument universe contains no directly matched bank
 or agricultural producer in this actual run. Do not force an unrelated
 index or treat a proxy as an approved mapping. No market forecasts,
 magnitude validation, new instrument universe, or economic accuracy claim.
+
+
+## Existing-instrument bridge and separate retrospective market pilot
+
+Actual focused repair at 7bcb4b4: 1 recovered employer, 3 unchanged
+candidate records, zero new inference calls; baseline manifest unchanged.
+The H4 rationale mismatch on article 63 remains flagged. No verified
+economic reference, magnitude or mapped market target yet.
+
+The new `causal-instrument-pilot` consumes the sealed repaired records,
+checks every fact's original offsets, and uses the existing
+fresh-market-forecast universe (no new instruments). The official source
+jurisdiction restricts broad proxies; individual enforcement is limited
+to directly mapped source-named issuers. The actual four-case universe
+had no directly matched Bank of Hawaii issuer, so no financial-sector
+proxy is forced. All extracted facts are offered, not the inconsistent
+prior H1–H3 selection. One bounded model call per eligible article
+produces separately stored economic drafts and market hypotheses.
+Economic net direction is unverified, magnitude remains unresolved;
+market direction can differ. No automatic economic mapping approval.
+
+Separate commands seal the market hypotheses before any price file is
+accepted, then reuse the existing source-integrity H1/H5 validator.
+No change to windows, threshold, price source, or target universe.
+The pilot is historical/exposed development research, not independent
+or matched baseline accuracy, and no training or promotion is allowed.
+The original publication clock and historical mapping availability are
+not independently authenticated.
+
+```sh
+python -m tris_market_event_intelligence.economic_impact_cli causal-instrument-pilot \
+  --db "$DATA/news.sqlite3" --previous "$DATA/economic-causal-source-v6-repaired" \
+  --output-dir "$DATA/economic-instrument-pilot-v1" --model gemma4:e2b \
+  --mappings "$DATA/semantic-market-resolution-v2/reviewed-alias-mappings.csv"
+python -m tris_market_event_intelligence.economic_impact_cli evaluate-instrument-pilot \
+  --output-dir "$DATA/economic-instrument-pilot-v1" \
+  --prices "$DATA/semantic-market-resolution-v2/expanded-adjusted-daily.csv"
+```
+
+Do not treat realized price agreement as validation of an economic
+draft. Review candidate exposures and coverage, and establish a
+matched comparison before claiming performance improvement.
