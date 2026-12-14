@@ -572,3 +572,40 @@ mapping file. No new source collection, target universe, or magnitude
 thresholds. At most five calls for the four existing cases if only one
 requires recovery. Real original enforcement text still requires local
 validation. No market-return or learning claim.
+
+
+## Focused actual-source failure repair (no new inference)
+
+Actual v6 results: 22 facts, 3/4 selections, 9 conditional assessments,
+8 signed channels, zero magnitude, zero existing exact mapping matches.
+The operator then provided the stored 8,069-character original of 60155.
+The title mentions three banks but the attached order concerns only Bank
+of Hawaii. Its explicit statutory affiliation definition is interrupted
+by legal references, PDF line breaks and the parenthetical (the “Bank”).
+The previous pattern did not recognize that structure. The new pattern
+was executed against the operator-provided full text and recovered only
+Bank of Hawaii at source offsets 1115–1292; actual excerpt and negative
+cases are regression tests. This identifies an employer, not a new
+institutional penalty, a profit loss, or an approved market target.
+
+The actual 63 response selected H1–H3 while its explanation cited H4.
+Future source-repair inference rejects unselected hypothesis references,
+preserving facts and diagnostics rather than accepting a contradictory
+selection. The old sealed output is retained and the repair report
+explicitly identifies this prior mismatch.
+
+Run the focused repair after CI, without any Gemma calls:
+
+```sh
+python -m tris_market_event_intelligence.economic_impact_cli repair-failed-affiliations \
+  --db "$DATA/news.sqlite3" --previous "$DATA/economic-causal-source-v6" \
+  --output-dir "$DATA/economic-causal-source-v6-repaired"
+```
+
+Only the failed missing-source-association record can change, into a
+source association with unresolved impact. All other candidate records
+and the baseline are copied byte-for-byte; output is newly sealed.
+The existing eight-instrument universe contains no directly matched bank
+or agricultural producer in this actual run. Do not force an unrelated
+index or treat a proxy as an approved mapping. No market forecasts,
+magnitude validation, new instrument universe, or economic accuracy claim.

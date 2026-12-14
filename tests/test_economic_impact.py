@@ -1294,3 +1294,143 @@ def test_v6_mapping_reuse_never_approves_a_market_forecast():
     assert record["existing_mapping_matches"][0]["symbol"] == "EXAMPLE"
     assert len(record["existing_mapping_matches"]) == 1
     assert record["market_price_eligible"] is False
+
+
+# Actual failing source excerpt supplied by the operator from article 60155.
+# Preserve split PDF lines, nonbreaking spaces and the legal definition syntax.
+ACTUAL_AFFILIATION_EXCERPT = (
+    "Order of Prohibition Issued Upon\n"
+    " A Former Institution-Affiliated Party of\u00a0 Consent Pursuant to Section 8(e) of\n"
+    " the Federal Deposit Insurance Act, as\n"
+    " BANK OF HAWAII, \u00a0 Amended\n Honolulu, Hawaii\n"
+    " of Respondent Jordan Francis L. Valenzuela\u00a0 (“Valenzuela”), "
+    "a former employee and institution-\n\naffiliated party, as defined in sections "
+    "3(u) and 8(b)(3) of the FDI Act, 12 U.S.C. §§ 1813(u) and\n\n"
+    "1818(b)(3), of Bank of Hawaii\u00a0 (the “Bank”), a state \u00a0 member bank;\n"
+    " WHEREAS, Valenzuela was employed as a universal banker at the Bank from\n"
+    " November 29, 2024, until h is termination on August 12, 2025;\n"
+    " WHEREAS, Valenzuela embezzled at least $17,000 from his teller drawer."
+)
+
+
+def test_actual_statutory_affiliation_recovers_without_ai():
+    from tris_market_event_intelligence.economic_impact_cli import source_analysis_v4
+
+    class NoCalls:
+        def chat(self, payload):
+            pytest.fail("Actual statutory affiliation must not require inference")
+
+    article = {
+        "articleId": 60155, "bodySha256": "a" * 64, "url": "https://example.com",
+        "publishedAt": "2026-12-01", "title": (
+            "Federal Reserve Board issues enforcement actions with former employee of "
+            "BancFirst, former employee of Bank of Hawaii, and former employee of Frost Bank"
+        ),
+    }
+    record = source_analysis_v4(
+        NoCalls(), "gemma4:e2b", article, ACTUAL_AFFILIATION_EXCERPT, source_repair=True,
+    )
+    assert record["inference_attempts"] == 0
+    assert record["source_association_status"] == "RECOVERED"
+    assert record["model_selection_status"] == "NOT_ATTEMPTED"
+    assert record["error"] == "ECONOMIC_IMPACT_UNRESOLVED"
+    assert len(record["facts"]) == 1
+    fact = record["facts"][0]
+    assert fact["subject"] == "Bank of Hawaii"
+    assert fact["quote"] == ACTUAL_AFFILIATION_EXCERPT[fact["source_start"]:fact["source_end"]]
+    assert "institution-\n\naffiliated party" in fact["quote"]
+    assert record["assessments"][0]["has_impact"] is None
+    assert record["assessments"][0]["direction"] is None
+    assert record["assessments"][0]["magnitude"] is None
+
+
+def test_statutory_affiliation_does_not_cross_unrelated_clause():
+    from tris_market_event_intelligence.economic_impact_cli import legal_affiliation_clauses
+
+    assert legal_affiliation_clauses(
+        "Order of Prohibition. Bank of Hawaii mentioned without affiliation."
+    ) == []
+    assert legal_affiliation_clauses(
+        "Order of Prohibition. A former employee and institution-affiliated party, "
+        "as defined in sections 3(u); another action, of Example Bank (the “Bank”)."
+    ) == []
+
+
+def test_actual_h4_explanation_mismatch_is_not_successful_selection():
+    from tris_market_event_intelligence.economic_impact_cli import source_analysis_v4
+
+    class Adapter:
+        def chat(self, payload):
+            result = {
+                "selected_ids": ["H1", "H2", "H3"],
+                "explanation": (
+                    "H1 and H3 suggest positive revenue impacts for sellers of agricultural "
+                    "products and livestock, while H2 and H4 suggest negative cost impacts "
+                    "for purchasers of agricultural products and livestock."
+                ),
+            }
+            return {"done_reason": "stop", "message": {"content": json.dumps(result)}}
+
+    article = {"articleId": 63, "bodySha256": "a" * 64, "url": "https://example.com",
+               "publishedAt": "2026-01-01", "title": "Producer prices"}
+    source = ("생산자물가지수는 전월대비 0.2% 상승\n"
+              "ㅇ 농림수산품 : 농산물(3.7%), 축산물(2.7%) 등이 올라 전월대비 1.0% 상승")
+    record = source_analysis_v4(Adapter(), "gemma4:e2b", article, source, source_repair=True)
+    assert len(record["hypotheses"]) >= 4
+    assert record["facts"]
+    assert record["error"] == "MODEL_EXPLANATION_MISMATCH"
+    assert record["diagnostics"][-1]["ids"] == ["H4"]
+    assert record["model_selection_status"] == "FAILED"
+    assert record["assessments"] == []
+
+
+def test_repair_failed_affiliations_reuses_other_records(tmp_path, monkeypatch):
+    from tris_market_event_intelligence import economic_impact_cli as cli
+
+    previous = tmp_path / "previous"
+    baseline, candidate = previous / "baseline", previous / "candidate"
+    baseline.mkdir(parents=True)
+    candidate.mkdir()
+    articles = []
+    pairs = []
+    for article_id, body in [(60155, ACTUAL_AFFILIATION_EXCERPT), (5, "Other source")]:
+        article = {
+            "articleId": article_id, "bodySha256": cli.digest(body.encode()),
+            "title": "Original source", "body": body,
+        }
+        articles.append(article)
+        input_hash = cli.digest(json.dumps({
+            "title": article["title"], "summary": body,
+        }, ensure_ascii=False, sort_keys=True).encode())
+        record = {
+            "article_id": article_id, "body_sha256": article["bodySha256"],
+            "input_sha256": input_hash, "summary": body, "model": "gemma4:e2b",
+            "context_mode": cli.SOURCE_CAUSAL_V6, "facts": [], "hypotheses": [],
+            "assessments": [], "selected_ids": [],
+        }
+        cli.atomic_json(baseline / f"{article_id}.json", record)
+        if article_id == 60155:
+            record["error"] = "NO_EXPLICIT_SUPPORTED_HYPOTHESES"
+        cli.atomic_json(candidate / f"{article_id}.json", record)
+        pairs.append({"article_id": article_id, "candidate": {}})
+    cli.seal_causal_arm(baseline)
+    cli.seal_causal_arm(candidate)
+    cli.atomic_json(previous / "source-review.json", {})
+    cli.atomic_json(previous / "comparison.json", {
+        "pairs": pairs,
+        "baseline_manifest_sha256": cli.digest((baseline / "manifest.json").read_bytes()),
+        "candidate_manifest_sha256": cli.digest((candidate / "manifest.json").read_bytes()),
+    })
+    monkeypatch.setattr(cli, "verified_articles", lambda *_: (articles, {}))
+    output = tmp_path / "repaired"
+    cli.repair_failed_affiliations(tmp_path / "news.sqlite3", previous, output)
+    report = json.loads((output / "comparison.json").read_text())
+    assert report["new_inference_calls"] == 0
+    assert report["recovered_source_associations"] == 1
+    assert report["reused_candidate_records"] == 1
+    assert (output / "candidate/5.json").read_bytes() == (candidate / "5.json").read_bytes()
+    assert (output / "baseline/manifest.json").read_bytes() == (baseline / "manifest.json").read_bytes()
+    repaired = json.loads((output / "candidate/60155.json").read_text())
+    assert repaired["facts"][0]["subject"] == "Bank of Hawaii"
+    assert repaired["error"] == "ECONOMIC_IMPACT_UNRESOLVED"
+    assert json.loads((candidate / "60155.json").read_text())["facts"] == []

@@ -2376,8 +2376,11 @@ def source_facts_v4(source: str, *, basis_aware: bool = False,
         for name, start, end in regulatory_institutions_v5(source):
             add("REGULATORY_EVENT", name, "EVENT", None, "UNKNOWN", start, end)
     if source_repair:
+        if not facts:
+            facts = legal_affiliation_facts(source)
         for fact in facts:
-            fact["extraction_method"] = "EXPLICIT_SOURCE_PATTERN_V6"
+            if fact["extraction_method"] != "EXPLICIT_STATUTORY_AFFILIATION":
+                fact["extraction_method"] = "EXPLICIT_SOURCE_PATTERN_V6"
     return facts
 
 
@@ -2717,6 +2720,170 @@ def attach_existing_mappings_v6(record: dict, mappings: dict[str, dict]) -> None
 
 
 
+SOURCE_AFFILIATION_FIX = "source-causal-v6-affiliation-fix"
+
+
+def legal_affiliation_clauses(source: str) -> list[tuple[str, int, int]]:
+    """Bind explicit employer after a statutory definition, not a PDF caption."""
+    if not re.search(r"\border\s+of\s+prohibition\b", source, re.IGNORECASE):
+        return []
+    pattern = re.compile(
+        r"(?i:\b(?:former\s+)?employee\s+and\s+institution\s*-\s*affiliated\s+party)"
+        r"(?i:\s*,\s*as\s+defined\s+in\s+sections?\s+)"
+        r"[^;]{1,350}?"
+        r"(?i:,\s*of\s+)"
+        r"(?P<name>[A-Z][A-Za-z&'-]*(?:[^\S\r\n]+(?:[A-Z][A-Za-z&'-]*|of|the)){0,7})"
+        r"\s*\(\s*(?i:the\s+)?[\"“'](?i:(?:the\s+)?bank)[\"”']\s*\)",
+    )
+    result = []
+    for match in pattern.finditer(source):
+        name = re.sub(r"\s+", " ", match["name"]).strip()
+        if name.casefold() not in {"bank", "the bank"}:
+            result.append((name, match.start(), match.end()))
+    return result
+
+
+def legal_affiliation_facts(source: str) -> list[dict]:
+    facts = []
+    seen = set()
+    for name, start, end in legal_affiliation_clauses(source):
+        if name.casefold() in seen:
+            continue
+        seen.add(name.casefold())
+        facts.append({
+            "metric": "REGULATORY_EVENT", "subject": name, "period": "EVENT",
+            "value": None, "change": "UNKNOWN", "evidence_id": f"F{len(facts) + 1}",
+            "source_start": start, "source_end": end, "quote": source[start:end],
+            "measurement_basis": "UNSPECIFIED",
+            "extraction_method": "EXPLICIT_STATUTORY_AFFILIATION",
+        })
+    return facts
+
+
+def unselected_explanation_ids(explanation: str, selected: list[str]) -> list[str]:
+    """Reject a rationale that references a different set of offered hypotheses."""
+    mentioned = set(re.findall(r"\bH\d+\b", explanation, re.IGNORECASE))
+    return sorted({key.upper() for key in mentioned} - set(selected))
+
+
+def mark_affiliation_only(record: dict, facts: list[dict]) -> dict:
+    """Recover the source association without treating it as AI or net impact."""
+    record.update({
+        "context_mode": SOURCE_AFFILIATION_FIX,
+        "facts": facts, "hypotheses": [],
+        "evidence": [{"id": f["evidence_id"], "text": f["quote"]} for f in facts],
+        "assessments": [Assessment(
+            target=f["subject"], has_impact=None, magnitude=None, direction=None,
+            mechanism=("The original prohibition order explicitly names the employer "
+                       "of the respondent. Association does not establish a new penalty "
+                       "on the institution or a material current financial loss."),
+            evidence_id=f["evidence_id"],
+        ).model_dump() for f in facts],
+        "selected_ids": [], "diagnostics": [], "provenance": [],
+        "inference_attempts": 0, "rule_fact_count": len(facts),
+        "model_selection_status": "NOT_ATTEMPTED",
+        "source_association_status": "RECOVERED",
+        "assessment_origin": "SOURCE_ASSOCIATION_ONLY",
+        "error": "ECONOMIC_IMPACT_UNRESOLVED",
+        "market_price_eligible": False,
+        "market_target_mapping_status": "NEEDS_EXISTING_REVIEWED_MAPPING",
+        "existing_mapping_matches": [],
+        "economic_accuracy_verified": False, "market_returns_analyzed": False,
+        "net_direction_verified": False,
+    })
+    return record
+
+
+def repair_failed_affiliations(db: Path, previous: Path, output: Path) -> None:
+    """Repair only missing affiliations in a new sealed run; zero inference."""
+    causal_review_packets(previous)
+    records = checked_records(previous / "candidate")
+    if not records or any(r.get("context_mode") != SOURCE_CAUSAL_V6 for r in records):
+        raise ValueError("Expected original sealed v6 candidate records")
+    prior_report = json.loads((previous / "comparison.json").read_text(encoding="utf-8"))
+    prior_pairs = {p["article_id"]: p for p in prior_report["pairs"]}
+    articles, _ = verified_articles(db, None)
+    by_id = {a["articleId"]: a for a in articles}
+    planned = []
+    for record in records:
+        article = by_id.get(record["article_id"])
+        if article is None or article["bodySha256"] != record["body_sha256"]:
+            raise ValueError("Prior original source mismatch")
+        brief, _ = select_news_core(article["body"])
+        expected = digest(json.dumps({
+            "title": article["title"], "summary": brief,
+        }, ensure_ascii=False, sort_keys=True).encode())
+        if brief != record["summary"] or expected != record["input_sha256"]:
+            raise ValueError("Prior input mismatch")
+        facts = []
+        if record.get("error") == "NO_EXPLICIT_SUPPORTED_HYPOTHESES" and not record["facts"]:
+            facts = legal_affiliation_facts(brief)
+        planned.append((record, facts))
+    output.mkdir(parents=True, exist_ok=False)
+    baseline_dir, candidate_dir = output / "baseline", output / "candidate"
+    baseline_dir.mkdir()
+    candidate_dir.mkdir()
+    pairs = []
+    recovered = reused = 0
+    invalid_explanations = []
+    for original, facts in planned:
+        article_id = original["article_id"]
+        name = f"{article_id}.json"
+        prior_bytes = (previous / "candidate" / name).read_bytes()
+        (baseline_dir / name).write_bytes((previous / "baseline" / name).read_bytes())
+        pair = dict(prior_pairs[article_id])
+        if facts:
+            record = mark_affiliation_only(dict(original), facts)
+            record["prior_record_sha256"] = digest(prior_bytes)
+            record["prior_error"] = original["error"]
+            atomic_json(candidate_dir / name, record)
+            recovered += 1
+            pair["candidate"] = {
+                "facts": len(facts), "rule_hypotheses": 0, "model_selected": 0,
+                "model_selection_status": "NOT_ATTEMPTED", "targets": len(facts),
+                "directional": 0, "known_magnitude": 0,
+                "error": record["error"], "inference_attempts": 0,
+                "facts_extracted": facts, "assessments": record["assessments"],
+                "existing_mapping_matches": [], "market_price_eligible": False,
+                "source_association_status": "RECOVERED",
+            }
+            pair["disposition"] = "SOURCE_ASSOCIATION_RECOVERED_IMPACT_UNRESOLVED"
+        else:
+            (candidate_dir / name).write_bytes(prior_bytes)
+            reused += 1
+            pair["disposition"] = "REUSED_UNCHANGED"
+        bad_ids = unselected_explanation_ids(
+            original.get("model_explanation_unverified") or "", original["selected_ids"],
+        )
+        if bad_ids:
+            invalid_explanations.append({"article_id": article_id, "unselected_ids": bad_ids})
+        pairs.append(pair)
+    (output / "source-review.json").write_bytes((previous / "source-review.json").read_bytes())
+    seal_causal_arm(baseline_dir)
+    seal_causal_arm(candidate_dir)
+    baseline_hash = digest((baseline_dir / "manifest.json").read_bytes())
+    if baseline_hash != prior_report["baseline_manifest_sha256"]:
+        raise ValueError("Reused baseline manifest changed")
+    report = {
+        "version": SOURCE_AFFILIATION_FIX, "pairs": pairs,
+        "requested_articles": len(records), "processed_articles": len(pairs),
+        "reused_candidate_records": reused, "recovered_source_associations": recovered,
+        "new_inference_calls": 0, "baseline_new_inference_calls": 0,
+        "baseline_reused": True, "prior_explanation_mismatches": invalid_explanations,
+        "baseline_manifest_sha256": baseline_hash,
+        "candidate_manifest_sha256": digest((candidate_dir / "manifest.json").read_bytes()),
+        "previous_candidate_manifest_sha256": prior_report["candidate_manifest_sha256"],
+        "economic_accuracy_verified": False, "verified_economic_references": 0,
+        "market_returns_analyzed": False, "model_capacity_conclusion": "UNDETERMINED",
+        "comparison_scope": "FAILED_SOURCE_ASSOCIATION_REPAIR_ONLY",
+    }
+    atomic_json(output / "comparison.json", report)
+    review, _ = causal_review_packets(output)
+    atomic_json(output / "blind-pairs.json", {"cases": review})
+    print(json.dumps(report, ensure_ascii=False))
+
+
+
 def select_hypotheses_v4(facts: list[dict], limit: int = 18) -> list[dict]:
     """Prioritize newly reported changes, with fair coverage of metric families."""
     ordered = sorted(facts, key=lambda f: (
@@ -2756,7 +2923,7 @@ def source_analysis_v4(adapter: LocalAIAdapter, model: str, article: dict, brief
                        *, basis_aware: bool = False, source_repair: bool = False) -> dict:
     version = SOURCE_CAUSAL_V5 if basis_aware else SOURCE_CAUSAL_V4
     if source_repair:
-        version = SOURCE_CAUSAL_V6
+        version = SOURCE_AFFILIATION_FIX
         basis_aware = True
     facts = source_facts_v4(brief, basis_aware=basis_aware, source_repair=source_repair)
     recovery_errors: list[dict] = []
@@ -2786,6 +2953,10 @@ def source_analysis_v4(adapter: LocalAIAdapter, model: str, article: dict, brief
     if basis_aware:
         record["market_price_eligible"] = False
         record["market_target_mapping_status"] = "NEEDS_EXISTING_REVIEWED_MAPPING"
+    if source_repair and facts and all(
+        f["extraction_method"] == "EXPLICIT_STATUTORY_AFFILIATION" for f in facts
+    ):
+        return mark_affiliation_only(record, facts)
     if not hypotheses:
         record["error"] = "NO_EXPLICIT_SUPPORTED_HYPOTHESES"
         return record
@@ -2842,8 +3013,18 @@ def source_analysis_v4(adapter: LocalAIAdapter, model: str, article: dict, brief
             exc if isinstance(exc, ValueError) else ValueError("INVALID_SELECTION_RESPONSE")
         )}]
         return record
-    record["selected_ids"] = ids
     record["model_explanation_unverified"] = explanation
+    if source_repair:
+        unselected = unselected_explanation_ids(explanation, ids)
+        if unselected:
+            record["rejected_model_selected_ids"] = ids
+            record["model_selection_status"] = "FAILED"
+            record["error"] = "MODEL_EXPLANATION_MISMATCH"
+            record["diagnostics"].append({
+                "detail": "UNSELECTED_HYPOTHESIS_IN_EXPLANATION", "ids": unselected,
+            })
+            return record
+    record["selected_ids"] = ids
     record["model_selection_status"] = "SELECTED" if ids else "ABSTAINED"
     if source_repair:
         record["first_three_selected"] = ids == list(by_id)[:3]
@@ -2914,7 +3095,7 @@ def causal_source_replay_v4(db: Path, previous: Path, output: Path, model: str,
         (control_dir / name).write_bytes((previous / "baseline" / name).read_bytes())
         version = SOURCE_CAUSAL_V5 if basis_aware else SOURCE_CAUSAL_V4
         if source_repair:
-            version = SOURCE_CAUSAL_V6
+            version = SOURCE_AFFILIATION_FIX
         print(f"Article {article['articleId']}: {version}", flush=True)
         candidate = source_analysis_v4(
             adapter, model, article, brief, basis_aware=basis_aware, source_repair=source_repair,
@@ -2964,7 +3145,7 @@ def causal_source_replay_v4(db: Path, previous: Path, output: Path, model: str,
     if baseline_hash != digest((previous / "baseline" / "manifest.json").read_bytes()):
         raise ValueError("Reused control manifest differs")
     report = {
-        "version": (SOURCE_CAUSAL_V6 if source_repair else
+        "version": (SOURCE_AFFILIATION_FIX if source_repair else
                     SOURCE_CAUSAL_V5 if basis_aware else SOURCE_CAUSAL_V4),
         "pairs": pairs, "requested_articles": len(selected),
         "processed_articles": len(pairs), "baseline_reused": True,
@@ -3031,8 +3212,14 @@ def main() -> None:
     direct.add_argument("--basis-aware", action="store_true")
     direct.add_argument("--source-repair", action="store_true")
     direct.add_argument("--mappings", type=Path)
+    failed = sub.add_parser("repair-failed-affiliations")
+    failed.add_argument("--db", type=Path, required=True)
+    failed.add_argument("--previous", type=Path, required=True)
+    failed.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
-    if args.command == "causal-source-replay":
+    if args.command == "repair-failed-affiliations":
+        repair_failed_affiliations(args.db, args.previous, args.output_dir)
+    elif args.command == "causal-source-replay":
         causal_source_replay_v4(args.db, args.previous, args.output_dir, args.model,
                                 basis_aware=args.basis_aware, source_repair=args.source_repair,
                                 mappings_path=args.mappings)
