@@ -876,3 +876,122 @@ def test_v2_original_release_brief_refuses_oversized_input(monkeypatch):
     monkeypatch.setattr(cli, "extract_release_fact_packet", lambda body: (body, True))
     with pytest.raises(ValueError, match="too large"):
         cli.original_release_brief("x" * 6001)
+
+
+def test_v3_source_blocks_cover_long_input():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        source_blocks_v3,
+        source_chunks_v3,
+    )
+
+    text = "Original paragraph.\n\n" * 800
+    blocks = source_blocks_v3(text)
+    chunks = source_chunks_v3(blocks)
+    assert len(chunks) > 1
+    assert "".join(b["source_text"] for group in chunks for b in group) == text
+    assert blocks[0]["start"] == 0
+    assert blocks[-1]["end"] == len(text)
+
+
+def v3_fact(**changes):
+    return {
+        "evidence_id": "B1", "subject": "producer price index", "metric": "PRODUCER_PRICE",
+        "period": "MONTHLY", "value": "2.0", "change": "INCREASE", **changes,
+    }
+
+
+def v3_bind(text, **changes):
+    from tris_market_event_intelligence.economic_impact_cli import bind_fact_v3
+
+    block = {"text": text, "source_text": text}
+    return bind_fact_v3(v3_fact(**changes), {"B1": block}, "Economic release")
+
+
+def test_v3_rejects_metric_and_period_transfer():
+    from tris_market_event_intelligence.economic_impact_cli import conditional_effects_v3
+
+    fact = v3_bind("The producer price index month-on-month 2.0 increased.")
+    assert fact["metric"] == "PRODUCER_PRICE"
+    assert all(e["assessment"]["direction"] is None for e in conditional_effects_v3(fact))
+    with pytest.raises(ValueError, match="METRIC_SUBJECT_MISMATCH"):
+        v3_bind("The total output price index month-on-month 2.0 increased.",
+                subject="total output price index")
+    with pytest.raises(ValueError, match="VALUE_PERIOD_OR_SIGN_NOT_BOUND"):
+        v3_bind("The producer price index year-on-year 2.0 increased.")
+    with pytest.raises(ValueError, match="SUBJECT_NOT_IN_SOURCE_BLOCK"):
+        v3_bind("The producer price index month-on-month 2.0 increased.", subject="Apple")
+
+
+def test_v3_residential_price_is_not_corporate_financing_cost():
+    from tris_market_event_intelligence.economic_impact_cli import conditional_effects_v3
+
+    fact = v3_bind("Producer price index: residential electricity month-on-month 13.4 increased.",
+                   subject="residential electricity", value="13.4")
+    effects = conditional_effects_v3(fact)
+    assert len(effects) == 1
+    assert effects[0]["role"] == "SELLER"
+    assert effects[0]["channel"] == "REVENUE"
+    assert effects[0]["assessment"]["direction"] == "POSITIVE"
+    assert effects[0]["net_direction"] is None
+    assert effects[0]["assessment"]["magnitude"] is None
+
+
+def test_v3_policy_rate_cost_and_lending_offsets():
+    from tris_market_event_intelligence.economic_impact_cli import conditional_effects_v3
+
+    fact = v3_bind("The Committee decided to raise the target range for the federal funds rate "
+                   "by 1/4 percentage point to 3-3/4 to 4 percent.",
+                   subject="federal funds rate", metric="POLICY_RATE",
+                   period="EVENT", value="1/4")
+    effects = conditional_effects_v3(fact)
+    assert effects[0]["assessment"]["direction"] == "NEGATIVE"
+    assert effects[1]["channel"] == "DISCOUNT_RATE"
+    assert effects[2]["assessment"]["direction"] is None
+    with pytest.raises(ValueError, match="POLICY_RATE_CHANGE_NOT_BOUND"):
+        v3_bind("The Committee decided to raise the federal funds rate by 1/4 percentage point "
+                "to 4 percent.", subject="federal funds rate", metric="POLICY_RATE",
+                period="EVENT", value="4")
+
+
+def test_v3_regulatory_action_is_not_financing_cost():
+    from tris_market_event_intelligence.economic_impact_cli import conditional_effects_v3
+
+    fact = v3_bind("Order of Prohibition against a former employee of Example Bank, effective today.",
+                   subject="Example Bank", metric="REGULATORY_EVENT", period="EVENT",
+                   value=None, change="UNKNOWN")
+    effect = conditional_effects_v3(fact)[0]
+    assert effect["assessment"]["target"] == "Example Bank"
+    assert effect["channel"] == "OPERATIONAL_COMPLIANCE"
+    assert effect["assessment"]["direction"] is None
+    with pytest.raises(ValueError, match="REGULATORY_INSTITUTION_LINK_NOT_SUPPORTED"):
+        v3_bind("Order of Prohibition issued; Example Bank mentioned separately.",
+                subject="Example Bank", metric="REGULATORY_EVENT", period="EVENT",
+                value=None, change="UNKNOWN")
+
+
+def test_v3_bad_fact_does_not_discard_other_facts():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        extract_facts_v3,
+        source_blocks_v3,
+    )
+
+    class Adapter:
+        def chat(self, payload):
+            assert payload["format"]["properties"]["facts"]["maxItems"] == 4
+            return {"done_reason": "stop", "message": {"content": json.dumps({
+                "facts": [v3_fact(subject="Invented company"), v3_fact()],
+            })}}
+
+    article = {"articleId": 1, "bodySha256": "a" * 64, "title": "Economic release"}
+    blocks = source_blocks_v3("The producer price index month-on-month 2.0 increased.")
+    facts, issues, _ = extract_facts_v3(Adapter(), "gemma4:e2b", article, blocks, 1)
+    assert len(facts) == 1
+    assert issues == [{"chunk": 1, "row": 1, "detail": "SUBJECT_NOT_IN_SOURCE_BLOCK"}]
+
+
+def test_v3_rejects_price_to_volume_and_wrong_period():
+    with pytest.raises(ValueError, match="METRIC_SUBJECT_MISMATCH"):
+        v3_bind("Export price index month-on-month 2.0 increased.",
+                subject="Export price index", metric="EXPORT_VOLUME")
+    with pytest.raises(ValueError, match="VALUE_PERIOD_OR_SIGN_NOT_BOUND"):
+        v3_bind("The producer price index month-on-month 2.0 decreased.")

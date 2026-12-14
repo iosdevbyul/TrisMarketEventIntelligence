@@ -238,3 +238,32 @@ class CausalConclusionV2(BaseModel):
         elif self.magnitude_evidence_id is not None or self.magnitude_basis is not None:
             raise ValueError("Unknown magnitude has no materiality claim")
         return self
+
+
+class SourceEconomicFact(BaseModel):
+    """Model proposes a source-bound observation, not an arbitrary investment target."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    evidence_id: str
+    subject: str
+    metric: Literal[
+        "POLICY_RATE", "PRODUCER_PRICE", "SUPPLY_PRICE", "OUTPUT_PRICE",
+        "EXPORT_PRICE", "IMPORT_PRICE", "EXPORT_VOLUME", "IMPORT_VOLUME",
+        "REGULATORY_EVENT",
+    ]
+    period: Literal["EVENT", "MONTHLY", "ANNUAL", "UNSPECIFIED"]
+    value: str | None
+    change: Literal["INCREASE", "DECREASE", "UNCHANGED", "UNKNOWN"]
+
+    @model_validator(mode="after")
+    def check_fact(self) -> Self:
+        if not self.subject.strip() or len(self.subject) > 100:
+            raise ValueError("Source subject must be a short literal source label")
+        if self.metric == "REGULATORY_EVENT":
+            if self.value is not None or self.change != "UNKNOWN" or self.period != "EVENT":
+                raise ValueError("Regulatory action is not a signed price or financing change")
+        elif self.change == "UNKNOWN":
+            raise ValueError("Unsupported directional observation")
+        elif self.change != "UNCHANGED" and not self.value:
+            raise ValueError("Directional change needs source value")
+        return self

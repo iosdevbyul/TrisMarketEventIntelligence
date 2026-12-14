@@ -429,3 +429,47 @@ selection can still omit or mislabel source information; review original
 source evidence independently. Both runs preserve earlier artifacts and
 use a new output directory. Neither is an independent holdout, market
 forecast, price comparison, verified causal improvement or learning.
+
+
+## Source-first repair v3 — Issue #337
+
+V2 real frozen-summary completion recovered to 4/4, but semantic errors remained.
+Source-v2 processed 2/4 articles and completed 1/4: incorrect corporate exposures,
+company/fund confusion, transfer of total-output prices to producer prices,
+and unsupported financing-cost effects. The prior two versions remain intact.
+
+V3 changes the task instead of adding more free-form causal fields. Gemma selects
+observations from original source blocks; Python binds literal subjects, metric
+families, comparison periods and changes, then applies generic conditional
+economic transmission rules. It does not permit the model to invent named
+equity targets or choose arbitrary channels. Regulatory actions against named
+employees do not automatically establish new bank losses. Price changes are
+unit-revenue or purchase-cost contributions, not net profit. Aggregate indices,
+import volumes, mixed horizons, unverified materiality and bank offsets retain
+uncertainty. Conditional exposure labels are not verified tradable instruments.
+No new target universe, magnitude thresholds, price pipeline or trading changes.
+
+The source core is split into contiguous blocks and bounded requests, with
+full selected-text coverage and original source offsets; no article skipped
+because its brief exceeds a fixed byte limit. Existing core selection may
+exclude appendix pages, as reported. Rejected individual fact rows do not
+discard other accepted rows. The supported metric families and source patterns
+are deliberately limited; complex statements may still be rejected or missed.
+These are testable economic hypotheses, not evidence of correct net direction
+or calibrated magnitude. Neither all-unknown output nor structural success
+qualifies as economic improvement.
+
+Matched original-core comparison:
+
+```sh
+python -m tris_market_event_intelligence.economic_impact_cli causal-source-repair \
+  --db "$DATA/news.sqlite3" --previous "$DATA/economic-causal-v1" \
+  --output-dir "$DATA/economic-causal-source-v3" --model gemma4:e2b
+```
+
+Both arms receive the same normalized original blocks; no AI summary, market
+returns or labels are provided to extraction. The baseline may emit duplicates
+across chunks, while V3 groups repeated conditional exposure labels; target
+counts therefore measure coverage, not comparable accuracy. Separate source
+and per-row diagnostics and sealed paired manifests support manual reference
+review. Actual Mac execution and independent review are required before merge.
