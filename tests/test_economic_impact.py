@@ -540,3 +540,587 @@ def test_fact_packet_does_not_change_plain_article() -> None:
     packet, selected = extract_release_fact_packet(article)
     assert not selected
     assert packet == article
+
+def example_causal_path(**changes) -> dict:
+    return {
+        "target": "Listed equipment manufacturers", "role": "BUYER",
+        "fact_quote": "Steel prices increased", "exposure": "Purchases steel",
+        "channel": "COST", "change": "INCREASE",
+        "transmission": "Higher purchased steel costs compress margins",
+        "assumption": "No immediate pass-through", **changes,
+    }
+
+
+def example_causal_decision(**changes) -> dict:
+    return {
+        "target_id": "T1", "counter_status": "NOT_IDENTIFIED",
+        "counter_effect": "No material offset identified under the stated assumption",
+        "has_impact": True, "direction": "NEGATIVE", "net_reason": "Higher input costs pressure margins",
+        "dominance_quote": None, "magnitude": None, "magnitude_quote": None,
+        "magnitude_basis": None, **changes,
+    }
+
+
+def test_causal_seller_buyer_and_discount_rate() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import causal_paths
+
+    rows = [
+        example_causal_path(),
+        example_causal_path(target="Listed steel mills", role="SELLER",
+                            channel="REVENUE", exposure="Sells steel"),
+        example_causal_path(target="Listed growth equities", role="INVESTOR",
+                            channel="DISCOUNT_RATE"),
+    ]
+    paths = causal_paths(rows, "Steel prices increased")
+    assert [p["contribution"] for p in paths] == ["NEGATIVE", "POSITIVE", "NEGATIVE"]
+    assert [p["target_id"] for p in paths] == ["T1", "T2", "T3"]
+
+
+def test_causal_quote_and_repetition_are_rejected() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import causal_paths
+
+    with pytest.raises(ValueError, match="fact quote"):
+        causal_paths([example_causal_path(fact_quote="Steel prices fell")],
+                     "Steel prices increased")
+    with pytest.raises(ValueError, match="Fact repetition"):
+        causal_paths([example_causal_path(transmission="Steel prices increased")],
+                     "Steel prices increased")
+
+
+def test_causal_conflicting_contributions_are_not_silently_dropped() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import causal_decisions, causal_paths
+
+    summary = "Steel prices increased"
+    paths = causal_paths([example_causal_path(),
+                          example_causal_path(channel="REVENUE")], summary)
+    with pytest.raises(ValueError, match="Mixed contributions"):
+        causal_decisions([example_causal_decision()], paths, summary)
+    result = causal_decisions([example_causal_decision(
+        direction=None, counter_status="UNRESOLVED",
+    )], paths, summary)
+    assert result[0]["assessment"]["direction"] is None
+    assert result[0]["assessment"]["has_impact"] is True
+    assert result[0]["path_ids"] == ["P1", "P2"]
+
+
+def test_causal_sign_magnitude_and_target_guards() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import causal_decisions, causal_paths
+
+    summary = "Steel prices increased"
+    paths = causal_paths([example_causal_path()], summary)
+    with pytest.raises(ValueError, match="contradicts"):
+        causal_decisions([example_causal_decision(direction="POSITIVE")], paths, summary)
+    with pytest.raises(ValueError, match="Magnitude requires"):
+        causal_decisions([example_causal_decision(magnitude="LARGE")], paths, summary)
+    with pytest.raises(ValueError, match="Missing decision"):
+        causal_decisions([], paths, summary)
+    with pytest.raises(ValueError, match="Unknown or duplicate"):
+        causal_decisions([example_causal_decision(target_id="T9")], paths, summary)
+    result = causal_decisions([example_causal_decision()], paths, summary)
+    assert result[0]["assessment"]["direction"] == "NEGATIVE"
+    assert result[0]["assessment"]["magnitude"] is None
+
+
+def test_causal_inference_is_staged_and_excludes_extra_fields() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import causal_analysis
+
+    class Adapter:
+        def __init__(self):
+            self.requests = []
+
+        def chat(self, payload):
+            self.requests.append(payload)
+            response = ({"pathways": [example_causal_path()]} if len(self.requests) == 1
+                        else {"decisions": [example_causal_decision()]})
+            return {"done_reason": "stop", "message": {"content": json.dumps(response)}}
+
+    adapter = Adapter()
+    result = causal_analysis(adapter, "gemma4:e2b", {
+        "articleId": 1, "bodySha256": "a" * 64, "url": "https://example.com/source",
+        "publishedAt": "2026-01-01", "title": "Steel",
+        "future_return": "secret", "reference": "secret",
+    }, "Steel prices increased")
+    assert result["inference_attempts"] == 2
+    assert result["assessments"][0]["direction"] == "NEGATIVE"
+    assert result["economic_accuracy_verified"] is False
+    assert result["market_returns_analyzed"] is False
+    assert len(adapter.requests) == 2
+    first = json.loads(adapter.requests[0]["messages"][1]["content"])
+    second = json.loads(adapter.requests[1]["messages"][1]["content"])
+    assert set(first) == {"title", "summary"}
+    assert set(second) == {"title", "summary", "pathways"}
+    assert "secret" not in json.dumps(adapter.requests)
+
+
+def test_causal_infrastructure_failure_is_not_retried() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import causal_analysis
+    from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
+
+    class Adapter:
+        def chat(self, payload):
+            raise LocalInferenceFailure("LOCAL_AI_QUEUE_FULL", uncertain=False)
+
+    with pytest.raises(LocalInferenceFailure):
+        causal_analysis(Adapter(), "gemma4:e2b", {
+            "articleId": 1, "bodySha256": "a" * 64, "url": "https://example.com/source",
+            "publishedAt": "2026-01-01", "title": "Steel",
+        }, "Steel prices increased")
+
+
+def test_causal_empty_output_is_not_economic_accuracy() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import causal_analysis
+
+    class Adapter:
+        def chat(self, payload):
+            return {"done_reason": "stop", "message": {"content": '{"pathways": []}'}}
+
+    result = causal_analysis(Adapter(), "gemma4:e2b", {
+        "articleId": 1, "bodySha256": "a" * 64, "url": "https://example.com/source",
+        "publishedAt": "2026-01-01", "title": "Steel",
+    }, "Steel prices increased")
+    assert result["assessments"] == []
+    assert result["inference_attempts"] == 1
+    assert result["economic_accuracy_verified"] is False
+    assert "error" not in result
+
+
+
+def test_causal_relevance_and_direction_remain_separate() -> None:
+    from tris_market_event_intelligence.economic_impact_cli import causal_decisions, causal_paths
+
+    summary = "Steel prices increased"
+    paths = causal_paths([example_causal_path()], summary)
+    with pytest.raises(ValueError, match="No impact"):
+        causal_decisions([example_causal_decision(
+            has_impact=False, direction=None,
+        )], paths, summary)
+    result = causal_decisions([example_causal_decision(
+        has_impact=True, direction=None, counter_status="UNRESOLVED",
+    )], paths, summary)
+    assert result[0]["assessment"]["has_impact"] is True
+    assert result[0]["assessment"]["direction"] is None
+
+
+def test_causal_case_review_requires_matching_sealed_pair(tmp_path) -> None:
+    from tris_market_event_intelligence.economic_impact_cli import (
+        atomic_json,
+        causal_review_packets,
+        causal_review_report,
+        digest,
+        seal_causal_arm,
+    )
+
+    source = {
+        "article_id": 1, "body_sha256": "a" * 64, "input_sha256": "b" * 64,
+        "summary": "Steel prices increased", "model": "gemma4:e2b", "assessments": [],
+    }
+    comparison = {}
+    for arm in ("baseline", "candidate"):
+        directory = tmp_path / arm
+        directory.mkdir()
+        atomic_json(directory / "1.json", source)
+        seal_causal_arm(directory)
+        comparison[f"{arm}_manifest_sha256"] = digest(
+            (directory / "manifest.json").read_bytes()
+        )
+    atomic_json(tmp_path / "comparison.json", comparison)
+    packets, keys = causal_review_packets(tmp_path)
+    assert len(packets) == 1
+    assert keys == {1: "candidate"}
+    judgment = {
+        "factual_errors": [], "target_quality": "CORRECT", "mechanism_quality": "CORRECT",
+        "direction_quality": "UNASSESSABLE", "magnitude_quality": "UNASSESSABLE",
+        "rationale": "Fixture review",
+    }
+    reviews = [{
+        "article_id": 1, "body_sha256": "a" * 64, "input_sha256": "b" * 64,
+        "reviewer": "Fixture reviewer", "a": judgment,
+        "b": {**judgment, "mechanism_quality": "INCORRECT"},
+    }]
+    path = tmp_path / "reviews.json"
+    path.write_text(json.dumps(reviews), encoding="utf-8")
+    report = causal_review_report(tmp_path, path)
+    assert report["paired"]["mechanism_quality"]["candidate_better"] == 1
+    assert report["paired"]["direction_quality"]["unassessable"] == 1
+    assert report["economic_accuracy_verified"] is False
+    reviews[0]["input_sha256"] = "c" * 64
+    path.write_text(json.dumps(reviews), encoding="utf-8")
+    with pytest.raises(ValueError, match="mismatched source"):
+        causal_review_report(tmp_path, path)
+
+
+def v2_exposure(**changes):
+    return {
+        "target": "Listed steel-consuming equipment manufacturers", "target_kind": "INDUSTRY",
+        "role": "BUYER", "evidence_id": "S1", "channel": "COST", "change": "INCREASE",
+        "mechanism": "Equipment makers pay more for purchased steel, reducing margins.",
+        "condition": "Selling prices do not immediately offset higher purchase costs.",
+        **changes,
+    }
+
+
+def v2_conclusion(**changes):
+    return {
+        "target_id": "T1", "has_impact": True, "resolution": "NO_MATERIAL_OFFSET",
+        "countereffect": "Existing inventory could delay higher input costs.",
+        "reason": "Margins decline under the stated no-pass-through condition.",
+        "magnitude": None, "magnitude_evidence_id": None, "magnitude_basis": None,
+        **changes,
+    }
+
+
+def test_v2_evidence_and_placeholder_guards():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        exposure_paths_v2,
+        numbered_brief,
+    )
+
+    evidence = numbered_brief("Steel prices increased.\nOther news.\n")
+    paths = exposure_paths_v2([v2_exposure()], evidence)
+    assert paths[0]["fact_quote"] == evidence["S1"]
+    assert paths[0]["contribution"] == "NEGATIVE"
+    with pytest.raises(ValueError, match="unknown evidence ID"):
+        exposure_paths_v2([v2_exposure(evidence_id="S99")], evidence)
+    with pytest.raises(ValueError, match="explanatory sentences"):
+        exposure_paths_v2([v2_exposure(mechanism="persistence")], evidence)
+    with pytest.raises(ValueError, match="copied fact"):
+        exposure_paths_v2([v2_exposure(mechanism="Steel prices increased.")], evidence)
+    with pytest.raises(ValueError, match="exposed businesses"):
+        exposure_paths_v2([v2_exposure(target="화학제품")], evidence)
+    with pytest.raises(ValueError, match="duplicate target"):
+        exposure_paths_v2([v2_exposure(), v2_exposure(channel="REVENUE")], evidence)
+
+
+def test_v2_derived_direction_and_materiality():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        exposure_decisions_v2,
+        exposure_paths_v2,
+    )
+
+    evidence = {"S1": "Steel prices increased."}
+    paths = exposure_paths_v2([v2_exposure()], evidence)
+    result = exposure_decisions_v2([v2_conclusion()], paths, evidence)
+    assert result[0]["assessment"]["direction"] == "NEGATIVE"
+    assert result[0]["assessment"]["magnitude"] is None
+    unresolved = exposure_decisions_v2([
+        v2_conclusion(resolution="UNRESOLVED"),
+    ], paths, evidence)
+    assert unresolved[0]["assessment"]["direction"] is None
+    assert unresolved[0]["assessment"]["has_impact"] is True
+    with pytest.raises(ValueError, match="materiality evidence"):
+        exposure_decisions_v2([v2_conclusion(magnitude="LARGE")], paths, evidence)
+    with pytest.raises(ValueError, match="immateriality"):
+        exposure_decisions_v2([v2_conclusion(resolution="IMMATERIAL")], paths, evidence)
+
+
+def test_v2_replay_reuses_sealed_baseline(tmp_path, monkeypatch):
+    from tris_market_event_intelligence import economic_impact_cli as cli
+
+    article = {
+        "articleId": 7, "bodySha256": "a" * 64, "url": "https://example.com/source",
+        "publishedAt": "2026-01-01", "title": "Steel", "body": "Steel prices increased.",
+    }
+    summary = article["body"]
+    control = {
+        "article_id": 7, "body_sha256": article["bodySha256"], "summary": summary,
+        "model": "gemma4:e2b", "assessments": [], "inference_attempts": 1,
+        "input_sha256": cli.digest(json.dumps({
+            "title": article["title"], "summary": summary,
+        }, ensure_ascii=False, sort_keys=True).encode()),
+    }
+    previous = tmp_path / "v1"
+    previous.mkdir()
+    comparison = {}
+    for arm in ("baseline", "candidate"):
+        directory = previous / arm
+        directory.mkdir()
+        cli.atomic_json(directory / "7.json", control)
+        cli.seal_causal_arm(directory)
+        comparison[f"{arm}_manifest_sha256"] = cli.digest(
+            (directory / "manifest.json").read_bytes()
+        )
+    cli.atomic_json(previous / "comparison.json", comparison)
+    monkeypatch.setattr(cli, "verified_articles", lambda *_: ([article], {}))
+    calls = []
+
+    class Adapter:
+        def chat(self, payload):
+            calls.append(payload)
+            response = ({"pathways": [v2_exposure()]} if len(calls) == 1
+                        else {"decisions": [v2_conclusion()]})
+            return {"done_reason": "stop", "message": {"content": json.dumps(response)}}
+
+    monkeypatch.setattr(cli, "LocalAIAdapter", Adapter)
+    output = tmp_path / "v2"
+    cli.causal_replay(tmp_path / "db", previous, output, "gemma4:e2b")
+    report = json.loads((output / "comparison.json").read_text())
+    assert len(calls) == 2
+    assert report["baseline_new_inference_calls"] == 0
+    assert report["summary_new_inference_calls"] == 0
+    assert report["baseline_manifest_sha256"] == comparison["baseline_manifest_sha256"]
+    assert report["pairs"][0]["candidate"]["directional"] == 1
+    assert report["economic_accuracy_verified"] is False
+    assert report["market_returns_analyzed"] is False
+    assert (output / "baseline" / "7.json").read_bytes() == (
+        previous / "baseline" / "7.json"
+    ).read_bytes()
+    props = calls[0]["format"]["properties"]["pathways"]["items"]["properties"]
+    assert props["evidence_id"]["enum"] == ["S1"]
+    assert calls[0]["format"]["properties"]["pathways"]["maxItems"] == 3
+
+
+def test_v2_original_release_brief_refuses_oversized_input(monkeypatch):
+    from tris_market_event_intelligence import economic_impact_cli as cli
+
+    monkeypatch.setattr(cli, "select_news_core", lambda body: (body, {}))
+    monkeypatch.setattr(cli, "extract_release_fact_packet", lambda body: (body, True))
+    with pytest.raises(ValueError, match="too large"):
+        cli.original_release_brief("x" * 6001)
+
+
+def test_v3_source_blocks_cover_long_input():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        source_blocks_v3,
+        source_chunks_v3,
+    )
+
+    text = "Original paragraph.\n\n" * 800
+    blocks = source_blocks_v3(text)
+    chunks = source_chunks_v3(blocks)
+    assert len(chunks) > 1
+    assert "".join(b["source_text"] for group in chunks for b in group) == text
+    assert blocks[0]["start"] == 0
+    assert blocks[-1]["end"] == len(text)
+
+
+def v3_fact(**changes):
+    return {
+        "evidence_id": "B1", "subject": "producer price index", "metric": "PRODUCER_PRICE",
+        "period": "MONTHLY", "value": "2.0", "change": "INCREASE", **changes,
+    }
+
+
+def v3_bind(text, **changes):
+    from tris_market_event_intelligence.economic_impact_cli import bind_fact_v3
+
+    block = {"text": text, "source_text": text}
+    return bind_fact_v3(v3_fact(**changes), {"B1": block}, "Economic release")
+
+
+def test_v3_rejects_metric_and_period_transfer():
+    from tris_market_event_intelligence.economic_impact_cli import conditional_effects_v3
+
+    fact = v3_bind("The producer price index month-on-month 2.0 increased.")
+    assert fact["metric"] == "PRODUCER_PRICE"
+    assert all(e["assessment"]["direction"] is None for e in conditional_effects_v3(fact))
+    with pytest.raises(ValueError, match="METRIC_SUBJECT_MISMATCH"):
+        v3_bind("The total output price index month-on-month 2.0 increased.",
+                subject="total output price index")
+    with pytest.raises(ValueError, match="VALUE_PERIOD_OR_SIGN_NOT_BOUND"):
+        v3_bind("The producer price index year-on-year 2.0 increased.")
+    with pytest.raises(ValueError, match="SUBJECT_NOT_IN_SOURCE_BLOCK"):
+        v3_bind("The producer price index month-on-month 2.0 increased.", subject="Apple")
+
+
+def test_v3_residential_price_is_not_corporate_financing_cost():
+    from tris_market_event_intelligence.economic_impact_cli import conditional_effects_v3
+
+    fact = v3_bind("Producer price index: residential electricity month-on-month 13.4 increased.",
+                   subject="residential electricity", value="13.4")
+    effects = conditional_effects_v3(fact)
+    assert len(effects) == 1
+    assert effects[0]["role"] == "SELLER"
+    assert effects[0]["channel"] == "REVENUE"
+    assert effects[0]["assessment"]["direction"] == "POSITIVE"
+    assert effects[0]["net_direction"] is None
+    assert effects[0]["assessment"]["magnitude"] is None
+
+
+def test_v3_policy_rate_cost_and_lending_offsets():
+    from tris_market_event_intelligence.economic_impact_cli import conditional_effects_v3
+
+    fact = v3_bind("The Committee decided to raise the target range for the federal funds rate "
+                   "by 1/4 percentage point to 3-3/4 to 4 percent.",
+                   subject="federal funds rate", metric="POLICY_RATE",
+                   period="EVENT", value="1/4")
+    effects = conditional_effects_v3(fact)
+    assert effects[0]["assessment"]["direction"] == "NEGATIVE"
+    assert effects[1]["channel"] == "DISCOUNT_RATE"
+    assert effects[2]["assessment"]["direction"] is None
+    with pytest.raises(ValueError, match="POLICY_RATE_CHANGE_NOT_BOUND"):
+        v3_bind("The Committee decided to raise the federal funds rate by 1/4 percentage point "
+                "to 4 percent.", subject="federal funds rate", metric="POLICY_RATE",
+                period="EVENT", value="4")
+
+
+def test_v3_regulatory_action_is_not_financing_cost():
+    from tris_market_event_intelligence.economic_impact_cli import conditional_effects_v3
+
+    fact = v3_bind("Order of Prohibition against a former employee of Example Bank, effective today.",
+                   subject="Example Bank", metric="REGULATORY_EVENT", period="EVENT",
+                   value=None, change="UNKNOWN")
+    effect = conditional_effects_v3(fact)[0]
+    assert effect["assessment"]["target"] == "Example Bank"
+    assert effect["channel"] == "OPERATIONAL_COMPLIANCE"
+    assert effect["assessment"]["direction"] is None
+    with pytest.raises(ValueError, match="REGULATORY_INSTITUTION_LINK_NOT_SUPPORTED"):
+        v3_bind("Order of Prohibition issued; Example Bank mentioned separately.",
+                subject="Example Bank", metric="REGULATORY_EVENT", period="EVENT",
+                value=None, change="UNKNOWN")
+
+
+def test_v3_bad_fact_does_not_discard_other_facts():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        extract_facts_v3,
+        source_blocks_v3,
+    )
+
+    class Adapter:
+        def chat(self, payload):
+            assert payload["format"]["properties"]["facts"]["maxItems"] == 4
+            return {"done_reason": "stop", "message": {"content": json.dumps({
+                "facts": [v3_fact(subject="Invented company"), v3_fact()],
+            })}}
+
+    article = {"articleId": 1, "bodySha256": "a" * 64, "title": "Economic release"}
+    blocks = source_blocks_v3("The producer price index month-on-month 2.0 increased.")
+    facts, issues, _ = extract_facts_v3(Adapter(), "gemma4:e2b", article, blocks, 1)
+    assert len(facts) == 1
+    assert issues == [{"chunk": 1, "row": 1, "detail": "SUBJECT_NOT_IN_SOURCE_BLOCK"}]
+
+
+def test_v3_rejects_price_to_volume_and_wrong_period():
+    with pytest.raises(ValueError, match="METRIC_SUBJECT_MISMATCH"):
+        v3_bind("Export price index month-on-month 2.0 increased.",
+                subject="Export price index", metric="EXPORT_VOLUME")
+    with pytest.raises(ValueError, match="VALUE_PERIOD_OR_SIGN_NOT_BOUND"):
+        v3_bind("The producer price index month-on-month 2.0 decreased.")
+
+
+def test_v3_binds_distinct_korean_comparison_periods():
+    text = ("생산자물가지수는 전월대비 0.2% 상승, 전년동월대비 7.7% 상승. "
+            "총산출물가지수는 전월대비 0.1% 하락.")
+    monthly = v3_bind(text, subject="생산자물가지수", value="0.2")
+    annual = v3_bind(text, subject="생산자물가지수", value="7.7", period="ANNUAL")
+    assert monthly["period"] == "MONTHLY"
+    assert annual["period"] == "ANNUAL"
+    with pytest.raises(ValueError, match="VALUE_PERIOD_OR_SIGN_NOT_BOUND"):
+        v3_bind(text, subject="생산자물가지수", value="7.7")
+    with pytest.raises(ValueError, match="METRIC_SUBJECT_MISMATCH"):
+        v3_bind(text, subject="총산출물가지수", value="0.1")
+
+
+def test_v3_binds_product_with_trailing_period():
+    text = "생산자물가지수: 주택용전력(13.4%) 등이 올라 전월대비 1.3% 상승"
+    fact = v3_bind(text, subject="주택용전력", value="13.4")
+    assert fact["change"] == "INCREASE"
+
+
+def test_v4_extracts_rate_change_without_model():
+    from tris_market_event_intelligence.economic_impact_cli import source_facts_v4
+
+    source = ("The Committee decided to raise       the target range for the federal funds rate by\n"
+              "\n1/4percentage point    to 3-3/4to 4percent.")
+    facts = source_facts_v4(source)
+    assert len(facts) == 1
+    fact = facts[0]
+    assert (fact["metric"], fact["value"], fact["change"]) == ("POLICY_RATE", "1/4", "INCREASE")
+    assert source[fact["source_start"]:fact["source_end"]] == fact["quote"]
+    assert source_facts_v4("The federal funds rate is 4 percent.") == []
+
+
+def test_v4_distinct_metrics_and_comparison_periods():
+    from tris_market_event_intelligence.economic_impact_cli import source_facts_v4
+
+    source = ("▣ 생산자물가지수는 전월대비 0.2%상승, 전년동월대비 7.7% 상승\n"
+              "▣ 국내공급물가지수는 전월대비 보합, 전년동월대비 8.5% 상승\n"
+              "▣ 총산출물가지수는 전월대비 0.1% 하락, 전년동월대비 14.7% 상승")
+    facts = source_facts_v4(source)
+    actual = {(f["metric"], f["period"], f["value"], f["change"]) for f in facts}
+    assert actual == {
+        ("PRODUCER_PRICE", "MONTHLY", "0.2", "INCREASE"),
+        ("PRODUCER_PRICE", "ANNUAL", "7.7", "INCREASE"),
+        ("SUPPLY_PRICE", "MONTHLY", None, "UNCHANGED"),
+        ("SUPPLY_PRICE", "ANNUAL", "8.5", "INCREASE"),
+        ("OUTPUT_PRICE", "MONTHLY", "0.1", "DECREASE"),
+        ("OUTPUT_PRICE", "ANNUAL", "14.7", "INCREASE"),
+    }
+
+
+def test_v4_extracts_trade_price_not_volume():
+    from tris_market_event_intelligence.economic_impact_cli import source_facts_v4
+
+    source = ("수출물가(원화기준)는 전월대비 3.7% 하락, 전년동월대비 42.4% 상승\n"
+              "수입물가(원화기준)는 전월대비 2.4% 하락, 전년동월대비 15.6% 상승\n"
+              "수출물량지수는 전년동월대비 25.9% 상승\n"
+              "수출물가지수 2023 2024 2025 100.1 101.2")
+    facts = source_facts_v4(source)
+    assert {(f["metric"], f["value"]) for f in facts} == {
+        ("EXPORT_PRICE", "3.7"), ("EXPORT_PRICE", "42.4"),
+        ("IMPORT_PRICE", "2.4"), ("IMPORT_PRICE", "15.6"),
+        ("EXPORT_VOLUME", "25.9"),
+    }
+
+
+def test_v4_product_exposure_and_regulatory_link():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        conditional_effects_v3,
+        source_facts_v4,
+    )
+
+    source = ("생산자물가지수는 전월대비 0.2% 상승\n"
+              "ㅇ 전력·가스·수도및폐기물 : 주택용전력(13.4%) 등이 올라 "
+              "전월대비 1.3% 상승")
+    facts = source_facts_v4(source)
+    item = next(f for f in facts if f["subject"] == "주택용전력")
+    assert item["value"] == "13.4"
+    assert len(conditional_effects_v3(item)) == 1
+    source = "Order of Prohibition against a former employee of Example Bank, effective today."
+    fact = source_facts_v4(source)[0]
+    assert fact["subject"] == "Example Bank"
+    assert conditional_effects_v3(fact)[0]["channel"] == "OPERATIONAL_COMPLIANCE"
+
+
+def test_v4_model_cannot_erase_facts_or_invent_target():
+    from tris_market_event_intelligence.economic_impact_cli import source_analysis_v4
+
+    class Adapter:
+        def chat(self, payload):
+            assert payload["format"]["properties"]["selected_ids"]["items"]["enum"] == [
+                "H1", "H2", "H3",
+            ]
+            return {"done_reason": "stop", "message": {"content": json.dumps({
+                "selected_ids": ["invented"], "explanation": "Unsupported.",
+            })}}
+
+    article = {"articleId": 7, "bodySha256": "a" * 64, "url": "https://example.com",
+               "publishedAt": "2026-01-01", "title": "Rate decision"}
+    brief = ("The Committee decided to raise the target range for the federal funds rate "
+             "by 1/4 percentage point to 4 percent.")
+    record = source_analysis_v4(Adapter(), "gemma4:e2b", article, brief)
+    assert record["rule_fact_count"] == 1
+    assert len(record["hypotheses"]) == 3
+    assert record["assessments"] == []
+    assert record["model_selection_status"] == "FAILED"
+    assert record["error"] == "MODEL_SELECTION_FAILED"
+
+
+def test_v4_valid_selection_stays_conditional():
+    from tris_market_event_intelligence.economic_impact_cli import source_analysis_v4
+
+    class Adapter:
+        def chat(self, payload):
+            return {"done_reason": "stop", "message": {"content": json.dumps({
+                "selected_ids": ["H1"], "explanation": "Floating rate debt costs rise conditionally.",
+            })}}
+
+    article = {"articleId": 7, "bodySha256": "a" * 64, "url": "https://example.com",
+               "publishedAt": "2026-01-01", "title": "Rate decision"}
+    brief = ("The Committee decided to raise the target range for the federal funds rate "
+             "by 1/4 percentage point to 4 percent.")
+    record = source_analysis_v4(Adapter(), "gemma4:e2b", article, brief)
+    assert record["assessments"][0]["direction"] == "NEGATIVE"
+    assert record["assessments"][0]["magnitude"] is None
+    assert record["model_selection_status"] == "SELECTED"
+    assert record["net_direction_verified"] is False
+    assert record["economic_accuracy_verified"] is False
