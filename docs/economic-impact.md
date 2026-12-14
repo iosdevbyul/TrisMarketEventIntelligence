@@ -515,3 +515,34 @@ abstentions, failures, conditional signs and missing materiality. Target
 counts are not accuracy; baseline and candidate see different derived
 representations of the same pinned original text. Existing magnitude
 thresholds, source database, prior predictions and market outcomes unchanged.
+
+
+## Basis-aware repair v5 (optional replay mode)
+
+Actual v4 at 9009458: 22 extracted fact rows, 3/4 completed model selections,
+9 conditional assessments, 3 signed channels, no magnitudes; three model
+calls, zero new baseline calls. One enforcement article had no extracted
+facts. Export/import prices in local and contract currencies were merged
+under the same subject, aggregate indices appeared as seller/buyer targets,
+and a contrast phrase was included in a product name. This is partial
+extraction recovery, not verified economic accuracy or market prediction.
+
+The optional basis-aware replay preserves explicit currency qualifications in
+fact identity and model input, excludes index-name buyers/sellers, distinguishes
+export revenue from import input costs, offers concrete product exposures before
+broad ambiguous effects, and recognizes additional explicit employer/caption
+and defined-bank patterns. These remain conditional hypotheses. No listed
+security or ETF proxy is approved automatically; existing reviewed mapping
+workflow is required. Unknown currency basis and contract-currency price
+changes do not imply local-currency direction. Missing real enforcement
+extraction remains a blocker until the actual original is replayed.
+
+```sh
+python -m tris_market_event_intelligence.economic_impact_cli causal-source-replay \
+  --db "$DATA/news.sqlite3" --previous "$DATA/economic-causal-source-v4" \
+  --output-dir "$DATA/economic-causal-source-v5" --model gemma4:e2b --basis-aware
+```
+
+Use unchanged v4 original source and baseline; at most one model call per
+article. Existing v4 mode remains reproducible. No market prices accessed,
+no magnitude threshold change, no new universe or independent performance claim.

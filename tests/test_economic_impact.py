@@ -1124,3 +1124,99 @@ def test_v4_valid_selection_stays_conditional():
     assert record["model_selection_status"] == "SELECTED"
     assert record["net_direction_verified"] is False
     assert record["economic_accuracy_verified"] is False
+
+
+def test_v5_currency_basis_distinguishes_equal_values_and_exposure():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        effects_v5,
+        source_facts_v4,
+    )
+
+    source = ("수출물가(원화기준)는 전월대비 3.7% 하락\n"
+              "수출물가(계약통화기준)는 전월대비 3.7% 하락\n"
+              "수입물가(원화기준)는 전월대비 2.4% 하락")
+    facts = source_facts_v4(source, basis_aware=True)
+    assert len(facts) == 3
+    assert [f["measurement_basis"] for f in facts] == ["KRW", "CONTRACT_CURRENCY", "KRW"]
+    first, second, third = [effects_v5(f)[0] for f in facts]
+    assert first["assessment"]["direction"] == "NEGATIVE"
+    assert second["assessment"]["direction"] is None
+    assert third["assessment"]["direction"] == "POSITIVE"
+    assert third["role"] == "BUYER"
+    assert first["market_price_eligible"] is False
+
+
+def test_v5_removes_index_sellers_and_contrast_prefix():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        effects_v5,
+        select_hypotheses_v5,
+        source_facts_v4,
+    )
+
+    source = ("생산자물가지수는 전월대비 0.2% 상승\n"
+              "ㅇ 공산품 : 화학제품(1.0%) 등이 올랐으나 컴퓨터·전자및광학기기(-1.7%) "
+              "등이 내려 전월대비 보합")
+    facts = source_facts_v4(source, basis_aware=True)
+    assert effects_v5(facts[0]) == []
+    assert {f["subject"] for f in facts} == {"생산자물가지수", "화학제품", "컴퓨터·전자및광학기기"}
+    hypotheses = select_hypotheses_v5(facts)
+    assert len(hypotheses) == 4
+    assert all("생산자물가지수" not in h["assessment"]["target"] for h in hypotheses)
+
+
+def test_v5_enforcement_caption_and_defined_institution():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        effects_v5,
+        source_facts_v4,
+    )
+
+    source = ("In the Matter of\nEXAMPLE PERSON\nA Former Teller at\n"
+              "EXAMPLE BANK\nCity, State\nOrder of Prohibition")
+    facts = source_facts_v4(source, basis_aware=True)
+    assert len(facts) == 1
+    assert facts[0]["subject"] == "EXAMPLE BANK"
+    assert effects_v5(facts[0])[0]["assessment"]["direction"] is None
+    source = ('Order of Prohibition. Example Bank, City, State (“Bank”) '
+              'formerly employed the respondent as a teller.')
+    facts = source_facts_v4(source, basis_aware=True)
+    assert len(facts) == 1
+    assert facts[0]["subject"] == "Example Bank"
+    assert source_facts_v4("Order of Prohibition. Example Bank mentioned.", basis_aware=True) == []
+
+
+def test_v5_prioritizes_current_exposure_and_keeps_alternative_basis():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        select_hypotheses_v5,
+        source_facts_v4,
+    )
+
+    source = ("수출물가(원화기준)는 전월대비 3.7% 하락, 전년동월대비 42.4% 상승\n"
+              "수출물가(계약통화기준)는 전월대비 2.2% 상승\n"
+              "수입물가(원화기준)는 전월대비 2.4% 하락")
+    facts = source_facts_v4(source, basis_aware=True)
+    assert len(facts) == 4
+    selected = select_hypotheses_v5(facts)
+    assert len(selected) == 2
+    assert all(h["source_fact"]["period"] == "MONTHLY" for h in selected)
+    assert all(h["source_fact"]["measurement_basis"] == "KRW" for h in selected)
+
+
+def test_v5_model_selected_exposure_is_not_market_mapping():
+    from tris_market_event_intelligence.economic_impact_cli import source_analysis_v4
+
+    class Adapter:
+        def chat(self, payload):
+            assert "measurement_basis" in payload["messages"][1]["content"]
+            return {"done_reason": "stop", "message": {"content": json.dumps({
+                "selected_ids": ["H1"], "explanation": "Import input costs decline conditionally.",
+            })}}
+
+    article = {"articleId": 7, "bodySha256": "a" * 64, "url": "https://example.com",
+               "publishedAt": "2026-01-01", "title": "Trade prices"}
+    record = source_analysis_v4(Adapter(), "gemma4:e2b", article,
+                                "수입물가(원화기준)는 전월대비 2.4% 하락", basis_aware=True)
+    assert record["context_mode"] == "source-causal-v5"
+    assert record["model_selection_status"] == "SELECTED"
+    assert record["assessments"][0]["direction"] == "POSITIVE"
+    assert record["market_price_eligible"] is False
+    assert record["net_direction_verified"] is False

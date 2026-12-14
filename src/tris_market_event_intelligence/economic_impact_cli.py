@@ -2212,17 +2212,19 @@ def sign_v4(value: str) -> str:
     return "UNCHANGED"
 
 
-def source_facts_v4(source: str) -> list[dict]:
+def source_facts_v4(source: str, *, basis_aware: bool = False) -> list[dict]:
     """Extract explicit facts from the original selected source, with exact offsets."""
     facts: list[dict] = []
     seen = set()
 
     def add(metric: str, subject: str, period: str, value: str | None,
-            change: str, start: int, end: int) -> None:
+            change: str, start: int, end: int, basis: str = "UNSPECIFIED") -> None:
         subject = re.sub(r"\s+", " ", subject).strip()
         if re.search(r"[가-힣]", subject):
             subject = compact_source_v3(subject)
         key = (metric, compact_source_v3(subject), period, value, change)
+        if basis_aware:
+            key = (*key, basis)
         if key in seen:
             return
         seen.add(key)
@@ -2232,6 +2234,10 @@ def source_facts_v4(source: str) -> list[dict]:
             "source_start": start, "source_end": end, "quote": source[start:end],
             "extraction_method": "EXPLICIT_SOURCE_PATTERN_V4",
         })
+        if basis_aware:
+            facts[-1].update(
+                measurement_basis=basis, extraction_method="EXPLICIT_SOURCE_PATTERN_V5",
+            )
 
     metric_re, labels = metric_pattern_v4()
     matches = list(metric_re.finditer(source))
@@ -2277,6 +2283,7 @@ def source_facts_v4(source: str) -> list[dict]:
             prefix, re.IGNORECASE,
         ):
             continue
+        basis = measurement_basis_v5(prefix) if basis_aware else "UNSPECIFIED"
         for observation in comparison.finditer(tail):
             if observation.start() != first.start():
                 between = tail[first.end():observation.start()]
@@ -2291,7 +2298,7 @@ def source_facts_v4(source: str) -> list[dict]:
             ):
                 continue
             add(metric, match.group(), period_v4(observation["period"]), value, change,
-                match.start(), match.end() + observation.end())
+                match.start(), match.end() + observation.end(), basis)
 
     # Korean narrative bullet: category : named items (change %) ... explicit
     # monthly/annual aggregate change. A price-product value is NOT that aggregate.
@@ -2339,6 +2346,8 @@ def source_facts_v4(source: str) -> list[dict]:
             else:
                 continue
             subject = item["subject"].strip()
+            if basis_aware:
+                subject = clean_product_subject_v5(subject)
             if not subject or len(subject) > 36:
                 continue
             add(metric, subject, period, value, change, match.start(),
@@ -2359,7 +2368,176 @@ def source_facts_v4(source: str) -> list[dict]:
                 continue
             add("REGULATORY_EVENT", match["name"], "EVENT", None, "UNKNOWN",
                 min(action.start(), match.start()), max(action.end(), match.end()))
+    if basis_aware:
+        for name, start, end in regulatory_institutions_v5(source):
+            add("REGULATORY_EVENT", name, "EVENT", None, "UNKNOWN", start, end)
     return facts
+
+
+SOURCE_CAUSAL_V5 = "source-causal-v5"
+
+
+def measurement_basis_v5(qualifier: str) -> str:
+    """Keep currency-denominated series distinct even when names and periods coincide."""
+    text = compact_source_v3(qualifier)
+    if re.search(r"계약통화|contractcurrency", text):
+        return "CONTRACT_CURRENCY"
+    if re.search(r"원화|koreanwon|krw", text):
+        return "KRW"
+    if re.search(r"달러|usd|dollar", text):
+        return "USD"
+    return "UNSPECIFIED"
+
+
+def clean_product_subject_v5(subject: str) -> str:
+    """Discard narrative connective prefixes rather than making them a product label."""
+    parts = re.split(
+        r"등이\s*(?:올랐으나|내렸으나|상승했으나|하락했으나)|"
+        r"올랐으나|내렸으나|상승했으나|하락했으나|반면(?:에)?",
+        subject,
+    )
+    return parts[-1].strip(" ,")
+
+
+def regulatory_institutions_v5(source: str) -> list[tuple[str, int, int]]:
+    """Recognize named institutions in enforcement captions and explicit employment prose.
+
+    A caption or employer link establishes association only, never a new bank fine.
+    """
+    action = re.search(r"order\s+of\s+prohibition|prohibition\s+order", source, re.IGNORECASE)
+    if action is None:
+        return []
+    # PDF captions may split affiliation and institution across lines, or name
+    # the institution as an institution-affiliated party rather than an employee.
+    role = (
+        r"(?i:\b(?:former\s+)?(?:employee|teller|institution[-\s]+affiliated\s+party)"
+        r"(?:\s+and\s+(?:an?\s+)?institution[-\s]+affiliated\s+party)?"
+        r"\s+(?:of|at|with|for)\s+(?:the\s+)?)"
+    )
+    name = (
+        r"(?P<name>[A-Z][A-Za-z&.'-]*(?:[ \t]+(?:[A-Z][A-Za-z&.'-]*|of|the)){0,7})"
+    )
+    terminator = r"(?=\s*[,;(\n]|\s*$)"
+    results = []
+    for match in re.finditer(role + name + terminator, source):
+        if abs(match.start() - action.start()) > 8000:
+            continue
+        results.append((match["name"], min(action.start(), match.start()),
+                        max(action.end(), match.end())))
+    # Official orders often introduce the institution as a defined legal party.
+    # Require both an explicit bank definition and employment evidence within
+    # the same small paragraph, not merely a bank mentioned anywhere in the PDF.
+    definition = re.compile(
+        r"(?P<name>(?:[A-Z][A-Za-z&.'-]*[ \t]+){0,5}Bank"
+        r"(?:[ \t]+of[ \t]+[A-Z][A-Za-z&.'-]*(?:[ \t]+[A-Z][A-Za-z&.'-]*){0,3})?)"
+        r"\s*(?:,\s*[^()\n]{0,100})?\s*\(\s*[\"“'](?:the\s+)?Bank[\"”']\s*\)"
+    )
+    for match in definition.finditer(source):
+        start, end = max(0, match.start() - 350), min(len(source), match.end() + 350)
+        context = source[start:end]
+        if not re.search(
+            r"employ(?:ee|ed|ment)|teller|institution[-\s]+affiliated\s+party",
+            context, re.IGNORECASE,
+        ):
+            continue
+        results.append((match["name"], min(action.start(), start), max(action.end(), end)))
+    return results
+
+
+def effects_v5(fact: dict) -> list[dict]:
+    """Name economic exposures, not buyers/sellers of statistical indices."""
+    metric = fact["metric"]
+    basis = fact.get("measurement_basis", "UNSPECIFIED")
+    aggregate = bool(metric_matches_v3(fact["subject"]))
+    if metric not in {"POLICY_RATE", "REGULATORY_EVENT"} and aggregate:
+        sign = {"INCREASE": "POSITIVE", "DECREASE": "NEGATIVE"}.get(fact["change"])
+        opposite = {"POSITIVE": "NEGATIVE", "NEGATIVE": "POSITIVE"}.get(sign)
+        if metric == "EXPORT_PRICE":
+            target = "Export businesses with sales denominated in the reported currency"
+            role, channel = "SELLER", "REVENUE"
+            direction = sign
+            mechanism = (
+                "The reported export selling-price movement changes unit sales revenue in "
+                "the reported currency at fixed quantity and product mix. Exchange rates, "
+                "costs and exporter-specific mix can reverse the net profit effect."
+            )
+        elif metric == "IMPORT_PRICE":
+            target = "Domestic businesses purchasing imported production inputs"
+            role, channel = "BUYER", "COST"
+            direction = opposite
+            mechanism = (
+                "The reported import-price movement changes purchase costs for exposed "
+                "importers in the reported currency, holding quantity and mix fixed. "
+                "Exchange rates, inventory and selling-price pass-through determine margins."
+            )
+        elif metric == "EXPORT_VOLUME":
+            target = "Export businesses with exposure to the reported shipment mix"
+            role, channel = "SELLER", "REVENUE"
+            direction = sign
+            mechanism = (
+                "Export volume measures shipments, not unit prices or company profit. "
+                "If the reported volume movement applies to an exporter, quantity affects "
+                "sales revenue at fixed selling prices and mix."
+            )
+        elif metric == "IMPORT_VOLUME":
+            target = "Domestic businesses exposed to imported goods"
+            role, channel, direction = "BUYER", "PROFIT", None
+            mechanism = (
+                "Import volume measures purchases, not profit or global demand. "
+                "Inventory, resale demand, import prices and margins determine the net effect."
+            )
+        else:
+            # The broad price index does not establish exposure of a specific
+            # seller, buyer, sector or company. Keep it as a fact, not a target.
+            return []
+        if basis == "CONTRACT_CURRENCY":
+            direction = None
+            mechanism += " Contract-currency prices alone do not determine local-currency cash flow."
+        if basis == "UNSPECIFIED" and metric in {"EXPORT_PRICE", "IMPORT_PRICE"}:
+            direction = None
+            mechanism += " The currency basis of this observation is not established."
+        assessment = Assessment(
+            target=target, has_impact=True, magnitude=None, direction=direction,
+            mechanism=mechanism, evidence_id=fact["evidence_id"],
+        ).model_dump()
+        effects = [{
+            "assessment": assessment, "role": role, "channel": channel,
+            "direction_scope": "CONDITIONAL_CHANNEL_ONLY", "net_direction": None,
+            "source_fact": fact,
+        }]
+    else:
+        effects = conditional_effects_v3(fact)
+    for effect in effects:
+        effect.update(
+            target_mapping_status="NEEDS_EXISTING_REVIEWED_MAPPING",
+            market_price_eligible=False, materiality_status="INSUFFICIENT_TARGET_EXPOSURE",
+        )
+    return effects
+
+
+def select_hypotheses_v5(facts: list[dict], limit: int = 18) -> list[dict]:
+    """Offer concrete product exposures and current local-currency changes first."""
+    effects = [effect for fact in facts for effect in effects_v5(fact)]
+    effects.sort(key=lambda e: (
+        e["source_fact"]["period"] == "ANNUAL",
+        e["source_fact"].get("measurement_basis") == "CONTRACT_CURRENCY",
+        e["assessment"]["direction"] is None,
+        e["source_fact"]["source_start"],
+    ))
+    priority = []
+    seen = set()
+    # Offer the strongest current representative per economic exposure first;
+    # keep alternative periods/bases visible in the full fact record.
+    for effect in effects:
+        key = (effect["assessment"]["target"], effect["role"], effect["channel"])
+        if key not in seen:
+            seen.add(key)
+            priority.append(effect)
+    return [
+        {**effect, "hypothesis_id": f"H{i + 1}"}
+        for i, effect in enumerate(priority[:limit])
+    ]
+
 
 
 def select_hypotheses_v4(facts: list[dict], limit: int = 18) -> list[dict]:
@@ -2397,13 +2575,15 @@ V4_SYSTEM = (
 )
 
 
-def source_analysis_v4(adapter: LocalAIAdapter, model: str, article: dict, brief: str) -> dict:
-    facts = source_facts_v4(brief)
-    hypotheses = select_hypotheses_v4(facts)
+def source_analysis_v4(adapter: LocalAIAdapter, model: str, article: dict, brief: str,
+                       *, basis_aware: bool = False) -> dict:
+    version = SOURCE_CAUSAL_V5 if basis_aware else SOURCE_CAUSAL_V4
+    facts = source_facts_v4(brief, basis_aware=basis_aware)
+    hypotheses = select_hypotheses_v5(facts) if basis_aware else select_hypotheses_v4(facts)
     record = {
         "article_id": article["articleId"], "body_sha256": article["bodySha256"],
         "source": article["url"], "published_at": article["publishedAt"], "model": model,
-        "context_mode": SOURCE_CAUSAL_V4, "summary": brief,
+        "context_mode": version, "summary": brief,
         "input_sha256": digest(json.dumps({
             "title": article["title"], "summary": brief,
         }, ensure_ascii=False, sort_keys=True).encode()),
@@ -2415,6 +2595,9 @@ def source_analysis_v4(adapter: LocalAIAdapter, model: str, article: dict, brief
         "market_returns_analyzed": False, "direction_scope": "CONDITIONAL_CHANNEL_ONLY",
         "net_direction_verified": False, "magnitude_status": "UNRESOLVED_TARGET_MATERIALITY",
     }
+    if basis_aware:
+        record["market_price_eligible"] = False
+        record["market_target_mapping_status"] = "NEEDS_EXISTING_REVIEWED_MAPPING"
     if not hypotheses:
         record["error"] = "NO_EXPLICIT_SUPPORTED_HYPOTHESES"
         return record
@@ -2436,9 +2619,11 @@ def source_analysis_v4(adapter: LocalAIAdapter, model: str, article: dict, brief
         "fact": {k: h["source_fact"][k] for k in (
             "subject", "metric", "period", "value", "change",
         )},
+        **({"measurement_basis": h["source_fact"]["measurement_basis"]}
+           if basis_aware else {}),
     } for h in hypotheses]}
     with capture_inference(
-        SOURCE_CAUSAL_V4, [article["articleId"], article["bodySha256"], model],
+        version, [article["articleId"], article["bodySha256"], model],
     ) as receipts:
         response = adapter.chat({
             "model": model, "stream": False, "think": False, "format": schema,
@@ -2491,7 +2676,8 @@ def source_analysis_v4(adapter: LocalAIAdapter, model: str, article: dict, brief
     return record
 
 
-def causal_source_replay_v4(db: Path, previous: Path, output: Path, model: str) -> None:
+def causal_source_replay_v4(db: Path, previous: Path, output: Path, model: str,
+                            *, basis_aware: bool = False) -> None:
     """Use exact v3 source inputs and sealed control; no repeated control inference."""
     packets, _ = causal_review_packets(previous)
     controls = checked_records(previous / "baseline")
@@ -2523,8 +2709,9 @@ def causal_source_replay_v4(db: Path, previous: Path, output: Path, model: str) 
     for article, control, brief, selection in selected:
         name = f"{article['articleId']}.json"
         (control_dir / name).write_bytes((previous / "baseline" / name).read_bytes())
-        print(f"Article {article['articleId']}: source-causal-v4", flush=True)
-        candidate = source_analysis_v4(adapter, model, article, brief)
+        version = SOURCE_CAUSAL_V5 if basis_aware else SOURCE_CAUSAL_V4
+        print(f"Article {article['articleId']}: {version}", flush=True)
+        candidate = source_analysis_v4(adapter, model, article, brief, basis_aware=basis_aware)
         candidate["source_selection"] = selection
         atomic_json(candidate_dir / name, candidate)
         pairs.append({
@@ -2541,9 +2728,19 @@ def causal_source_replay_v4(db: Path, previous: Path, output: Path, model: str) 
                 "inference_attempts": candidate["inference_attempts"],
                 "facts_extracted": [{k: f[k] for k in (
                     "subject", "metric", "period", "value", "change",
+                    *(("measurement_basis",) if basis_aware else ()),
                 )} for f in candidate["facts"]],
                 "assessments": candidate["assessments"],
                 "diagnostics": candidate["diagnostics"],
+                **({"market_price_eligible": False,
+                    "market_target_mapping_status": candidate["market_target_mapping_status"],
+                    "selected_hypotheses": [
+                        {"id": h["hypothesis_id"], "role": h["role"], "channel": h["channel"],
+                         "fact": h["source_fact"]["evidence_id"],
+                         "basis": h["source_fact"]["measurement_basis"]}
+                        for h in candidate["hypotheses"]
+                        if h["hypothesis_id"] in candidate["selected_ids"]
+                    ]} if basis_aware else {}),
             },
         })
     (output / "source-review.json").write_bytes((previous / "source-review.json").read_bytes())
@@ -2553,7 +2750,8 @@ def causal_source_replay_v4(db: Path, previous: Path, output: Path, model: str) 
     if baseline_hash != digest((previous / "baseline" / "manifest.json").read_bytes()):
         raise ValueError("Reused control manifest differs")
     report = {
-        "version": SOURCE_CAUSAL_V4, "pairs": pairs, "requested_articles": len(selected),
+        "version": SOURCE_CAUSAL_V5 if basis_aware else SOURCE_CAUSAL_V4,
+        "pairs": pairs, "requested_articles": len(selected),
         "processed_articles": len(pairs), "baseline_reused": True,
         "baseline_new_inference_calls": 0, "summary_new_inference_calls": 0,
         "baseline_manifest_sha256": baseline_hash,
@@ -2615,9 +2813,11 @@ def main() -> None:
     direct.add_argument("--previous", type=Path, required=True)
     direct.add_argument("--output-dir", type=Path, required=True)
     direct.add_argument("--model", default="gemma4:e2b")
+    direct.add_argument("--basis-aware", action="store_true")
     args = parser.parse_args()
     if args.command == "causal-source-replay":
-        causal_source_replay_v4(args.db, args.previous, args.output_dir, args.model)
+        causal_source_replay_v4(args.db, args.previous, args.output_dir, args.model,
+                                basis_aware=args.basis_aware)
     elif args.command == "causal-source-repair":
         causal_source_repair(args.db, args.previous, args.output_dir, args.model)
     elif args.command == "causal-replay":
