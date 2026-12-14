@@ -2428,8 +2428,8 @@ def regulatory_institutions_v5(source: str) -> list[tuple[str, int, int]]:
     # Require both an explicit bank definition and employment evidence within
     # the same small paragraph, not merely a bank mentioned anywhere in the PDF.
     definition = re.compile(
-        r"(?P<name>(?:[A-Z][A-Za-z&.'-]*[ \t]+){0,5}Bank"
-        r"(?:[ \t]+of[ \t]+[A-Z][A-Za-z&.'-]*(?:[ \t]+[A-Z][A-Za-z&.'-]*){0,3})?)"
+        r"(?<![A-Za-z])(?P<name>(?:[A-Z][A-Za-z&'-]*[ \t]+){0,5}Bank"
+        r"(?:[ \t]+of[ \t]+[A-Z][A-Za-z&'-]*(?:[ \t]+[A-Z][A-Za-z&'-]*){0,3})?)"
         r"\s*(?:,\s*[^()\n]{0,100})?\s*\(\s*[\"“'](?:the\s+)?Bank[\"”']\s*\)"
     )
     for match in definition.finditer(source):
