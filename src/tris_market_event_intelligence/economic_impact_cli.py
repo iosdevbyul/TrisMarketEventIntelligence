@@ -3210,8 +3210,8 @@ def existing_instrument_options(article: dict, facts: list[dict],
     is_korean = (source.startswith("bok_") or source == "bok"
                  or hostname == "bok.or.kr" or hostname.endswith(".bok.or.kr"))
     is_us = (source.startswith(("fed_", "bls_"))
-             or hostname == "federalreserve.gov" or hostname.endswith(".federalreserve.gov")
-             or hostname == "bls.gov" or hostname.endswith(".bls.gov"))
+             or hostname in {"federalreserve.gov", "bls.gov"}
+             or hostname.endswith((".federalreserve.gov", ".bls.gov")))
     if is_korean and is_us:
         return []
     if is_korean:
