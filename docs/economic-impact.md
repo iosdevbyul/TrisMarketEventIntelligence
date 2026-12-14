@@ -651,3 +651,41 @@ python -m tris_market_event_intelligence.economic_impact_cli evaluate-instrument
 Do not treat realized price agreement as validation of an economic
 draft. Review candidate exposures and coverage, and establish a
 matched comparison before claiming performance improvement.
+
+
+## Actual instrument pilot: poor forecast accuracy and metrics correction
+
+The operator executed the four-case pilot at 6b20477: three inference
+calls, six instrument hypotheses, twelve actual H1/H5 price comparisons.
+Bank of Hawaii had no existing direct issuer mapping. At each horizon,
+five forecasts made an explicit direction and one abstained; one
+absolute and one relative direction matched (20% of five; 16.7% of all
+six observed windows). Six NEUTRAL rows across horizons had one absolute
+match and zero relative matches. Four DOWN rows had one absolute and two
+relative matches. There were no UP predictions. These are exposed
+historical development cases, not independent improvement evidence.
+
+The existing official-archive metrics aggregator enumerated only
+SAME_DAY_CAPTURE and LATER_ARCHIVE_CAPTURE_UNVERIFIED, omitting all
+twelve HISTORICAL_STORED_PUBLICATION_UNVERIFIED rows. The instrument
+pilot now reports dynamic timing groups, per-horizon and per-prediction
+summaries, confusion matrices, explicit abstentions and unavailable price
+windows. The shared archive validator and scoring threshold/window remain
+unchanged. The actual twelve directional labels are regression fixtures.
+
+The sealed original report can be corrected by an append-only metrics
+audit; no model call, price reload, forecast replacement, or relabeling:
+
+```sh
+python -m tris_market_event_intelligence.economic_impact_cli audit-instrument-pilot \
+  --output-dir "$DATA/economic-instrument-pilot-v1"
+```
+
+The source-fact/economic-quality issues remain: uncertainty expressed
+as NEUTRAL on trade/producer price cases; article 63 references F5/F6
+as falling output prices even though F5 is monthly down and F6 annual up;
+rate tightening did not imply a falling broad index. Do not retune
+neutral thresholds, relabel exposed forecasts, or claim economic accuracy
+from prices. Magnitude and matched baseline remain unresolved. Separate
+review and scope approval are required before advancing to new
+prediction rules or independent validation.

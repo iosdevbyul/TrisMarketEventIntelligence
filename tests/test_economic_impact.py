@@ -1545,3 +1545,140 @@ def test_pilot_evaluation_refuses_unsealed_or_changed_records(tmp_path, monkeypa
     })
     with pytest.raises(ValueError, match="Incomplete pilot record coverage"):
         cli.evaluate_instrument_pilot(tmp_path, tmp_path / "prices.csv")
+
+
+# Actual historical instrument pilot labels from the operator's sealed result
+# at 6b20477. Do not recompute thresholds or relabel the model output.
+ACTUAL_PILOT_LABELS = (
+    (100, "^KS11", "XKRX", "bok_all", 1, "NEUTRAL", "NEUTRAL", "DOWN", "2026-09-16", "2026-09-17"),
+    (100, "^KS11", "XKRX", "bok_all", 5, "NEUTRAL", "UP", "UP", "2026-09-16", "2026-09-23"),
+    (100, "^KQ11", "XKRX", "bok_all", 1, "NEUTRAL", "UP", "UP", "2026-09-16", "2026-09-17"),
+    (100, "^KQ11", "XKRX", "bok_all", 5, "NEUTRAL", "UP", "DOWN", "2026-09-16", "2026-09-23"),
+    (5, "^GSPC", "XNYS", "fed_monetary", 1, "DOWN", "UP", "UP", "2026-09-17", "2026-09-18"),
+    (5, "^GSPC", "XNYS", "fed_monetary", 5, "DOWN", "UP", "UP", "2026-09-17", "2026-09-24"),
+    (5, "XLF", "XNYS", "fed_monetary", 1, "DOWN", "NEUTRAL", "DOWN", "2026-09-17", "2026-09-18"),
+    (5, "XLF", "XNYS", "fed_monetary", 5, "DOWN", "DOWN", "DOWN", "2026-09-17", "2026-09-24"),
+    (63, "^KS11", "XKRX", "bok_all", 1, "UNCERTAIN", "UP", "UP", "2026-10-22", "2026-10-23"),
+    (63, "^KS11", "XKRX", "bok_all", 5, "UNCERTAIN", "UP", "UP", "2026-10-22", "2026-10-29"),
+    (63, "^KQ11", "XKRX", "bok_all", 1, "NEUTRAL", "DOWN", "DOWN", "2026-10-22", "2026-10-23"),
+    (63, "^KQ11", "XKRX", "bok_all", 5, "NEUTRAL", "DOWN", "DOWN", "2026-10-22", "2026-10-29"),
+)
+
+
+def actual_pilot_label_rows():
+    keys = ("articleId", "symbol", "market", "source", "horizon", "prediction",
+            "actualDirection", "relativeActualDirection", "entryDay", "exitDay")
+    return [
+        {**dict(zip(keys, values, strict=True)),
+         "timing": "HISTORICAL_STORED_PUBLICATION_UNVERIFIED", "status": "SCORED"}
+        for values in ACTUAL_PILOT_LABELS
+    ]
+
+
+def test_actual_instrument_pilot_metrics_include_all_twelve_rows():
+    from tris_market_event_intelligence.economic_impact_cli import instrument_pilot_metrics
+    from tris_market_event_intelligence.source_integrity_research_cli import pilot_metrics
+
+    rows = actual_pilot_label_rows()
+    assert sum(m["forecastPairs"] for m in pilot_metrics(rows).values()) == 0
+    metrics = instrument_pilot_metrics(rows)
+    overall = metrics["overall"]
+    assert overall["forecastPairs"] == overall["scored"] == 12
+    assert overall["decided"] == 10
+    assert overall["abstained"] == 2
+    assert overall["decisionCoverage"] == pytest.approx(10 / 12)
+    for h in ("H1", "H5"):
+        group = metrics["byHorizon"][h]
+        assert group["scored"] == 6
+        assert group["decided"] == 5
+        assert group["abstained"] == 1
+        assert group["absolute"]["correct"] == group["relative"]["correct"] == 1
+        assert group["absolute"]["accuracy"] == group["relative"]["accuracy"] == 0.2
+        assert group["absolute"]["hitRateIncludingAbstentions"] == pytest.approx(1 / 6)
+        assert metrics["byTimingAndHorizon"][
+            f"HISTORICAL_STORED_PUBLICATION_UNVERIFIED:{h}"
+        ] == group
+    neutral = metrics["byPrediction"]["NEUTRAL"]
+    assert neutral["decided"] == 6
+    assert neutral["absolute"]["correct"] == 1
+    assert neutral["relative"]["correct"] == 0
+    assert metrics["byPrediction"]["UNCERTAIN"]["absolute"]["accuracy"] is None
+    assert metrics["byPrediction"]["DOWN"]["relative"]["correct"] == 2
+
+
+def test_instrument_pilot_metrics_preserve_missing_price_and_abstention():
+    from tris_market_event_intelligence.economic_impact_cli import instrument_pilot_metrics
+
+    rows = actual_pilot_label_rows()[:1]
+    rows.append({**rows[0], "horizon": 5, "status": "UNAVAILABLE_WINDOW",
+                 "actualDirection": None, "relativeActualDirection": None,
+                 "entryDay": None, "exitDay": None})
+    metrics = instrument_pilot_metrics(rows)
+    assert metrics["overall"]["forecastPairs"] == 2
+    assert metrics["overall"]["scored"] == metrics["overall"]["decided"] == 1
+    assert metrics["overall"]["unscored"] == 1
+    assert metrics["byHorizon"]["H5"]["absolute"]["accuracy"] is None
+    assert instrument_pilot_metrics([])["overall"]["absolute"]["accuracy"] is None
+
+
+def test_instrument_pilot_audit_repairs_metrics_without_new_prices_or_forecasts(tmp_path, monkeypatch):
+    from tris_market_event_intelligence import autonomous_continuous_learning_cli as engine
+    from tris_market_event_intelligence import economic_impact_cli as cli
+    from tris_market_event_intelligence import source_integrity_research_cli as integrity
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Audit must not read prices or run inference")
+
+    monkeypatch.setattr(integrity, "score_pilot", forbidden)
+    monkeypatch.setattr(cli, "LocalAIAdapter", forbidden)
+    rows = actual_pilot_label_rows()
+    selected, forecasts, economics = [], [], []
+    for article_id in (100, 5, 63):
+        subset = [r for r in rows if r["articleId"] == article_id and r["horizon"] == 1]
+        options = [{"symbol": r["symbol"], "market": r["market"]} for r in subset]
+        selected.append({
+            "articleId": article_id, "source": subset[0]["source"], "timing": subset[0]["timing"],
+            "packet": {"instruments": options},
+        })
+    plan = engine.seal(tmp_path / "plan.json", {"policy": cli.INSTRUMENT_PILOT, "selected": selected})
+    for article in selected:
+        article_id = article["articleId"]
+        identity = {"articleId": article_id, "planSha256": plan["recordSha256"]}
+        subset = [r for r in rows if r["articleId"] == article_id and r["horizon"] == 1]
+        forecasts.append(engine.seal(tmp_path / "market" / f"{article_id}.json", {
+            "identity": identity, "forecasts": [
+                {"instrument": inst, "direction": row["prediction"]}
+                for inst, row in zip(article["packet"]["instruments"], subset, strict=True)
+            ],
+        }))
+        economics.append(engine.seal(tmp_path / "economic" / f"{article_id}.json", {
+            "identity": identity, "candidates": [],
+        }))
+    market = engine.seal(tmp_path / "market-forecasts.json", {
+        "planSha256": plan["recordSha256"], "records": forecasts, "evaluationPricesRead": False,
+    })
+    engine.seal(tmp_path / "economic-drafts.json", {
+        "planSha256": plan["recordSha256"], "records": economics,
+    })
+    evaluation = {"rows": rows, "metrics": integrity.pilot_metrics(rows),
+                  "pricesSha256": "a" * 64, "marketReturnsAnalyzed": True}
+    engine.seal(tmp_path / "market-evaluation.json", {
+        "policy": cli.INSTRUMENT_PILOT, "planSha256": plan["recordSha256"],
+        "forecastSha256": market["recordSha256"], "evaluation": evaluation,
+    })
+    paths = [tmp_path / name for name in ("plan.json", "market-forecasts.json",
+                                         "economic-drafts.json", "market-evaluation.json")]
+    original = [p.read_bytes() for p in paths]
+    cli.audit_instrument_pilot(tmp_path)
+    cli.audit_instrument_pilot(tmp_path)
+    assert [p.read_bytes() for p in paths] == original
+    audit = engine.read(tmp_path / "market-metrics-audit-v2.json")
+    assert audit["omittedRowsInLegacyMetrics"] == 12
+    assert audit["newInferenceCalls"] == audit["newPriceReads"] == 0
+    assert audit["metrics"]["overall"]["absolute"]["accuracy"] == 0.2
+    with pytest.raises(ValueError, match="Incomplete evaluation row coverage"):
+        cli.validate_instrument_evaluation_rows(plan, market, {**evaluation, "rows": rows[:-1]})
+    with pytest.raises(ValueError, match="differs from sealed forecast"):
+        cli.validate_instrument_evaluation_rows(plan, market, {
+            **evaluation, "rows": [{**rows[0], "prediction": "UP"}, *rows[1:]],
+        })

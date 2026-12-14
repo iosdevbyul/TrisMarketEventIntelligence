@@ -3437,10 +3437,9 @@ def causal_instrument_pilot(db: Path, previous: Path, output: Path, model: str,
     }, ensure_ascii=False))
 
 
-def evaluate_instrument_pilot(output: Path, prices: Path) -> None:
-    """Reuse the existing H1/H5 price validator only after forecasts are sealed."""
+def load_instrument_pilot(output: Path) -> tuple[dict, dict, dict]:
+    """Verify the sealed plan and both separate prediction artifacts."""
     from tris_market_event_intelligence import autonomous_continuous_learning_cli as engine
-    from tris_market_event_intelligence.source_integrity_research_cli import score_pilot
 
     plan = engine.read(output / "plan.json")
     economic = engine.read(output / "economic-drafts.json")
@@ -3467,7 +3466,164 @@ def evaluate_instrument_pilot(output: Path, prices: Path) -> None:
                 for forecast in record["forecasts"]:
                     if forecast["instrument"] not in allowed:
                         raise ValueError("Forecast instrument not in sealed plan")
+
+    return plan, economic, forecasts
+
+
+PILOT_METRICS_VERSION = "instrument-pilot-metrics-v2"
+PILOT_DIRECTION_LABELS = ("UP", "DOWN", "NEUTRAL")
+
+
+def instrument_pilot_metrics(rows: list[dict]) -> dict:
+    """Summarize observed rows without excluding new source timing categories.
+
+    SCORED means price data exists, not that the AI made a directional
+    prediction. UNCERTAIN is abstention, NEUTRAL is an explicit prediction.
+    Do not change the underlying return windows or direction labels.
+    """
+    def summarize(group: list[dict]) -> dict:
+        scored = [r for r in group if r["status"] == "SCORED"]
+        decided = [r for r in scored if r["prediction"] != "UNCERTAIN"]
+        abstained = len(scored) - len(decided)
+
+        def direction_stats(actual_key: str) -> dict:
+            matrix = {actual: {p: 0 for p in (*PILOT_DIRECTION_LABELS, "UNCERTAIN")}
+                      for actual in PILOT_DIRECTION_LABELS}
+            for row in scored:
+                matrix[row[actual_key]][row["prediction"]] += 1
+            correct = sum(r["prediction"] == r[actual_key] for r in decided)
+            return {
+                "correct": correct, "incorrect": len(decided) - correct,
+                "accuracy": correct / len(decided) if decided else None,
+                "hitRateIncludingAbstentions": correct / len(scored) if scored else None,
+                "confusionActualByPrediction": matrix,
+            }
+
+        return {
+            "forecastPairs": len(group), "scored": len(scored),
+            "unscored": len(group) - len(scored), "decided": len(decided),
+            "abstained": abstained,
+            "decisionCoverage": len(decided) / len(scored) if scored else None,
+            "absolute": direction_stats("actualDirection"),
+            "relative": direction_stats("relativeActualDirection"),
+            "uniquePriceWindows": len({
+                (r["market"], r["symbol"], r["entryDay"], r["exitDay"]) for r in scored
+            }),
+        }
+
+    for row in rows:
+        if (row["horizon"] not in (1, 5)
+                or not isinstance(row["timing"], str) or not row["timing"]
+                or row["prediction"] not in (*PILOT_DIRECTION_LABELS, "UNCERTAIN")):
+            raise ValueError("Invalid instrument pilot evaluation row")
+        if row["status"] == "SCORED" and (
+            row["actualDirection"] not in PILOT_DIRECTION_LABELS
+            or row["relativeActualDirection"] not in PILOT_DIRECTION_LABELS
+            or not row["entryDay"] or not row["exitDay"]
+        ):
+            raise ValueError("Invalid scored pilot direction/window")
+    timings = sorted({r["timing"] for r in rows})
+    by_timing = {
+        f"{timing}:H{horizon}": summarize([
+            r for r in rows if r["timing"] == timing and r["horizon"] == horizon
+        ])
+        for timing in timings for horizon in (1, 5)
+    }
+    return {
+        "version": PILOT_METRICS_VERSION, "overall": summarize(rows),
+        "byHorizon": {
+            f"H{horizon}": summarize([r for r in rows if r["horizon"] == horizon])
+            for horizon in (1, 5)
+        },
+        "byTimingAndHorizon": by_timing,
+        "byPrediction": {
+            label: summarize([r for r in rows if r["prediction"] == label])
+            for label in (*PILOT_DIRECTION_LABELS, "UNCERTAIN")
+        },
+    }
+
+
+def validate_instrument_evaluation_rows(plan: dict, forecasts: dict, evaluation: dict) -> None:
+    """Require one unchanged evaluation row for each sealed target and horizon."""
+    if forecasts["evaluationPricesRead"] is not False:
+        raise ValueError("Expected price-independent sealed forecasts")
+    by_id = {a["articleId"]: a for a in plan["selected"]}
+    expected = {}
+    for record in forecasts["records"]:
+        article_id = record["identity"]["articleId"]
+        article = by_id[article_id]
+        for forecast in record["forecasts"]:
+            inst = forecast["instrument"]
+            for horizon in (1, 5):
+                key = (article_id, inst["market"], inst["symbol"], horizon)
+                if key in expected:
+                    raise ValueError("Duplicate sealed target/horizon")
+                expected[key] = (forecast["direction"], article["source"], article["timing"])
+    seen = set()
+    for row in evaluation["rows"]:
+        key = (row["articleId"], row["market"], row["symbol"], row["horizon"])
+        if key in seen or expected.get(key) != (row["prediction"], row["source"], row["timing"]):
+            raise ValueError("Evaluation row differs from sealed forecast")
+        seen.add(key)
+    if seen != set(expected):
+        raise ValueError("Incomplete evaluation row coverage")
+    if evaluation["marketReturnsAnalyzed"] != any(
+        r["status"] == "SCORED" for r in evaluation["rows"]
+    ):
+        raise ValueError("Evaluation price coverage mismatch")
+
+
+def audit_instrument_pilot(output: Path) -> None:
+    """Repair the metric view of a sealed evaluation; no inference or price reads."""
+    from tris_market_event_intelligence import autonomous_continuous_learning_cli as engine
+
+    plan, economic, forecasts = load_instrument_pilot(output)
+    original = engine.read(output / "market-evaluation.json")
+    if (original["policy"] != INSTRUMENT_PILOT
+            or original["planSha256"] != plan["recordSha256"]
+            or original["forecastSha256"] != forecasts["recordSha256"]):
+        raise ValueError("Evaluation artifact binding mismatch")
+    evaluation = original["evaluation"]
+    validate_instrument_evaluation_rows(plan, forecasts, evaluation)
+    metrics = instrument_pilot_metrics(evaluation["rows"])
+    legacy_metrics = evaluation["metrics"]
+    # Distinguish a report bug from a prediction failure. Do not replace
+    # existing results or claim that relabeling an abstention improves accuracy.
+    if legacy_metrics.get("version") == PILOT_METRICS_VERSION:
+        if legacy_metrics != metrics:
+            raise ValueError("Stored v2 metrics disagree with evaluation rows")
+        legacy_count = metrics["overall"]["forecastPairs"]
+    else:
+        legacy_count = sum(m["forecastPairs"] for m in legacy_metrics.values())
+    report = engine.seal(output / "market-metrics-audit-v2.json", {
+        "policy": PILOT_METRICS_VERSION, "planSha256": plan["recordSha256"],
+        "forecastSha256": forecasts["recordSha256"],
+        "economicDraftsSha256": economic["recordSha256"],
+        "evaluationSha256": original["recordSha256"],
+        "pricesSha256": evaluation["pricesSha256"],
+        "legacyAggregatedRows": legacy_count,
+        "omittedRowsInLegacyMetrics": len(evaluation["rows"]) - legacy_count,
+        "metrics": metrics, "newInferenceCalls": 0, "newPriceReads": 0,
+        "forecastRecordsModified": False, "evaluationRowsModified": False,
+        "economicAccuracyVerified": False, "historicalResearchOnly": True,
+        "pointInTimeQualified": False, "matchedBaselineAccuracy": None,
+        "trainingEligible": False, "promotionAllowed": False,
+    })
+    print(json.dumps(report, ensure_ascii=False))
+
+
+def evaluate_instrument_pilot(output: Path, prices: Path) -> None:
+    """Reuse the existing H1/H5 price validator only after forecasts are sealed."""
+    from tris_market_event_intelligence import autonomous_continuous_learning_cli as engine
+    from tris_market_event_intelligence.source_integrity_research_cli import score_pilot
+
+    plan, _, forecasts = load_instrument_pilot(output)
+    if (output / "market-evaluation.json").exists():
+        raise ValueError("Evaluation already sealed; use audit-instrument-pilot")
     evaluation = score_pilot(plan, forecasts, prices)
+    validate_instrument_evaluation_rows(plan, forecasts, evaluation)
+    evaluation["metrics"] = instrument_pilot_metrics(evaluation["rows"])
+
     report = engine.seal(output / "market-evaluation.json", {
         "policy": INSTRUMENT_PILOT, "planSha256": plan["recordSha256"],
         "forecastSha256": forecasts["recordSha256"], "evaluation": evaluation,
@@ -3539,11 +3695,15 @@ def main() -> None:
     pilot_score = sub.add_parser("evaluate-instrument-pilot")
     pilot_score.add_argument("--output-dir", type=Path, required=True)
     pilot_score.add_argument("--prices", type=Path, required=True)
+    pilot_audit = sub.add_parser("audit-instrument-pilot")
+    pilot_audit.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "causal-instrument-pilot":
         causal_instrument_pilot(args.db, args.previous, args.output_dir, args.model, args.mappings)
     elif args.command == "evaluate-instrument-pilot":
         evaluate_instrument_pilot(args.output_dir, args.prices)
+    elif args.command == "audit-instrument-pilot":
+        audit_instrument_pilot(args.output_dir)
     elif args.command == "repair-failed-affiliations":
         repair_failed_affiliations(args.db, args.previous, args.output_dir)
     elif args.command == "causal-source-replay":
