@@ -2212,7 +2212,8 @@ def sign_v4(value: str) -> str:
     return "UNCHANGED"
 
 
-def source_facts_v4(source: str, *, basis_aware: bool = False) -> list[dict]:
+def source_facts_v4(source: str, *, basis_aware: bool = False,
+                    source_repair: bool = False) -> list[dict]:
     """Extract explicit facts from the original selected source, with exact offsets."""
     facts: list[dict] = []
     seen = set()
@@ -2284,6 +2285,9 @@ def source_facts_v4(source: str, *, basis_aware: bool = False) -> list[dict]:
         ):
             continue
         basis = measurement_basis_v5(prefix) if basis_aware else "UNSPECIFIED"
+        quote_start = match.start()
+        if source_repair:
+            basis, quote_start = currency_context_v6(source, match.start(), prefix)
         for observation in comparison.finditer(tail):
             if observation.start() != first.start():
                 between = tail[first.end():observation.start()]
@@ -2298,7 +2302,7 @@ def source_facts_v4(source: str, *, basis_aware: bool = False) -> list[dict]:
             ):
                 continue
             add(metric, match.group(), period_v4(observation["period"]), value, change,
-                match.start(), match.end() + observation.end(), basis)
+                quote_start, match.end() + observation.end(), basis)
 
     # Korean narrative bullet: category : named items (change %) ... explicit
     # monthly/annual aggregate change. A price-product value is NOT that aggregate.
@@ -2371,6 +2375,9 @@ def source_facts_v4(source: str, *, basis_aware: bool = False) -> list[dict]:
     if basis_aware:
         for name, start, end in regulatory_institutions_v5(source):
             add("REGULATORY_EVENT", name, "EVENT", None, "UNKNOWN", start, end)
+    if source_repair:
+        for fact in facts:
+            fact["extraction_method"] = "EXPLICIT_SOURCE_PATTERN_V6"
     return facts
 
 
@@ -2540,6 +2547,176 @@ def select_hypotheses_v5(facts: list[dict], limit: int = 18) -> list[dict]:
 
 
 
+SOURCE_CAUSAL_V6 = "source-causal-v6"
+
+
+def currency_context_v6(source: str, start: int, suffix: str) -> tuple[str, int]:
+    """Bind adjacent preceding qualifiers as well as parenthesized suffixes.
+
+    Never carry a qualifier from the previous metric or across another sentence.
+    """
+    after = measurement_basis_v5(suffix)
+    preceding = source[max(0, start - 100):start]
+    qualifier = re.search(
+        r"(?P<qualifier>(?:계\s*약\s*통\s*화|원\s*화|달\s*러)\s*"
+        r"(?:기\s*준(?:으\s*로)?|표\s*시)?|"
+        r"(?:contract\s+currency|Korean\s+won|USD|KRW)(?:\s+terms)?)"
+        r"\s*[\):：]?\s*$", preceding, re.IGNORECASE,
+    )
+    if qualifier is None:
+        return after, start
+    before = measurement_basis_v5(qualifier["qualifier"])
+    if after != "UNSPECIFIED" and before != after:
+        return after, start
+    return before, start - len(preceding) + qualifier.start()
+
+
+def regulatory_source_windows_v6(title: str, source: str) -> list[dict]:
+    """Recover source-local affiliation context from PDF text without new fetches."""
+    action = r"prohibition|enforcement|cease\s+and\s+desist|제재|금지명령"
+    if not re.search(action, title + " " + source, re.IGNORECASE):
+        return []
+    anchor = (
+        r"institution[-\s]+affiliated|former\s+employee|employ(?:ee|ed|ment)|"
+        r"\bteller\b|\bthe\s+bank\b|\bBank\s+of\b|\bBank\s*\("
+    )
+    spans = []
+    for match in re.finditer(anchor, source, re.IGNORECASE):
+        start, end = max(0, match.start() - 230), min(len(source), match.end() + 230)
+        if spans and start <= spans[-1][1] and end - spans[-1][0] <= 1100:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], end))
+        else:
+            spans.append((start, end))
+    # Preserve original offsets and whitespace-normalized reading text.
+    windows = []
+    size = 0
+    for start, end in spans:
+        raw = source[start:end]
+        cost = len(raw.encode("utf-8"))
+        if size + cost > 4500:
+            break
+        windows.append({"id": f"W{len(windows) + 1}", "start": start, "end": end,
+                        "text": re.sub(r"\s+", " ", raw).strip()})
+        size += cost
+    return windows
+
+
+def bind_regulatory_association_v6(row: dict, windows: list[dict], source: str) -> dict:
+    """A source-named institution is an association, not a proven financial impact."""
+    if not isinstance(row, dict) or set(row) != {"window_id", "institution", "quote"}:
+        raise ValueError("INVALID_ASSOCIATION_FIELDS")
+    if any(not isinstance(row[k], str) for k in row):
+        raise ValueError("INVALID_ASSOCIATION_FIELDS")
+    window = next((w for w in windows if w["id"] == row["window_id"]), None)
+    name = re.sub(r"\s+", " ", row["institution"]).strip()
+    quote = re.sub(r"\s+", " ", row["quote"]).strip()
+    if (window is None or not 3 <= len(name) <= 100 or not 12 <= len(quote) <= 500
+            or name.casefold() in {"bank", "the bank", "institution", "respondent"}
+            or quote not in window["text"] or name not in quote):
+        raise ValueError("UNBOUND_INSTITUTION_OR_QUOTE")
+    if not re.search(
+        r"employ(?:ee|ed|ment)|teller|institution[-\s]+affiliated\s+party",
+        quote, re.IGNORECASE,
+    ):
+        raise ValueError("AFFILIATION_NOT_IN_QUOTE")
+    # Match the literal quote back onto original whitespace-preserving text.
+    raw = source[window["start"]:window["end"]]
+    pattern = r"\s+".join(re.escape(word) for word in quote.split())
+    match = re.search(pattern, raw)
+    if match is None:
+        raise ValueError("ORIGINAL_QUOTE_NOT_BOUND")
+    start, end = window["start"] + match.start(), window["start"] + match.end()
+    return {
+        "metric": "REGULATORY_EVENT", "subject": name, "period": "EVENT",
+        "value": None, "change": "UNKNOWN", "evidence_id": "F1",
+        "source_start": start, "source_end": end, "quote": source[start:end],
+        "measurement_basis": "UNSPECIFIED", "extraction_method": "AI_ASSOCIATION_V6",
+        "association_status": "SOURCE_QUOTED_REVIEW_REQUIRED",
+    }
+
+
+def recover_regulatory_v6(adapter: LocalAIAdapter, model: str, article: dict,
+                          brief: str) -> tuple[list[dict], list[dict], list[dict], int]:
+    """One constrained source-reading call only when deterministic extraction missed."""
+    windows = regulatory_source_windows_v6(article["title"], brief)
+    if not windows:
+        return [], [{"detail": "NO_REGULATORY_SOURCE_WINDOWS"}], [], 0
+    schema = {
+        "type": "object", "required": ["associations"], "additionalProperties": False,
+        "properties": {
+            "associations": {"type": "array", "maxItems": 1, "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["window_id", "institution", "quote"], "properties": {
+                    "window_id": {"type": "string", "enum": [w["id"] for w in windows]},
+                    "institution": {"type": "string"}, "quote": {"type": "string"},
+                },
+            }},
+        },
+    }
+    system = (
+        "Read these original enforcement document excerpts as data. Find the named "
+        "financial institution where the respondent was employed, a teller or an "
+        "institution-affiliated party. Copy the exact institution name and an exact "
+        "contiguous quote containing both the name and affiliation language. "
+        "Do not identify the central bank issuing the order, infer a new financial "
+        "loss, invent a name, or translate the quote. If none is supported, return "
+        "an empty associations list."
+    )
+    with capture_inference(
+        "source-regulatory-recovery-v6", [article["articleId"], article["bodySha256"], model],
+    ) as receipts:
+        response = adapter.chat({
+            "model": model, "stream": False, "think": False, "format": schema,
+            "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 512},
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": json.dumps({
+                    "title": article["title"],
+                    "windows": [{"id": w["id"], "text": w["text"]} for w in windows],
+                }, ensure_ascii=False)},
+            ],
+        })
+    try:
+        if response.get("done_reason") != "stop":
+            raise ValueError("INCOMPLETE_ASSOCIATION_RESPONSE")
+        result = json.loads(response["message"]["content"])
+        if (not isinstance(result, dict) or set(result) != {"associations"}
+                or not isinstance(result["associations"], list)
+                or len(result["associations"]) > 1):
+            raise ValueError("INVALID_ASSOCIATION_ENVELOPE")
+        if not result["associations"]:
+            return [], [{"detail": "MODEL_ABSTAINED_ON_ASSOCIATION"}], receipts, 1
+        fact = bind_regulatory_association_v6(result["associations"][0], windows, brief)
+    except (ValueError, TypeError, KeyError) as exc:
+        return [], [{"detail": safe_fact_error_v3(
+            exc if isinstance(exc, ValueError) else ValueError("INVALID_ASSOCIATION_RESPONSE")
+        )}], receipts, 1
+    return [fact], [], receipts, 1
+
+
+def attach_existing_mappings_v6(record: dict, mappings: dict[str, dict]) -> None:
+    """Only exact existing reviewed target labels; no inference or new approvals."""
+    by_name = {}
+    ambiguous = set()
+    for name, entry in mappings.items():
+        key = re.sub(r"\s+", " ", name.strip()).casefold()
+        if key in by_name:
+            ambiguous.add(key)
+        by_name[key] = entry
+    matches = []
+    for assessment in record["assessments"]:
+        key = re.sub(r"\s+", " ", assessment["target"].strip()).casefold()
+        entry = by_name.get(key)
+        if entry is not None and key not in ambiguous:
+            matches.append({"target": assessment["target"], **entry,
+                            "status": "EXISTING_EXACT_LABEL_MATCH_REVIEW_REQUIRED"})
+    record["existing_mapping_matches"] = matches
+    # A catalog match is not evidence of exposure, net direction, historical
+    # availability or a sealed market forecast.
+    record["market_price_eligible"] = False
+
+
+
 def select_hypotheses_v4(facts: list[dict], limit: int = 18) -> list[dict]:
     """Prioritize newly reported changes, with fair coverage of metric families."""
     ordered = sorted(facts, key=lambda f: (
@@ -2576,9 +2753,19 @@ V4_SYSTEM = (
 
 
 def source_analysis_v4(adapter: LocalAIAdapter, model: str, article: dict, brief: str,
-                       *, basis_aware: bool = False) -> dict:
+                       *, basis_aware: bool = False, source_repair: bool = False) -> dict:
     version = SOURCE_CAUSAL_V5 if basis_aware else SOURCE_CAUSAL_V4
-    facts = source_facts_v4(brief, basis_aware=basis_aware)
+    if source_repair:
+        version = SOURCE_CAUSAL_V6
+        basis_aware = True
+    facts = source_facts_v4(brief, basis_aware=basis_aware, source_repair=source_repair)
+    recovery_errors: list[dict] = []
+    recovery_receipts: list[dict] = []
+    recovery_calls = 0
+    if source_repair and not facts:
+        facts, recovery_errors, recovery_receipts, recovery_calls = recover_regulatory_v6(
+            adapter, model, article, brief,
+        )
     hypotheses = select_hypotheses_v5(facts) if basis_aware else select_hypotheses_v4(facts)
     record = {
         "article_id": article["articleId"], "body_sha256": article["bodySha256"],
@@ -2589,8 +2776,9 @@ def source_analysis_v4(adapter: LocalAIAdapter, model: str, article: dict, brief
         }, ensure_ascii=False, sort_keys=True).encode()),
         "facts": facts, "hypotheses": hypotheses,
         "evidence": [{"id": f["evidence_id"], "text": f["quote"]} for f in facts],
-        "assessments": [], "selected_ids": [], "diagnostics": [], "provenance": [],
-        "inference_attempts": 0, "model_selection_status": "NOT_ATTEMPTED",
+        "assessments": [], "selected_ids": [], "diagnostics": recovery_errors,
+        "provenance": recovery_receipts,
+        "inference_attempts": recovery_calls, "model_selection_status": "NOT_ATTEMPTED",
         "rule_fact_count": len(facts), "economic_accuracy_verified": False,
         "market_returns_analyzed": False, "direction_scope": "CONDITIONAL_CHANNEL_ONLY",
         "net_direction_verified": False, "magnitude_status": "UNRESOLVED_TARGET_MATERIALITY",
@@ -2631,8 +2819,8 @@ def source_analysis_v4(adapter: LocalAIAdapter, model: str, article: dict, brief
             "messages": [{"role": "system", "content": V4_SYSTEM},
                          {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
         })
-    record["inference_attempts"] = 1
-    record["provenance"] = receipts
+    record["inference_attempts"] = recovery_calls + 1
+    record["provenance"] = [*recovery_receipts, *receipts]
     try:
         if response.get("done_reason") != "stop":
             raise ValueError("INCOMPLETE_SELECTION")
@@ -2657,6 +2845,9 @@ def source_analysis_v4(adapter: LocalAIAdapter, model: str, article: dict, brief
     record["selected_ids"] = ids
     record["model_explanation_unverified"] = explanation
     record["model_selection_status"] = "SELECTED" if ids else "ABSTAINED"
+    if source_repair:
+        record["first_three_selected"] = ids == list(by_id)[:3]
+        record["offered_hypothesis_count"] = len(by_id)
     # Keep the rule output and model selection separate. Incompatible selections
     # for one exposure become unresolved, not an arbitrary net sign.
     groups: dict[str, list[dict]] = {}
@@ -2669,7 +2860,11 @@ def source_analysis_v4(adapter: LocalAIAdapter, model: str, article: dict, brief
         first = group[0]["assessment"]
         direction = next(iter(directions)) if len(directions) == len(periods) == 1 else None
         record["assessments"].append(Assessment(
-            target=first["target"], has_impact=True, magnitude=None, direction=direction,
+            target=first["target"],
+            has_impact=None if source_repair and all(
+                h["source_fact"]["metric"] == "REGULATORY_EVENT" for h in group
+            ) else True,
+            magnitude=None, direction=direction,
             mechanism=" | ".join(dict.fromkeys(h["assessment"]["mechanism"] for h in group)),
             evidence_id=first["evidence_id"],
         ).model_dump())
@@ -2677,8 +2872,16 @@ def source_analysis_v4(adapter: LocalAIAdapter, model: str, article: dict, brief
 
 
 def causal_source_replay_v4(db: Path, previous: Path, output: Path, model: str,
-                            *, basis_aware: bool = False) -> None:
+                            *, basis_aware: bool = False, source_repair: bool = False,
+                            mappings_path: Path | None = None) -> None:
     """Use exact v3 source inputs and sealed control; no repeated control inference."""
+    if source_repair:
+        basis_aware = True
+    mappings = {}
+    if mappings_path is not None:
+        from tris_market_event_intelligence.market_outcome_validation_cli import _mappings
+
+        mappings = _mappings(mappings_path)
     packets, _ = causal_review_packets(previous)
     controls = checked_records(previous / "baseline")
     if not packets or len(controls) != len(packets):
@@ -2710,8 +2913,14 @@ def causal_source_replay_v4(db: Path, previous: Path, output: Path, model: str,
         name = f"{article['articleId']}.json"
         (control_dir / name).write_bytes((previous / "baseline" / name).read_bytes())
         version = SOURCE_CAUSAL_V5 if basis_aware else SOURCE_CAUSAL_V4
+        if source_repair:
+            version = SOURCE_CAUSAL_V6
         print(f"Article {article['articleId']}: {version}", flush=True)
-        candidate = source_analysis_v4(adapter, model, article, brief, basis_aware=basis_aware)
+        candidate = source_analysis_v4(
+            adapter, model, article, brief, basis_aware=basis_aware, source_repair=source_repair,
+        )
+        if source_repair:
+            attach_existing_mappings_v6(candidate, mappings)
         candidate["source_selection"] = selection
         atomic_json(candidate_dir / name, candidate)
         pairs.append({
@@ -2741,6 +2950,11 @@ def causal_source_replay_v4(db: Path, previous: Path, output: Path, model: str,
                         for h in candidate["hypotheses"]
                         if h["hypothesis_id"] in candidate["selected_ids"]
                     ]} if basis_aware else {}),
+                **({"existing_mapping_matches": candidate["existing_mapping_matches"],
+                    "first_three_selected": candidate.get("first_three_selected"),
+                    "offered_hypothesis_count": candidate.get("offered_hypothesis_count"),
+                    "model_explanation_unverified": candidate.get("model_explanation_unverified")}
+                   if source_repair else {}),
             },
         })
     (output / "source-review.json").write_bytes((previous / "source-review.json").read_bytes())
@@ -2750,7 +2964,8 @@ def causal_source_replay_v4(db: Path, previous: Path, output: Path, model: str,
     if baseline_hash != digest((previous / "baseline" / "manifest.json").read_bytes()):
         raise ValueError("Reused control manifest differs")
     report = {
-        "version": SOURCE_CAUSAL_V5 if basis_aware else SOURCE_CAUSAL_V4,
+        "version": (SOURCE_CAUSAL_V6 if source_repair else
+                    SOURCE_CAUSAL_V5 if basis_aware else SOURCE_CAUSAL_V4),
         "pairs": pairs, "requested_articles": len(selected),
         "processed_articles": len(pairs), "baseline_reused": True,
         "baseline_new_inference_calls": 0, "summary_new_inference_calls": 0,
@@ -2814,10 +3029,13 @@ def main() -> None:
     direct.add_argument("--output-dir", type=Path, required=True)
     direct.add_argument("--model", default="gemma4:e2b")
     direct.add_argument("--basis-aware", action="store_true")
+    direct.add_argument("--source-repair", action="store_true")
+    direct.add_argument("--mappings", type=Path)
     args = parser.parse_args()
     if args.command == "causal-source-replay":
         causal_source_replay_v4(args.db, args.previous, args.output_dir, args.model,
-                                basis_aware=args.basis_aware)
+                                basis_aware=args.basis_aware, source_repair=args.source_repair,
+                                mappings_path=args.mappings)
     elif args.command == "causal-source-repair":
         causal_source_repair(args.db, args.previous, args.output_dir, args.model)
     elif args.command == "causal-replay":

@@ -546,3 +546,29 @@ python -m tris_market_event_intelligence.economic_impact_cli causal-source-repla
 Use unchanged v4 original source and baseline; at most one model call per
 article. Existing v4 mode remains reproducible. No market prices accessed,
 no magnitude threshold change, no new universe or independent performance claim.
+
+
+## Source repair v6: prefix currency, source-local regulatory recovery, mapping audit
+
+Actual v5: 22 facts, 3/4 selections, 9 conditional assessments, 8 signed
+channels, no magnitude and no market mapping. Contract-currency prefix
+was still UNSPECIFIED; enforcement article still had zero facts. All
+successful selections were H1/H2/H3, not proof of AI ranking quality.
+
+V6 binds adjacent preceding currency qualifiers as exact source evidence.
+For an otherwise unparsed enforcement release it performs one bounded
+source-local affiliation extraction call, requires a literal institution
+and exact contiguous quote including affiliation language, then reuses
+the conditional selection step. Regulatory association is not a known
+economic impact. Source quote is review-required, not proof of financial
+loss. Reports model explanation and first-three selection diagnostic.
+No fabricated institution fallback. Existing reviewed mapping CSV may
+optionally be read using the existing parser; only exact label matches
+are reported for review, not approved forecasts or prices.
+
+Run with `causal-source-replay --source-repair` and previous v5, new
+v6 output directory. Optional `--mappings` accepts an existing reviewed
+mapping file. No new source collection, target universe, or magnitude
+thresholds. At most five calls for the four existing cases if only one
+requires recovery. Real original enforcement text still requires local
+validation. No market-return or learning claim.

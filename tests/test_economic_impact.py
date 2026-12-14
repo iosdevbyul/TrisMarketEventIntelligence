@@ -1220,3 +1220,77 @@ def test_v5_model_selected_exposure_is_not_market_mapping():
     assert record["assessments"][0]["direction"] == "POSITIVE"
     assert record["market_price_eligible"] is False
     assert record["net_direction_verified"] is False
+
+
+def test_v6_preceding_currency_qualifier_and_source_offsets():
+    from tris_market_event_intelligence.economic_impact_cli import source_facts_v4
+
+    source = ("수출물가(원화기준)는 전월대비 3.7% 하락\n"
+              "계 약 통 화 기 준 수출물가는 전월대비 2.2% 상승, 전년동월대비 41.0% 상승\n"
+              "수입물가는 전월대비 2.4% 하락")
+    facts = source_facts_v4(source, basis_aware=True, source_repair=True)
+    assert [f["measurement_basis"] for f in facts] == [
+        "KRW", "CONTRACT_CURRENCY", "CONTRACT_CURRENCY", "UNSPECIFIED",
+    ]
+    assert facts[1]["quote"].startswith("계 약 통 화 기 준")
+    assert all(source[f["source_start"]:f["source_end"]] == f["quote"] for f in facts)
+
+
+def test_v6_source_affiliation_recovery_is_not_net_impact():
+    from tris_market_event_intelligence.economic_impact_cli import source_analysis_v4
+
+    class Adapter:
+        def __init__(self):
+            self.calls = 0
+
+        def chat(self, payload):
+            self.calls += 1
+            if self.calls == 1:
+                result = {"associations": [{
+                    "window_id": "W1", "institution": "Example Savings",
+                    "quote": "The respondent was employed as a teller by Example Savings.",
+                }]}
+            else:
+                result = {"selected_ids": ["H1"], "explanation": "Affiliation only."}
+            return {"done_reason": "stop", "message": {"content": json.dumps(result)}}
+
+    article = {"articleId": 7, "bodySha256": "a" * 64, "url": "https://example.com",
+               "publishedAt": "2026-01-01", "title": "Order of Prohibition"}
+    brief = "The respondent was employed as a teller\nby Example Savings."
+    adapter = Adapter()
+    record = source_analysis_v4(adapter, "gemma4:e2b", article, brief, source_repair=True)
+    assert adapter.calls == record["inference_attempts"] == 2
+    assert record["facts"][0]["quote"] == brief
+    assert record["assessments"][0]["target"] == "Example Savings"
+    assert record["assessments"][0]["has_impact"] is None
+    assert record["assessments"][0]["direction"] is None
+    assert record["economic_accuracy_verified"] is False
+
+
+def test_v6_rejects_invented_affiliation_and_unrelated_quote():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        bind_regulatory_association_v6,
+        regulatory_source_windows_v6,
+    )
+
+    source = "The respondent was employed as a teller by Example Savings."
+    windows = regulatory_source_windows_v6("Order of Prohibition", source)
+    with pytest.raises(ValueError, match="UNBOUND_INSTITUTION_OR_QUOTE"):
+        bind_regulatory_association_v6({
+            "window_id": "W1", "institution": "Other Bank", "quote": source,
+        }, windows, source)
+    with pytest.raises(ValueError, match="AFFILIATION_NOT_IN_QUOTE"):
+        bind_regulatory_association_v6({
+            "window_id": "W1", "institution": "Example Savings",
+            "quote": "Example Savings.",
+        }, windows, source)
+
+
+def test_v6_mapping_reuse_never_approves_a_market_forecast():
+    from tris_market_event_intelligence.economic_impact_cli import attach_existing_mappings_v6
+
+    record = {"assessments": [{"target": "Example Savings"}, {"target": "Unknown"}]}
+    attach_existing_mappings_v6(record, {"Example Savings": {"symbol": "EXAMPLE"}})
+    assert record["existing_mapping_matches"][0]["symbol"] == "EXAMPLE"
+    assert len(record["existing_mapping_matches"]) == 1
+    assert record["market_price_eligible"] is False
