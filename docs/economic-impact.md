@@ -515,3 +515,177 @@ abstentions, failures, conditional signs and missing materiality. Target
 counts are not accuracy; baseline and candidate see different derived
 representations of the same pinned original text. Existing magnitude
 thresholds, source database, prior predictions and market outcomes unchanged.
+
+
+## Basis-aware repair v5 (optional replay mode)
+
+Actual v4 at 9009458: 22 extracted fact rows, 3/4 completed model selections,
+9 conditional assessments, 3 signed channels, no magnitudes; three model
+calls, zero new baseline calls. One enforcement article had no extracted
+facts. Export/import prices in local and contract currencies were merged
+under the same subject, aggregate indices appeared as seller/buyer targets,
+and a contrast phrase was included in a product name. This is partial
+extraction recovery, not verified economic accuracy or market prediction.
+
+The optional basis-aware replay preserves explicit currency qualifications in
+fact identity and model input, excludes index-name buyers/sellers, distinguishes
+export revenue from import input costs, offers concrete product exposures before
+broad ambiguous effects, and recognizes additional explicit employer/caption
+and defined-bank patterns. These remain conditional hypotheses. No listed
+security or ETF proxy is approved automatically; existing reviewed mapping
+workflow is required. Unknown currency basis and contract-currency price
+changes do not imply local-currency direction. Missing real enforcement
+extraction remains a blocker until the actual original is replayed.
+
+```sh
+python -m tris_market_event_intelligence.economic_impact_cli causal-source-replay \
+  --db "$DATA/news.sqlite3" --previous "$DATA/economic-causal-source-v4" \
+  --output-dir "$DATA/economic-causal-source-v5" --model gemma4:e2b --basis-aware
+```
+
+Use unchanged v4 original source and baseline; at most one model call per
+article. Existing v4 mode remains reproducible. No market prices accessed,
+no magnitude threshold change, no new universe or independent performance claim.
+
+
+## Source repair v6: prefix currency, source-local regulatory recovery, mapping audit
+
+Actual v5: 22 facts, 3/4 selections, 9 conditional assessments, 8 signed
+channels, no magnitude and no market mapping. Contract-currency prefix
+was still UNSPECIFIED; enforcement article still had zero facts. All
+successful selections were H1/H2/H3, not proof of AI ranking quality.
+
+V6 binds adjacent preceding currency qualifiers as exact source evidence.
+For an otherwise unparsed enforcement release it performs one bounded
+source-local affiliation extraction call, requires a literal institution
+and exact contiguous quote including affiliation language, then reuses
+the conditional selection step. Regulatory association is not a known
+economic impact. Source quote is review-required, not proof of financial
+loss. Reports model explanation and first-three selection diagnostic.
+No fabricated institution fallback. Existing reviewed mapping CSV may
+optionally be read using the existing parser; only exact label matches
+are reported for review, not approved forecasts or prices.
+
+Run with `causal-source-replay --source-repair` and previous v5, new
+v6 output directory. Optional `--mappings` accepts an existing reviewed
+mapping file. No new source collection, target universe, or magnitude
+thresholds. At most five calls for the four existing cases if only one
+requires recovery. Real original enforcement text still requires local
+validation. No market-return or learning claim.
+
+
+## Focused actual-source failure repair (no new inference)
+
+Actual v6 results: 22 facts, 3/4 selections, 9 conditional assessments,
+8 signed channels, zero magnitude, zero existing exact mapping matches.
+The operator then provided the stored 8,069-character original of 60155.
+The title mentions three banks but the attached order concerns only Bank
+of Hawaii. Its explicit statutory affiliation definition is interrupted
+by legal references, PDF line breaks and the parenthetical (the “Bank”).
+The previous pattern did not recognize that structure. The new pattern
+was executed against the operator-provided full text and recovered only
+Bank of Hawaii at source offsets 1115–1292; actual excerpt and negative
+cases are regression tests. This identifies an employer, not a new
+institutional penalty, a profit loss, or an approved market target.
+
+The actual 63 response selected H1–H3 while its explanation cited H4.
+Future source-repair inference rejects unselected hypothesis references,
+preserving facts and diagnostics rather than accepting a contradictory
+selection. The old sealed output is retained and the repair report
+explicitly identifies this prior mismatch.
+
+Run the focused repair after CI, without any Gemma calls:
+
+```sh
+python -m tris_market_event_intelligence.economic_impact_cli repair-failed-affiliations \
+  --db "$DATA/news.sqlite3" --previous "$DATA/economic-causal-source-v6" \
+  --output-dir "$DATA/economic-causal-source-v6-repaired"
+```
+
+Only the failed missing-source-association record can change, into a
+source association with unresolved impact. All other candidate records
+and the baseline are copied byte-for-byte; output is newly sealed.
+The existing eight-instrument universe contains no directly matched bank
+or agricultural producer in this actual run. Do not force an unrelated
+index or treat a proxy as an approved mapping. No market forecasts,
+magnitude validation, new instrument universe, or economic accuracy claim.
+
+
+## Existing-instrument bridge and separate retrospective market pilot
+
+Actual focused repair at 7bcb4b4: 1 recovered employer, 3 unchanged
+candidate records, zero new inference calls; baseline manifest unchanged.
+The H4 rationale mismatch on article 63 remains flagged. No verified
+economic reference, magnitude or mapped market target yet.
+
+The new `causal-instrument-pilot` consumes the sealed repaired records,
+checks every fact's original offsets, and uses the existing
+fresh-market-forecast universe (no new instruments). The official source
+jurisdiction restricts broad proxies; individual enforcement is limited
+to directly mapped source-named issuers. The actual four-case universe
+had no directly matched Bank of Hawaii issuer, so no financial-sector
+proxy is forced. All extracted facts are offered, not the inconsistent
+prior H1–H3 selection. One bounded model call per eligible article
+produces separately stored economic drafts and market hypotheses.
+Economic net direction is unverified, magnitude remains unresolved;
+market direction can differ. No automatic economic mapping approval.
+
+Separate commands seal the market hypotheses before any price file is
+accepted, then reuse the existing source-integrity H1/H5 validator.
+No change to windows, threshold, price source, or target universe.
+The pilot is historical/exposed development research, not independent
+or matched baseline accuracy, and no training or promotion is allowed.
+The original publication clock and historical mapping availability are
+not independently authenticated.
+
+```sh
+python -m tris_market_event_intelligence.economic_impact_cli causal-instrument-pilot \
+  --db "$DATA/news.sqlite3" --previous "$DATA/economic-causal-source-v6-repaired" \
+  --output-dir "$DATA/economic-instrument-pilot-v1" --model gemma4:e2b \
+  --mappings "$DATA/semantic-market-resolution-v2/reviewed-alias-mappings.csv"
+python -m tris_market_event_intelligence.economic_impact_cli evaluate-instrument-pilot \
+  --output-dir "$DATA/economic-instrument-pilot-v1" \
+  --prices "$DATA/semantic-market-resolution-v2/expanded-adjusted-daily.csv"
+```
+
+Do not treat realized price agreement as validation of an economic
+draft. Review candidate exposures and coverage, and establish a
+matched comparison before claiming performance improvement.
+
+
+## Actual instrument pilot: poor forecast accuracy and metrics correction
+
+The operator executed the four-case pilot at 6b20477: three inference
+calls, six instrument hypotheses, twelve actual H1/H5 price comparisons.
+Bank of Hawaii had no existing direct issuer mapping. At each horizon,
+five forecasts made an explicit direction and one abstained; one
+absolute and one relative direction matched (20% of five; 16.7% of all
+six observed windows). Six NEUTRAL rows across horizons had one absolute
+match and zero relative matches. Four DOWN rows had one absolute and two
+relative matches. There were no UP predictions. These are exposed
+historical development cases, not independent improvement evidence.
+
+The existing official-archive metrics aggregator enumerated only
+SAME_DAY_CAPTURE and LATER_ARCHIVE_CAPTURE_UNVERIFIED, omitting all
+twelve HISTORICAL_STORED_PUBLICATION_UNVERIFIED rows. The instrument
+pilot now reports dynamic timing groups, per-horizon and per-prediction
+summaries, confusion matrices, explicit abstentions and unavailable price
+windows. The shared archive validator and scoring threshold/window remain
+unchanged. The actual twelve directional labels are regression fixtures.
+
+The sealed original report can be corrected by an append-only metrics
+audit; no model call, price reload, forecast replacement, or relabeling:
+
+```sh
+python -m tris_market_event_intelligence.economic_impact_cli audit-instrument-pilot \
+  --output-dir "$DATA/economic-instrument-pilot-v1"
+```
+
+The source-fact/economic-quality issues remain: uncertainty expressed
+as NEUTRAL on trade/producer price cases; article 63 references F5/F6
+as falling output prices even though F5 is monthly down and F6 annual up;
+rate tightening did not imply a falling broad index. Do not retune
+neutral thresholds, relabel exposed forecasts, or claim economic accuracy
+from prices. Magnitude and matched baseline remain unresolved. Separate
+review and scope approval are required before advancing to new
+prediction rules or independent validation.

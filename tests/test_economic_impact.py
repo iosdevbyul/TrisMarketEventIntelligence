@@ -1124,3 +1124,561 @@ def test_v4_valid_selection_stays_conditional():
     assert record["model_selection_status"] == "SELECTED"
     assert record["net_direction_verified"] is False
     assert record["economic_accuracy_verified"] is False
+
+
+def test_v5_currency_basis_distinguishes_equal_values_and_exposure():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        effects_v5,
+        source_facts_v4,
+    )
+
+    source = ("수출물가(원화기준)는 전월대비 3.7% 하락\n"
+              "수출물가(계약통화기준)는 전월대비 3.7% 하락\n"
+              "수입물가(원화기준)는 전월대비 2.4% 하락")
+    facts = source_facts_v4(source, basis_aware=True)
+    assert len(facts) == 3
+    assert [f["measurement_basis"] for f in facts] == ["KRW", "CONTRACT_CURRENCY", "KRW"]
+    first, second, third = [effects_v5(f)[0] for f in facts]
+    assert first["assessment"]["direction"] == "NEGATIVE"
+    assert second["assessment"]["direction"] is None
+    assert third["assessment"]["direction"] == "POSITIVE"
+    assert third["role"] == "BUYER"
+    assert first["market_price_eligible"] is False
+
+
+def test_v5_removes_index_sellers_and_contrast_prefix():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        effects_v5,
+        select_hypotheses_v5,
+        source_facts_v4,
+    )
+
+    source = ("생산자물가지수는 전월대비 0.2% 상승\n"
+              "ㅇ 공산품 : 화학제품(1.0%) 등이 올랐으나 컴퓨터·전자및광학기기(-1.7%) "
+              "등이 내려 전월대비 보합")
+    facts = source_facts_v4(source, basis_aware=True)
+    assert effects_v5(facts[0]) == []
+    assert {f["subject"] for f in facts} == {"생산자물가지수", "화학제품", "컴퓨터·전자및광학기기"}
+    hypotheses = select_hypotheses_v5(facts)
+    assert len(hypotheses) == 4
+    assert all("생산자물가지수" not in h["assessment"]["target"] for h in hypotheses)
+
+
+def test_v5_enforcement_caption_and_defined_institution():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        effects_v5,
+        source_facts_v4,
+    )
+
+    source = ("In the Matter of\nEXAMPLE PERSON\nA Former Teller at\n"
+              "EXAMPLE BANK\nCity, State\nOrder of Prohibition")
+    facts = source_facts_v4(source, basis_aware=True)
+    assert len(facts) == 1
+    assert facts[0]["subject"] == "EXAMPLE BANK"
+    assert effects_v5(facts[0])[0]["assessment"]["direction"] is None
+    source = ('Order of Prohibition. Example Bank, City, State (“Bank”) '
+              'formerly employed the respondent as a teller.')
+    facts = source_facts_v4(source, basis_aware=True)
+    assert len(facts) == 1
+    assert facts[0]["subject"] == "Example Bank"
+    assert source_facts_v4("Order of Prohibition. Example Bank mentioned.", basis_aware=True) == []
+
+
+def test_v5_prioritizes_current_exposure_and_keeps_alternative_basis():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        select_hypotheses_v5,
+        source_facts_v4,
+    )
+
+    source = ("수출물가(원화기준)는 전월대비 3.7% 하락, 전년동월대비 42.4% 상승\n"
+              "수출물가(계약통화기준)는 전월대비 2.2% 상승\n"
+              "수입물가(원화기준)는 전월대비 2.4% 하락")
+    facts = source_facts_v4(source, basis_aware=True)
+    assert len(facts) == 4
+    selected = select_hypotheses_v5(facts)
+    assert len(selected) == 2
+    assert all(h["source_fact"]["period"] == "MONTHLY" for h in selected)
+    assert all(h["source_fact"]["measurement_basis"] == "KRW" for h in selected)
+
+
+def test_v5_model_selected_exposure_is_not_market_mapping():
+    from tris_market_event_intelligence.economic_impact_cli import source_analysis_v4
+
+    class Adapter:
+        def chat(self, payload):
+            assert "measurement_basis" in payload["messages"][1]["content"]
+            return {"done_reason": "stop", "message": {"content": json.dumps({
+                "selected_ids": ["H1"], "explanation": "Import input costs decline conditionally.",
+            })}}
+
+    article = {"articleId": 7, "bodySha256": "a" * 64, "url": "https://example.com",
+               "publishedAt": "2026-01-01", "title": "Trade prices"}
+    record = source_analysis_v4(Adapter(), "gemma4:e2b", article,
+                                "수입물가(원화기준)는 전월대비 2.4% 하락", basis_aware=True)
+    assert record["context_mode"] == "source-causal-v5"
+    assert record["model_selection_status"] == "SELECTED"
+    assert record["assessments"][0]["direction"] == "POSITIVE"
+    assert record["market_price_eligible"] is False
+    assert record["net_direction_verified"] is False
+
+
+def test_v6_preceding_currency_qualifier_and_source_offsets():
+    from tris_market_event_intelligence.economic_impact_cli import source_facts_v4
+
+    source = ("수출물가(원화기준)는 전월대비 3.7% 하락\n"
+              "계 약 통 화 기 준 수출물가는 전월대비 2.2% 상승, 전년동월대비 41.0% 상승\n"
+              "수입물가는 전월대비 2.4% 하락")
+    facts = source_facts_v4(source, basis_aware=True, source_repair=True)
+    assert [f["measurement_basis"] for f in facts] == [
+        "KRW", "CONTRACT_CURRENCY", "CONTRACT_CURRENCY", "UNSPECIFIED",
+    ]
+    assert facts[1]["quote"].startswith("계 약 통 화 기 준")
+    assert all(source[f["source_start"]:f["source_end"]] == f["quote"] for f in facts)
+
+
+def test_v6_source_affiliation_recovery_is_not_net_impact():
+    from tris_market_event_intelligence.economic_impact_cli import source_analysis_v4
+
+    class Adapter:
+        def __init__(self):
+            self.calls = 0
+
+        def chat(self, payload):
+            self.calls += 1
+            if self.calls == 1:
+                result = {"associations": [{
+                    "window_id": "W1", "institution": "Example Savings",
+                    "quote": "The respondent was employed as a teller by Example Savings.",
+                }]}
+            else:
+                result = {"selected_ids": ["H1"], "explanation": "Affiliation only."}
+            return {"done_reason": "stop", "message": {"content": json.dumps(result)}}
+
+    article = {"articleId": 7, "bodySha256": "a" * 64, "url": "https://example.com",
+               "publishedAt": "2026-01-01", "title": "Order of Prohibition"}
+    brief = "The respondent was employed as a teller\nby Example Savings."
+    adapter = Adapter()
+    record = source_analysis_v4(adapter, "gemma4:e2b", article, brief, source_repair=True)
+    assert adapter.calls == record["inference_attempts"] == 2
+    assert record["facts"][0]["quote"] == brief
+    assert record["assessments"][0]["target"] == "Example Savings"
+    assert record["assessments"][0]["has_impact"] is None
+    assert record["assessments"][0]["direction"] is None
+    assert record["economic_accuracy_verified"] is False
+
+
+def test_v6_rejects_invented_affiliation_and_unrelated_quote():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        bind_regulatory_association_v6,
+        regulatory_source_windows_v6,
+    )
+
+    source = "The respondent was employed as a teller by Example Savings."
+    windows = regulatory_source_windows_v6("Order of Prohibition", source)
+    with pytest.raises(ValueError, match="UNBOUND_INSTITUTION_OR_QUOTE"):
+        bind_regulatory_association_v6({
+            "window_id": "W1", "institution": "Other Bank", "quote": source,
+        }, windows, source)
+    with pytest.raises(ValueError, match="AFFILIATION_NOT_IN_QUOTE"):
+        bind_regulatory_association_v6({
+            "window_id": "W1", "institution": "Example Savings",
+            "quote": "Example Savings.",
+        }, windows, source)
+
+
+def test_v6_mapping_reuse_never_approves_a_market_forecast():
+    from tris_market_event_intelligence.economic_impact_cli import attach_existing_mappings_v6
+
+    record = {"assessments": [{"target": "Example Savings"}, {"target": "Unknown"}]}
+    attach_existing_mappings_v6(record, {"Example Savings": {"symbol": "EXAMPLE"}})
+    assert record["existing_mapping_matches"][0]["symbol"] == "EXAMPLE"
+    assert len(record["existing_mapping_matches"]) == 1
+    assert record["market_price_eligible"] is False
+
+
+# Actual failing source excerpt supplied by the operator from article 60155.
+# Preserve split PDF lines, nonbreaking spaces and the legal definition syntax.
+ACTUAL_AFFILIATION_EXCERPT = (
+    "Order of Prohibition Issued Upon\n"
+    " A Former Institution-Affiliated Party of\u00a0 Consent Pursuant to Section 8(e) of\n"
+    " the Federal Deposit Insurance Act, as\n"
+    " BANK OF HAWAII, \u00a0 Amended\n Honolulu, Hawaii\n"
+    " of Respondent Jordan Francis L. Valenzuela\u00a0 (“Valenzuela”), "
+    "a former employee and institution-\n\naffiliated party, as defined in sections "
+    "3(u) and 8(b)(3) of the FDI Act, 12 U.S.C. §§ 1813(u) and\n\n"
+    "1818(b)(3), of Bank of Hawaii\u00a0 (the “Bank”), a state \u00a0 member bank;\n"
+    " WHEREAS, Valenzuela was employed as a universal banker at the Bank from\n"
+    " November 29, 2024, until h is termination on August 12, 2025;\n"
+    " WHEREAS, Valenzuela embezzled at least $17,000 from his teller drawer."
+)
+
+
+def test_actual_statutory_affiliation_recovers_without_ai():
+    from tris_market_event_intelligence.economic_impact_cli import source_analysis_v4
+
+    class NoCalls:
+        def chat(self, payload):
+            pytest.fail("Actual statutory affiliation must not require inference")
+
+    article = {
+        "articleId": 60155, "bodySha256": "a" * 64, "url": "https://example.com",
+        "publishedAt": "2026-12-01", "title": (
+            "Federal Reserve Board issues enforcement actions with former employee of "
+            "BancFirst, former employee of Bank of Hawaii, and former employee of Frost Bank"
+        ),
+    }
+    record = source_analysis_v4(
+        NoCalls(), "gemma4:e2b", article, ACTUAL_AFFILIATION_EXCERPT, source_repair=True,
+    )
+    assert record["inference_attempts"] == 0
+    assert record["source_association_status"] == "RECOVERED"
+    assert record["model_selection_status"] == "NOT_ATTEMPTED"
+    assert record["error"] == "ECONOMIC_IMPACT_UNRESOLVED"
+    assert len(record["facts"]) == 1
+    fact = record["facts"][0]
+    assert fact["subject"] == "Bank of Hawaii"
+    assert fact["quote"] == ACTUAL_AFFILIATION_EXCERPT[fact["source_start"]:fact["source_end"]]
+    assert "institution-\n\naffiliated party" in fact["quote"]
+    assert record["assessments"][0]["has_impact"] is None
+    assert record["assessments"][0]["direction"] is None
+    assert record["assessments"][0]["magnitude"] is None
+
+
+def test_statutory_affiliation_does_not_cross_unrelated_clause():
+    from tris_market_event_intelligence.economic_impact_cli import legal_affiliation_clauses
+
+    assert legal_affiliation_clauses(
+        "Order of Prohibition. Bank of Hawaii mentioned without affiliation."
+    ) == []
+    assert legal_affiliation_clauses(
+        "Order of Prohibition. A former employee and institution-affiliated party, "
+        "as defined in sections 3(u); another action, of Example Bank (the “Bank”)."
+    ) == []
+
+
+def test_actual_h4_explanation_mismatch_is_not_successful_selection():
+    from tris_market_event_intelligence.economic_impact_cli import source_analysis_v4
+
+    class Adapter:
+        def chat(self, payload):
+            result = {
+                "selected_ids": ["H1", "H2", "H3"],
+                "explanation": (
+                    "H1 and H3 suggest positive revenue impacts for sellers of agricultural "
+                    "products and livestock, while H2 and H4 suggest negative cost impacts "
+                    "for purchasers of agricultural products and livestock."
+                ),
+            }
+            return {"done_reason": "stop", "message": {"content": json.dumps(result)}}
+
+    article = {"articleId": 63, "bodySha256": "a" * 64, "url": "https://example.com",
+               "publishedAt": "2026-01-01", "title": "Producer prices"}
+    source = ("생산자물가지수는 전월대비 0.2% 상승\n"
+              "ㅇ 농림수산품 : 농산물(3.7%), 축산물(2.7%) 등이 올라 전월대비 1.0% 상승")
+    record = source_analysis_v4(Adapter(), "gemma4:e2b", article, source, source_repair=True)
+    assert len(record["hypotheses"]) >= 4
+    assert record["facts"]
+    assert record["error"] == "MODEL_EXPLANATION_MISMATCH"
+    assert record["diagnostics"][-1]["ids"] == ["H4"]
+    assert record["model_selection_status"] == "FAILED"
+    assert record["assessments"] == []
+
+
+def test_repair_failed_affiliations_reuses_other_records(tmp_path, monkeypatch):
+    from tris_market_event_intelligence import economic_impact_cli as cli
+
+    previous = tmp_path / "previous"
+    baseline, candidate = previous / "baseline", previous / "candidate"
+    baseline.mkdir(parents=True)
+    candidate.mkdir()
+    articles = []
+    pairs = []
+    for article_id, body in [(60155, ACTUAL_AFFILIATION_EXCERPT), (5, "Other source")]:
+        article = {
+            "articleId": article_id, "bodySha256": cli.digest(body.encode()),
+            "title": "Original source", "body": body,
+        }
+        articles.append(article)
+        input_hash = cli.digest(json.dumps({
+            "title": article["title"], "summary": body,
+        }, ensure_ascii=False, sort_keys=True).encode())
+        record = {
+            "article_id": article_id, "body_sha256": article["bodySha256"],
+            "input_sha256": input_hash, "summary": body, "model": "gemma4:e2b",
+            "context_mode": cli.SOURCE_CAUSAL_V6, "facts": [], "hypotheses": [],
+            "assessments": [], "selected_ids": [],
+        }
+        cli.atomic_json(baseline / f"{article_id}.json", record)
+        if article_id == 60155:
+            record["error"] = "NO_EXPLICIT_SUPPORTED_HYPOTHESES"
+        cli.atomic_json(candidate / f"{article_id}.json", record)
+        pairs.append({"article_id": article_id, "candidate": {}})
+    cli.seal_causal_arm(baseline)
+    cli.seal_causal_arm(candidate)
+    cli.atomic_json(previous / "source-review.json", {})
+    cli.atomic_json(previous / "comparison.json", {
+        "pairs": pairs,
+        "baseline_manifest_sha256": cli.digest((baseline / "manifest.json").read_bytes()),
+        "candidate_manifest_sha256": cli.digest((candidate / "manifest.json").read_bytes()),
+    })
+    monkeypatch.setattr(cli, "verified_articles", lambda *_: (articles, {}))
+    output = tmp_path / "repaired"
+    cli.repair_failed_affiliations(tmp_path / "news.sqlite3", previous, output)
+    report = json.loads((output / "comparison.json").read_text())
+    assert report["new_inference_calls"] == 0
+    assert report["recovered_source_associations"] == 1
+    assert report["reused_candidate_records"] == 1
+    assert (output / "candidate/5.json").read_bytes() == (candidate / "5.json").read_bytes()
+    assert (output / "baseline/manifest.json").read_bytes() == (baseline / "manifest.json").read_bytes()
+    repaired = json.loads((output / "candidate/60155.json").read_text())
+    assert repaired["facts"][0]["subject"] == "Bank of Hawaii"
+    assert repaired["error"] == "ECONOMIC_IMPACT_UNRESOLVED"
+    assert json.loads((candidate / "60155.json").read_text())["facts"] == []
+
+
+def test_pilot_existing_universe_geographic_and_regulatory_boundaries():
+    from tris_market_event_intelligence.economic_impact_cli import existing_instrument_options
+
+    article = {"source": "bok_ppi", "url": "https://www.bok.or.kr/example",
+               "title": "2026년 9월 생산자물가지수(잠정)", "body": "농산물 가격"}
+    options = existing_instrument_options(article, [{"metric": "PRODUCER_PRICE"}], {})
+    assert {o["symbol"] for o in options} == {"^KS11", "^KQ11"}
+    article.update(source="fed_monetary", url="https://www.federalreserve.gov/example",
+                   title="Federal Reserve issues FOMC statement")
+    options = existing_instrument_options(article, [{"metric": "POLICY_RATE"}], {})
+    assert len(options) == 6
+    assert all(o["market"] in {"XNAS", "XNYS"} for o in options)
+    article.update(title="Former employee of BancFirst, Bank of Hawaii, Frost Bank",
+                   body=ACTUAL_AFFILIATION_EXCERPT)
+    options = existing_instrument_options(
+        article, [{"metric": "REGULATORY_EVENT", "subject": "Bank of Hawaii"}], {},
+    )
+    assert options == []
+
+
+def test_pilot_separates_economic_and_market_direction_and_rejects_bad_ids():
+    from tris_market_event_intelligence.economic_impact_cli import bind_instrument_pilot
+
+    options = [{"id": "M2", "name": "US technology stocks", "symbol": "XLK",
+                "mappingKind": "SECTOR_ETF_PROXY"}]
+    facts = [{"evidence_id": "F1", "metric": "POLICY_RATE", "quote": "raise by 1/4 percentage point"}]
+    row = {"instrument_id": "M2", "fact_id": "F1", "economic_direction": "NEGATIVE",
+           "mechanism": "Discount-rate sensitivity", "countereffect": "Expected move may be priced in",
+           "market_direction": "UP", "market_reason": "Possible relief if less hawkish than feared"}
+    economic, forecasts = bind_instrument_pilot({"candidates": [row]}, options, facts)
+    assert economic[0]["model_net_direction_unverified"] == "NEGATIVE"
+    assert economic[0]["magnitude"] is None
+    assert forecasts[0]["direction"] == "UP"
+    assert bind_instrument_pilot({"candidates": []}, options, facts) == ([], [])
+    with pytest.raises(ValueError, match="UNBOUND_OR_DUPLICATE"):
+        bind_instrument_pilot({"candidates": [{**row, "fact_id": "F99"}]}, options, facts)
+    with pytest.raises(ValueError, match="UNBOUND_OR_DUPLICATE"):
+        bind_instrument_pilot({"candidates": [row, row]}, options, facts)
+
+
+def test_pilot_uses_all_facts_not_old_h1_h3_selection():
+    from tris_market_event_intelligence import economic_impact_cli as cli
+
+    source = ("생산자물가지수는 전월대비 0.2% 상승\n"
+              "ㅇ 농림수산품 : 농산물(3.7%), 축산물(2.7%) 등이 올라 전월대비 1.0% 상승")
+    article = {
+        "articleId": 63, "bodySha256": cli.digest(source.encode()),
+        "source": "bok_ppi", "url": "https://www.bok.or.kr/example",
+        "title": "2026년 9월 생산자물가지수(잠정)", "body": source,
+        "publishedAt": "2026-09-01T08:00:00+09:00", "detectedAt": "2026-09-01T09:00:00+09:00",
+    }
+    facts = cli.source_facts_v4(source, basis_aware=True, source_repair=True)
+    record = {
+        "body_sha256": article["bodySha256"], "summary": source, "facts": facts,
+        "input_sha256": cli.digest(json.dumps({
+            "title": article["title"], "summary": source,
+        }, ensure_ascii=False, sort_keys=True).encode()),
+        "selected_ids": ["H1", "H2", "H3"],
+        "model_explanation_unverified": "H1 H2 H3 H4",
+    }
+    prepared = cli.instrument_pilot_input(article, record, {})
+    assert prepared["packet"]["facts"] == facts
+    assert "selected_ids" not in prepared["packet"]
+    assert "model_explanation_unverified" not in prepared["packet"]
+    with pytest.raises(ValueError, match="Prior fact source binding mismatch"):
+        cli.instrument_pilot_input(article, {
+            **record, "facts": [{**facts[0], "quote": "invented"}],
+        }, {})
+
+
+def test_pilot_no_regulatory_proxy_does_not_call_model():
+    from tris_market_event_intelligence.economic_impact_cli import infer_instrument_pilot
+
+    class NoCalls:
+        def chat(self, payload):
+            pytest.fail("Missing direct issuer mapping must not trigger inference")
+
+    article = {"articleId": 60155, "bodySha256": "a" * 64, "rawSha256": "a" * 64,
+               "packet": {"instruments": [], "facts": [{"metric": "REGULATORY_EVENT"}]}}
+    economic, market = infer_instrument_pilot(NoCalls(), "gemma4:e2b", article, "b" * 64)
+    assert economic["status"] == market["status"] == "NO_EXISTING_INSTRUMENT"
+    assert market["inferenceAttempts"] == 0
+    assert market["forecasts"] == []
+
+
+def test_pilot_evaluation_refuses_unsealed_or_changed_records(tmp_path, monkeypatch):
+    from tris_market_event_intelligence import autonomous_continuous_learning_cli as engine
+    from tris_market_event_intelligence import economic_impact_cli as cli
+    from tris_market_event_intelligence import source_integrity_research_cli as integrity
+
+    def forbidden(*args):
+        pytest.fail("Prices cannot be read before artifact validation")
+
+    monkeypatch.setattr(integrity, "score_pilot", forbidden)
+    with pytest.raises(ValueError):
+        cli.evaluate_instrument_pilot(tmp_path, tmp_path / "prices.csv")
+    plan = engine.seal(tmp_path / "plan.json", {
+        "policy": cli.INSTRUMENT_PILOT,
+        "selected": [{"articleId": 5, "packet": {"instruments": []}}],
+    })
+    economic = engine.seal(tmp_path / "economic-drafts.json", {
+        "planSha256": plan["recordSha256"], "records": [],
+    })
+    assert economic["records"] == []
+    engine.seal(tmp_path / "market-forecasts.json", {
+        "planSha256": plan["recordSha256"], "records": [],
+    })
+    with pytest.raises(ValueError, match="Incomplete pilot record coverage"):
+        cli.evaluate_instrument_pilot(tmp_path, tmp_path / "prices.csv")
+
+
+# Actual historical instrument pilot labels from the operator's sealed result
+# at 6b20477. Do not recompute thresholds or relabel the model output.
+ACTUAL_PILOT_LABELS = (
+    (100, "^KS11", "XKRX", "bok_all", 1, "NEUTRAL", "NEUTRAL", "DOWN", "2026-09-16", "2026-09-17"),
+    (100, "^KS11", "XKRX", "bok_all", 5, "NEUTRAL", "UP", "UP", "2026-09-16", "2026-09-23"),
+    (100, "^KQ11", "XKRX", "bok_all", 1, "NEUTRAL", "UP", "UP", "2026-09-16", "2026-09-17"),
+    (100, "^KQ11", "XKRX", "bok_all", 5, "NEUTRAL", "UP", "DOWN", "2026-09-16", "2026-09-23"),
+    (5, "^GSPC", "XNYS", "fed_monetary", 1, "DOWN", "UP", "UP", "2026-09-17", "2026-09-18"),
+    (5, "^GSPC", "XNYS", "fed_monetary", 5, "DOWN", "UP", "UP", "2026-09-17", "2026-09-24"),
+    (5, "XLF", "XNYS", "fed_monetary", 1, "DOWN", "NEUTRAL", "DOWN", "2026-09-17", "2026-09-18"),
+    (5, "XLF", "XNYS", "fed_monetary", 5, "DOWN", "DOWN", "DOWN", "2026-09-17", "2026-09-24"),
+    (63, "^KS11", "XKRX", "bok_all", 1, "UNCERTAIN", "UP", "UP", "2026-10-22", "2026-10-23"),
+    (63, "^KS11", "XKRX", "bok_all", 5, "UNCERTAIN", "UP", "UP", "2026-10-22", "2026-10-29"),
+    (63, "^KQ11", "XKRX", "bok_all", 1, "NEUTRAL", "DOWN", "DOWN", "2026-10-22", "2026-10-23"),
+    (63, "^KQ11", "XKRX", "bok_all", 5, "NEUTRAL", "DOWN", "DOWN", "2026-10-22", "2026-10-29"),
+)
+
+
+def actual_pilot_label_rows():
+    keys = ("articleId", "symbol", "market", "source", "horizon", "prediction",
+            "actualDirection", "relativeActualDirection", "entryDay", "exitDay")
+    return [
+        {**dict(zip(keys, values, strict=True)),
+         "timing": "HISTORICAL_STORED_PUBLICATION_UNVERIFIED", "status": "SCORED"}
+        for values in ACTUAL_PILOT_LABELS
+    ]
+
+
+def test_actual_instrument_pilot_metrics_include_all_twelve_rows():
+    from tris_market_event_intelligence.economic_impact_cli import instrument_pilot_metrics
+    from tris_market_event_intelligence.source_integrity_research_cli import pilot_metrics
+
+    rows = actual_pilot_label_rows()
+    assert sum(m["forecastPairs"] for m in pilot_metrics(rows).values()) == 0
+    metrics = instrument_pilot_metrics(rows)
+    overall = metrics["overall"]
+    assert overall["forecastPairs"] == overall["scored"] == 12
+    assert overall["decided"] == 10
+    assert overall["abstained"] == 2
+    assert overall["decisionCoverage"] == pytest.approx(10 / 12)
+    for h in ("H1", "H5"):
+        group = metrics["byHorizon"][h]
+        assert group["scored"] == 6
+        assert group["decided"] == 5
+        assert group["abstained"] == 1
+        assert group["absolute"]["correct"] == group["relative"]["correct"] == 1
+        assert group["absolute"]["accuracy"] == group["relative"]["accuracy"] == 0.2
+        assert group["absolute"]["hitRateIncludingAbstentions"] == pytest.approx(1 / 6)
+        assert metrics["byTimingAndHorizon"][
+            f"HISTORICAL_STORED_PUBLICATION_UNVERIFIED:{h}"
+        ] == group
+    neutral = metrics["byPrediction"]["NEUTRAL"]
+    assert neutral["decided"] == 6
+    assert neutral["absolute"]["correct"] == 1
+    assert neutral["relative"]["correct"] == 0
+    assert metrics["byPrediction"]["UNCERTAIN"]["absolute"]["accuracy"] is None
+    assert metrics["byPrediction"]["DOWN"]["relative"]["correct"] == 2
+
+
+def test_instrument_pilot_metrics_preserve_missing_price_and_abstention():
+    from tris_market_event_intelligence.economic_impact_cli import instrument_pilot_metrics
+
+    rows = actual_pilot_label_rows()[:1]
+    rows.append({**rows[0], "horizon": 5, "status": "UNAVAILABLE_WINDOW",
+                 "actualDirection": None, "relativeActualDirection": None,
+                 "entryDay": None, "exitDay": None})
+    metrics = instrument_pilot_metrics(rows)
+    assert metrics["overall"]["forecastPairs"] == 2
+    assert metrics["overall"]["scored"] == metrics["overall"]["decided"] == 1
+    assert metrics["overall"]["unscored"] == 1
+    assert metrics["byHorizon"]["H5"]["absolute"]["accuracy"] is None
+    assert instrument_pilot_metrics([])["overall"]["absolute"]["accuracy"] is None
+
+
+def test_instrument_pilot_audit_repairs_metrics_without_new_prices_or_forecasts(tmp_path, monkeypatch):
+    from tris_market_event_intelligence import autonomous_continuous_learning_cli as engine
+    from tris_market_event_intelligence import economic_impact_cli as cli
+    from tris_market_event_intelligence import source_integrity_research_cli as integrity
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Audit must not read prices or run inference")
+
+    monkeypatch.setattr(integrity, "score_pilot", forbidden)
+    monkeypatch.setattr(cli, "LocalAIAdapter", forbidden)
+    rows = actual_pilot_label_rows()
+    selected, forecasts, economics = [], [], []
+    for article_id in (100, 5, 63):
+        subset = [r for r in rows if r["articleId"] == article_id and r["horizon"] == 1]
+        options = [{"symbol": r["symbol"], "market": r["market"]} for r in subset]
+        selected.append({
+            "articleId": article_id, "source": subset[0]["source"], "timing": subset[0]["timing"],
+            "packet": {"instruments": options},
+        })
+    plan = engine.seal(tmp_path / "plan.json", {"policy": cli.INSTRUMENT_PILOT, "selected": selected})
+    for article in selected:
+        article_id = article["articleId"]
+        identity = {"articleId": article_id, "planSha256": plan["recordSha256"]}
+        subset = [r for r in rows if r["articleId"] == article_id and r["horizon"] == 1]
+        forecasts.append(engine.seal(tmp_path / "market" / f"{article_id}.json", {
+            "identity": identity, "forecasts": [
+                {"instrument": inst, "direction": row["prediction"]}
+                for inst, row in zip(article["packet"]["instruments"], subset, strict=True)
+            ],
+        }))
+        economics.append(engine.seal(tmp_path / "economic" / f"{article_id}.json", {
+            "identity": identity, "candidates": [],
+        }))
+    market = engine.seal(tmp_path / "market-forecasts.json", {
+        "planSha256": plan["recordSha256"], "records": forecasts, "evaluationPricesRead": False,
+    })
+    engine.seal(tmp_path / "economic-drafts.json", {
+        "planSha256": plan["recordSha256"], "records": economics,
+    })
+    evaluation = {"rows": rows, "metrics": integrity.pilot_metrics(rows),
+                  "pricesSha256": "a" * 64, "marketReturnsAnalyzed": True}
+    engine.seal(tmp_path / "market-evaluation.json", {
+        "policy": cli.INSTRUMENT_PILOT, "planSha256": plan["recordSha256"],
+        "forecastSha256": market["recordSha256"], "evaluation": evaluation,
+    })
+    paths = [tmp_path / name for name in ("plan.json", "market-forecasts.json",
+                                         "economic-drafts.json", "market-evaluation.json")]
+    original = [p.read_bytes() for p in paths]
+    cli.audit_instrument_pilot(tmp_path)
+    cli.audit_instrument_pilot(tmp_path)
+    assert [p.read_bytes() for p in paths] == original
+    audit = engine.read(tmp_path / "market-metrics-audit-v2.json")
+    assert audit["omittedRowsInLegacyMetrics"] == 12
+    assert audit["newInferenceCalls"] == audit["newPriceReads"] == 0
+    assert audit["metrics"]["overall"]["absolute"]["accuracy"] == 0.2
+    with pytest.raises(ValueError, match="Incomplete evaluation row coverage"):
+        cli.validate_instrument_evaluation_rows(plan, market, {**evaluation, "rows": rows[:-1]})
+    with pytest.raises(ValueError, match="differs from sealed forecast"):
+        cli.validate_instrument_evaluation_rows(plan, market, {
+            **evaluation, "rows": [{**rows[0], "prediction": "UP"}, *rows[1:]],
+        })
