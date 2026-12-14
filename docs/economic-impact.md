@@ -473,3 +473,45 @@ across chunks, while V3 groups repeated conditional exposure labels; target
 counts therefore measure coverage, not comparable accuracy. Separate source
 and per-row diagnostics and sealed paired manifests support manual reference
 review. Actual Mac execution and independent review are required before merge.
+
+
+## Source-first v4: remove model-generated metric classifications
+
+Actual v3 at 4c049df: all four articles processed, 18 candidate extraction
+calls, zero accepted facts and zero assessments. Baseline 18 calls, 39
+raw chunk-level target entries. Failure included incorrect regulatory
+classification of price releases, subject/metric mismatches and invalid
+changes. The v3 candidate did not solve the economic problem.
+
+V4 replaces model-generated metric classification, number copying and
+period assignment with explicit source-pattern extraction. Original
+source offsets and exact quotes are stored. Explicit rate changes,
+price/volume changes with periods, eligible product narratives and
+named-institution prohibition links have separate generic patterns.
+Unrecognized prose and raw statistical tables are not silently interpreted.
+This limited parser is not a general economic fact extractor; it may miss
+valid observations, and its results require source review.
+
+The existing conditional transmission rules generate hypotheses separately
+from model-selected results. Gemma makes at most one call per article to
+select supplied hypothesis IDs and explain relevance/uncertainty. Invalid
+selection leaves facts and hypotheses intact but counts as model failure;
+empty selection is reported as abstention. No automatic fallback is
+counted as AI success. No arbitrary company names, magnitude guess,
+net-impact claim or market prediction is produced by these rules.
+
+Reuse the sealed v3 control and exact original core. No new baseline or
+summary inference. Previously exposed examples are development regressions,
+not an independent holdout. Run after exact preflight and PR CI:
+
+```sh
+python -m tris_market_event_intelligence.economic_impact_cli causal-source-replay \
+  --db "$DATA/news.sqlite3" --previous "$DATA/economic-causal-source-v3" \
+  --output-dir "$DATA/economic-causal-source-v4" --model gemma4:e2b
+```
+
+The output distinguishes rule facts, offered hypotheses, model selections,
+abstentions, failures, conditional signs and missing materiality. Target
+counts are not accuracy; baseline and candidate see different derived
+representations of the same pinned original text. Existing magnitude
+thresholds, source database, prior predictions and market outcomes unchanged.

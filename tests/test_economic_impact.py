@@ -1014,3 +1014,113 @@ def test_v3_binds_product_with_trailing_period():
     text = "생산자물가지수: 주택용전력(13.4%) 등이 올라 전월대비 1.3% 상승"
     fact = v3_bind(text, subject="주택용전력", value="13.4")
     assert fact["change"] == "INCREASE"
+
+
+def test_v4_extracts_rate_change_without_model():
+    from tris_market_event_intelligence.economic_impact_cli import source_facts_v4
+
+    source = ("The Committee decided to raise       the target range for the federal funds rate by\n"
+              "\n1/4percentage point    to 3-3/4to 4percent.")
+    facts = source_facts_v4(source)
+    assert len(facts) == 1
+    fact = facts[0]
+    assert (fact["metric"], fact["value"], fact["change"]) == ("POLICY_RATE", "1/4", "INCREASE")
+    assert source[fact["source_start"]:fact["source_end"]] == fact["quote"]
+    assert source_facts_v4("The federal funds rate is 4 percent.") == []
+
+
+def test_v4_distinct_metrics_and_comparison_periods():
+    from tris_market_event_intelligence.economic_impact_cli import source_facts_v4
+
+    source = ("▣ 생산자물가지수는 전월대비 0.2%상승, 전년동월대비 7.7% 상승\n"
+              "▣ 국내공급물가지수는 전월대비 보합, 전년동월대비 8.5% 상승\n"
+              "▣ 총산출물가지수는 전월대비 0.1% 하락, 전년동월대비 14.7% 상승")
+    facts = source_facts_v4(source)
+    actual = {(f["metric"], f["period"], f["value"], f["change"]) for f in facts}
+    assert actual == {
+        ("PRODUCER_PRICE", "MONTHLY", "0.2", "INCREASE"),
+        ("PRODUCER_PRICE", "ANNUAL", "7.7", "INCREASE"),
+        ("SUPPLY_PRICE", "MONTHLY", None, "UNCHANGED"),
+        ("SUPPLY_PRICE", "ANNUAL", "8.5", "INCREASE"),
+        ("OUTPUT_PRICE", "MONTHLY", "0.1", "DECREASE"),
+        ("OUTPUT_PRICE", "ANNUAL", "14.7", "INCREASE"),
+    }
+
+
+def test_v4_extracts_trade_price_not_volume():
+    from tris_market_event_intelligence.economic_impact_cli import source_facts_v4
+
+    source = ("수출물가(원화기준)는 전월대비 3.7% 하락, 전년동월대비 42.4% 상승\n"
+              "수입물가(원화기준)는 전월대비 2.4% 하락, 전년동월대비 15.6% 상승\n"
+              "수출물량지수는 전년동월대비 25.9% 상승\n"
+              "수출물가지수 2023 2024 2025 100.1 101.2")
+    facts = source_facts_v4(source)
+    assert {(f["metric"], f["value"]) for f in facts} == {
+        ("EXPORT_PRICE", "3.7"), ("EXPORT_PRICE", "42.4"),
+        ("IMPORT_PRICE", "2.4"), ("IMPORT_PRICE", "15.6"),
+        ("EXPORT_VOLUME", "25.9"),
+    }
+
+
+def test_v4_product_exposure_and_regulatory_link():
+    from tris_market_event_intelligence.economic_impact_cli import (
+        conditional_effects_v3,
+        source_facts_v4,
+    )
+
+    source = ("생산자물가지수는 전월대비 0.2% 상승\n"
+              "ㅇ 전력·가스·수도및폐기물 : 주택용전력(13.4%) 등이 올라 "
+              "전월대비 1.3% 상승")
+    facts = source_facts_v4(source)
+    item = next(f for f in facts if f["subject"] == "주택용전력")
+    assert item["value"] == "13.4"
+    assert len(conditional_effects_v3(item)) == 1
+    source = "Order of Prohibition against a former employee of Example Bank, effective today."
+    fact = source_facts_v4(source)[0]
+    assert fact["subject"] == "Example Bank"
+    assert conditional_effects_v3(fact)[0]["channel"] == "OPERATIONAL_COMPLIANCE"
+
+
+def test_v4_model_cannot_erase_facts_or_invent_target():
+    from tris_market_event_intelligence.economic_impact_cli import source_analysis_v4
+
+    class Adapter:
+        def chat(self, payload):
+            assert payload["format"]["properties"]["selected_ids"]["items"]["enum"] == [
+                "H1", "H2", "H3",
+            ]
+            return {"done_reason": "stop", "message": {"content": json.dumps({
+                "selected_ids": ["invented"], "explanation": "Unsupported.",
+            })}}
+
+    article = {"articleId": 7, "bodySha256": "a" * 64, "url": "https://example.com",
+               "publishedAt": "2026-01-01", "title": "Rate decision"}
+    brief = ("The Committee decided to raise the target range for the federal funds rate "
+             "by 1/4 percentage point to 4 percent.")
+    record = source_analysis_v4(Adapter(), "gemma4:e2b", article, brief)
+    assert record["rule_fact_count"] == 1
+    assert len(record["hypotheses"]) == 3
+    assert record["assessments"] == []
+    assert record["model_selection_status"] == "FAILED"
+    assert record["error"] == "MODEL_SELECTION_FAILED"
+
+
+def test_v4_valid_selection_stays_conditional():
+    from tris_market_event_intelligence.economic_impact_cli import source_analysis_v4
+
+    class Adapter:
+        def chat(self, payload):
+            return {"done_reason": "stop", "message": {"content": json.dumps({
+                "selected_ids": ["H1"], "explanation": "Floating rate debt costs rise conditionally.",
+            })}}
+
+    article = {"articleId": 7, "bodySha256": "a" * 64, "url": "https://example.com",
+               "publishedAt": "2026-01-01", "title": "Rate decision"}
+    brief = ("The Committee decided to raise the target range for the federal funds rate "
+             "by 1/4 percentage point to 4 percent.")
+    record = source_analysis_v4(Adapter(), "gemma4:e2b", article, brief)
+    assert record["assessments"][0]["direction"] == "NEGATIVE"
+    assert record["assessments"][0]["magnitude"] is None
+    assert record["model_selection_status"] == "SELECTED"
+    assert record["net_direction_verified"] is False
+    assert record["economic_accuracy_verified"] is False
