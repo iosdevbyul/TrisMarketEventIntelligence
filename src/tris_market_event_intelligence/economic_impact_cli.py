@@ -1762,7 +1762,7 @@ def bind_fact_v3(row: dict, blocks: dict[str, dict], title: str) -> dict:
         # Only identify an explicitly named institution involved in an action;
         # do not infer a penalty or new loss for the institution.
         pattern = (
-            r"(?:former\s+employee\s+of|employee\s+of|employed\s+by)\s+"
+            r"(?:former\s+employee\s+of|employee\s+of|employed\s+by)\s+(?:the\s+)?"
             + re.escape(subject) + r"(?=[\s,.;]|$)"
         )
         action = r"prohibition|enforcement|cease\s+and\s+desist|제재|금지명령"
@@ -1775,11 +1775,10 @@ def bind_fact_v3(row: dict, blocks: dict[str, dict], title: str) -> dict:
     local_metrics = metric_matches_v3(text)
     if subject_metrics and subject_metrics != {fact.metric}:
         raise ValueError("METRIC_SUBJECT_MISMATCH")
-    if not subject_metrics and fact.metric not in local_metrics:
-        # A single price-index release title can scope its product rows. Never
-        # use a title to override a different explicit metric in the block.
-        if local_metrics or metric_matches_v3(title) != {fact.metric}:
-            raise ValueError("METRIC_CONTEXT_MISMATCH")
+    if not subject_metrics and fact.metric not in local_metrics and (
+        local_metrics or metric_matches_v3(title) != {fact.metric}
+    ):
+        raise ValueError("METRIC_CONTEXT_MISMATCH")
     if fact.metric == "POLICY_RATE":
         if fact.period != "EVENT":
             raise ValueError("POLICY_RATE_PERIOD_MISMATCH")
@@ -1811,60 +1810,70 @@ def bind_fact_v3(row: dict, blocks: dict[str, dict], title: str) -> dict:
                 other = re.search(pattern, tail, re.IGNORECASE)
                 if other is not None:
                     tail = tail[:other.start()]
+            wanted = MONTHLY_RE if fact.period == "MONTHLY" else ANNUAL_RE
+            opposite = ANNUAL_RE if fact.period == "MONTHLY" else MONTHLY_RE
             if fact.change == "UNCHANGED":
-                if not re.search(FLAT_RE, tail, re.IGNORECASE):
+                flat = re.search(FLAT_RE, tail, re.IGNORECASE)
+                if flat is None:
                     continue
-                numeric = None
-                local = tail
+                prefix = tail[:flat.start()]
+                suffix = tail[flat.end():]
             else:
                 if fact.value is None or not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", fact.value):
                     raise ValueError("INVALID_CHANGE_VALUE")
                 number = re.search(
                     r"(?<![\d.,+-])" + re.escape(fact.value) + r"(?![\d.])", tail
                 )
-                if number is None or number.start() > 55:
+                if number is None or number.start() > 85:
                     continue
-                # No borrowing of a later number past an earlier numeric value,
-                # except a separately identified annual/monthly comparison.
                 prefix = tail[:number.start()]
-                local = tail[max(0, number.start() - 28):number.end() + 30]
-                if re.search(r"\d", prefix) and not re.search(
-                    MONTHLY_RE if fact.period == "MONTHLY" else ANNUAL_RE,
-                    prefix, re.IGNORECASE,
-                ):
+                suffix = tail[number.end():]
+                # A later value must have its own explicit comparison marker.
+                if re.search(r"\d", prefix) and not re.search(wanted, prefix, re.IGNORECASE):
                     continue
+                after = re.split(
+                    MONTHLY_RE + "|" + ANNUAL_RE + r"|[;。]|\.\s+(?=[A-Za-z가-힣])",
+                    suffix, maxsplit=1, flags=re.IGNORECASE,
+                )[0][:40]
                 numeric = float(fact.value)
-                # Product values in parentheses inherit the explicit period
-                # of the same sentence, never the comparison in another block.
                 if numeric < 0:
                     signed = "DECREASE"
                 elif fact.value.startswith("+"):
                     signed = "INCREASE"
+                elif re.search(UP_RE, after, re.IGNORECASE) and not re.search(
+                    DOWN_RE, after, re.IGNORECASE
+                ):
+                    signed = "INCREASE"
+                elif re.search(DOWN_RE, after, re.IGNORECASE) and not re.search(
+                    UP_RE, after, re.IGNORECASE
+                ):
+                    signed = "DECREASE"
+                elif (re.search(r"\(\s*$", prefix) and re.match(r"\s*%\s*\)", suffix)
+                      and not re.search(DOWN_RE, after, re.IGNORECASE)):
+                    # Positive percentage in an explicitly scoped price-change item.
+                    signed = "INCREASE"
                 else:
-                    after = tail[number.end():number.end() + 34]
-                    if re.search(UP_RE, after, re.IGNORECASE) and not re.search(
-                        DOWN_RE, after, re.IGNORECASE
-                    ):
-                        signed = "INCREASE"
-                    elif re.search(DOWN_RE, after, re.IGNORECASE) and not re.search(
-                        UP_RE, after, re.IGNORECASE
-                    ):
-                        signed = "DECREASE"
-                    else:
-                        continue
+                    continue
                 if signed != fact.change:
                     continue
-            wanted = MONTHLY_RE if fact.period == "MONTHLY" else ANNUAL_RE
-            opposite = ANNUAL_RE if fact.period == "MONTHLY" else MONTHLY_RE
-            # Ambiguous simultaneous monthly/annual values are rejected rather
-            # than transferring an annual number to a monthly observation.
-            if not re.search(wanted, local, re.IGNORECASE):
-                if re.search(opposite, local, re.IGNORECASE) or not re.search(
-                    wanted, tail, re.IGNORECASE
-                ) or re.search(opposite, tail, re.IGNORECASE):
+            prior = [
+                (m.start(), "wanted") for m in re.finditer(wanted, prefix, re.IGNORECASE)
+            ] + [
+                (m.start(), "opposite") for m in re.finditer(opposite, prefix, re.IGNORECASE)
+            ]
+            if prior:
+                if max(prior)[1] != "wanted":
                     continue
-            elif re.search(opposite, local, re.IGNORECASE):
-                continue
+            else:
+                following = [
+                    (m.start(), "wanted") for m in re.finditer(wanted, suffix, re.IGNORECASE)
+                ] + [
+                    (m.start(), "opposite") for m in re.finditer(opposite, suffix, re.IGNORECASE)
+                ]
+                # A product change can inherit its sentence's trailing period;
+                # never infer period from an unrelated later sentence.
+                if not following or min(following)[1] != "wanted" or min(following)[0] > 65:
+                    continue
             matched = True
             break
         if not matched:
@@ -1882,34 +1891,34 @@ def conditional_effects_v3(fact: dict) -> list[dict]:
         specs = [
             ("Listed businesses with floating-rate or refinancing debt", "BORROWER",
              "FINANCING_COST", reverse,
-             "If the policy change passes through to borrowing rates, interest expense changes "
-             "in the same direction; debt maturity and hedges determine actual exposure."),
+             ("If the policy change passes through to borrowing rates, interest expense changes "
+             "in the same direction; debt maturity and hedges determine actual exposure.")),
             ("Listed rate-sensitive long-duration businesses", "INVESTOR", "DISCOUNT_RATE",
-             reverse, "If required discount rates follow policy rates, present values move "
-             "in the opposite direction, holding expected cash flows fixed."),
+             reverse, ("If required discount rates follow policy rates, present values move "
+             "in the opposite direction, holding expected cash flows fixed.")),
             ("Listed deposit-taking and lending institutions", "LENDER", "PROFIT", None,
-             "Loan yields and deposit/funding costs can both change; repricing, credit "
-             "losses and balance-sheet structure determine net effects."),
+             ("Loan yields and deposit/funding costs can both change; repricing, credit "
+             "losses and balance-sheet structure determine net effects.")),
         ]
     elif metric == "REGULATORY_EVENT":
         specs = [
             (subject, "OTHER", "OPERATIONAL_COMPLIANCE", None,
-             "The named institution is linked to the enforcement matter. An action against "
+             ("The named institution is linked to the enforcement matter. An action against "
              "an employee is not necessarily a new penalty on the institution; remaining "
-             "loss, reimbursement, remediation and timing are unknown."),
+             "loss, reimbursement, remediation and timing are unknown.")),
         ]
     elif metric == "EXPORT_VOLUME":
         specs = [
             (f"Listed exporters represented by {subject}", "SELLER", "REVENUE", sign,
-             "If the reported shipment-volume change applies to an exposed exporter, "
+             ("If the reported shipment-volume change applies to an exposed exporter, "
              "sales quantities move in that direction; realized selling prices, currency "
-             "and unit costs may offset revenue or profit."),
+             "and unit costs may offset revenue or profit.")),
         ]
     elif metric == "IMPORT_VOLUME":
         specs = [
             (f"Listed businesses importing {subject}", "BUYER", "PROFIT", None,
-             "Import volumes measure purchases, not profit or global demand; inventory, "
-             "resale demand, import prices and margins are needed."),
+             ("Import volumes measure purchases, not profit or global demand; inventory, "
+             "resale demand, import prices and margins are needed.")),
         ]
     else:
         is_aggregate = bool(metric_matches_v3(subject))
@@ -1919,15 +1928,15 @@ def conditional_effects_v3(fact: dict) -> list[dict]:
         # directional contributions without asserting a single industry net sign.
         specs = [
             (seller, "SELLER", "REVENUE", None if is_aggregate else sign,
-             "If the observed selling-price change applies to the seller, revenue per "
+             ("If the observed selling-price change applies to the seller, revenue per "
              "unit changes in that direction at fixed volume; input costs, contracts "
-             "and sales volumes can offset the profit effect."),
+             "and sales volumes can offset the profit effect.")),
         ]
         if not re.search(r"residential|household|주택용|가정용", subject, re.IGNORECASE):
             specs.append(
                 (buyer, "BUYER", "COST", None if is_aggregate else reverse,
-                 "If the observed price change applies to a purchased input, unit input "
-                 "cost changes in that direction; pass-through and inventory determine margins.")
+                 ("If the observed price change applies to a purchased input, unit input "
+                 "cost changes in that direction; pass-through and inventory determine margins."))
             )
     results = []
     for target, role, channel, direction, mechanism in specs:

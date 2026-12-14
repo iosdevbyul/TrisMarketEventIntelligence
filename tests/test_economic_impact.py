@@ -995,3 +995,22 @@ def test_v3_rejects_price_to_volume_and_wrong_period():
                 subject="Export price index", metric="EXPORT_VOLUME")
     with pytest.raises(ValueError, match="VALUE_PERIOD_OR_SIGN_NOT_BOUND"):
         v3_bind("The producer price index month-on-month 2.0 decreased.")
+
+
+def test_v3_binds_distinct_korean_comparison_periods():
+    text = ("생산자물가지수는 전월대비 0.2% 상승, 전년동월대비 7.7% 상승. "
+            "총산출물가지수는 전월대비 0.1% 하락.")
+    monthly = v3_bind(text, subject="생산자물가지수", value="0.2")
+    annual = v3_bind(text, subject="생산자물가지수", value="7.7", period="ANNUAL")
+    assert monthly["period"] == "MONTHLY"
+    assert annual["period"] == "ANNUAL"
+    with pytest.raises(ValueError, match="VALUE_PERIOD_OR_SIGN_NOT_BOUND"):
+        v3_bind(text, subject="생산자물가지수", value="7.7")
+    with pytest.raises(ValueError, match="METRIC_SUBJECT_MISMATCH"):
+        v3_bind(text, subject="총산출물가지수", value="0.1")
+
+
+def test_v3_binds_product_with_trailing_period():
+    text = "생산자물가지수: 주택용전력(13.4%) 등이 올라 전월대비 1.3% 상승"
+    fact = v3_bind(text, subject="주택용전력", value="13.4")
+    assert fact["change"] == "INCREASE"
