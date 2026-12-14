@@ -1788,7 +1788,7 @@ def bind_fact_v3(row: dict, blocks: dict[str, dict], title: str) -> dict:
         value = re.escape(fact.value)
         event = re.search(
             r"(?:" + UP_RE + "|" + DOWN_RE + r").{0,140}?(?:by\s*)?"
-            + value + r"\s*(?:percentage\s+points?|퍼센트포인트|%p)",
+            + r"(?<![\d./])" + value + r"(?![\d./])\s*(?:percentage\s+points?|퍼센트포인트|%p)",
             text, re.IGNORECASE,
         )
         if event is None:
@@ -1838,10 +1838,9 @@ def bind_fact_v3(row: dict, blocks: dict[str, dict], title: str) -> dict:
                 numeric = float(fact.value)
                 if numeric < 0:
                     signed = "DECREASE"
-                elif fact.value.startswith("+"):
-                    signed = "INCREASE"
-                elif re.search(UP_RE, after, re.IGNORECASE) and not re.search(
-                    DOWN_RE, after, re.IGNORECASE
+                elif fact.value.startswith("+") or (
+                    re.search(UP_RE, after, re.IGNORECASE)
+                    and not re.search(DOWN_RE, after, re.IGNORECASE)
                 ):
                     signed = "INCREASE"
                 elif re.search(DOWN_RE, after, re.IGNORECASE) and not re.search(
