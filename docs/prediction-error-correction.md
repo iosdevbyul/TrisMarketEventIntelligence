@@ -202,3 +202,28 @@ indices is forced. Existing V2/V3 evidence and scoring remain readable;
 new paired plans use V4. Reuse the same regression-forecast and
 regression-evaluate commands in a NEW output directory. No baseline rerun
 or new prices. Actual regression and unseen development performance pending.
+
+## V4 rejection and zero-inference diagnostic
+
+V4 regression 364a988f9810ac6caf463e000df580d6142342e4d8cab86e5f8ede26ebbc5602
+was worse than V3: 40 calls, 20 uncertain targets, no decisions or hits.
+Across all 40 attempts, 19 had numeric/reference rejection, 19 unsupported
+neutral and 16 missing negative channel (overlapping errors). All calls
+completed with stop; the format/grounding contract, not interrupted inference,
+was the immediate failure. Actual rate responses repeat valid rates but
+also omit the source channel or supply an enum label rather than a mechanism.
+Wrong currency-scale claims remain invalid. No safe automatic conversion
+of absent channels or uncertainty into direction.
+
+V4 is rejected as the default: new paired plans and default regression
+inference use V3, the better observed but still insufficient experiment.
+Existing V4 artifacts remain readable and explicit historical replay is
+available only with --method prediction-error-correction-v4.
+The isolated rebind-v4 diagnostic reads the existing final raw response of
+each fixed target only, checks exact source-bound percent/index/point values,
+retains actual invalid and unresolved responses, and seals a distinct
+offline diagnostic before using regression-evaluate on the original
+40 actual rows. No new AI calls, no new price reads, no inferred direction
+or selected earlier retry. This is not a promoted candidate or a claim of
+semantic/market improvement. The narrow numeric check cannot establish
+full semantic correctness; it does not validate currency-scale conversions.

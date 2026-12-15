@@ -659,3 +659,78 @@ def test_grounded_retry_is_bounded_and_retains_actual_rejected_response(tmp_path
     )
     assert calls == 0
     assert resumed == market
+
+
+
+def actual_rate_fact():
+    return {
+        **FACTS[0], "metric": "POLICY_RATE", "period": "EVENT", "change": "INCREASE",
+        "value": "0.25", "unit": "PERCENTAGE_POINT", "level": "3.25",
+        "previous_level": "3.00", "level_unit": "PERCENT",
+    }
+
+
+def test_exact_rate_numbers_are_not_unsupported_source_claims():
+    fact = actual_rate_fact()
+    p2.check_exact_source_reference(
+        "The policy rate was increased from 3.00% to 3.25%. Higher funding costs may weigh on valuations.",
+        [fact],
+    )
+    for text in ("The rate rose to 3.50%.", "The rate rose to 0.25%.",
+                 "The rate rose by 3.25 percentage points.", "F2 supports a lean."):
+        with pytest.raises(ValueError):
+            p2.check_exact_source_reference(text, [fact])
+
+
+def test_actual_v4_missing_channel_does_not_become_prediction():
+    raw = {
+        "upside": None, "downside": None, "economic_basis": "NEGATIVE_DOMINANT",
+        "economic_reason": "The policy rate was increased from 3.00% to 3.25% by the Monetary Policy Committee until the next policy direction decision. Higher funding costs or discount rates can depress valuations all else equal.",
+        "market_assessment": "DOWN_LOW",
+        "market_reason": "The primary channel is the policy rate hike, which increases funding costs and discount rates, which can depress valuations. There is no opposing channel provided to offset this effect.",
+    }
+    record = {"attempts": [{"doneReason": "stop", "rawResponse": json.dumps(raw)}]}
+    _, market = p2.offline_rebind_target(record, OPTIONS[0], [actual_rate_fact()])
+    assert market["direction"] == "UNCERTAIN"
+    assert market["error"] == "NEGATIVE_WITHOUT_SOURCE_CHANNEL"
+
+
+def test_actual_v4_placeholder_channel_is_not_mechanism():
+    fact = actual_rate_fact()
+    raw = {
+        "upside": claim(fact, "POLICY_RATE_INCREASE"),
+        "downside": claim(fact, "POLICY_RATE_INCREASE"),
+        "economic_basis": "BOUNDED_REACTION",
+        "economic_reason": "A decided change in policy rate.",
+        "market_assessment": "DOWN_LOW",
+        "market_reason": "The policy rate was increased to 3.25% by the Monetary Policy Committee, which can depress valuations due to higher funding costs or discount rates.",
+    }
+    record = {"attempts": [{"doneReason": "stop", "rawResponse": json.dumps(raw)}]}
+    assert p2.offline_rebind_target(record, OPTIONS[0], [fact])[1]["error"] == "NO_ECONOMIC_TRANSMISSION"
+
+
+def test_offline_rebind_accepts_only_already_selected_supported_lean():
+    fact = actual_rate_fact()
+    raw = {
+        "upside": None, "downside": claim(fact, "Higher discount rates could depress valuations."),
+        "economic_basis": "NEGATIVE_DOMINANT",
+        "economic_reason": "The rate rose from 3.00% to 3.25%. Higher funding costs could pressure earnings.",
+        "market_assessment": "DOWN_LOW",
+        "market_reason": "The rate rose to 3.25%. Higher discount rates could depress valuations.",
+    }
+    record = {"attempts": [{"doneReason": "stop", "rawResponse": json.dumps(raw)}]}
+    _, old_market = p2.bind_grounded_proposal(raw, OPTIONS[0], [fact])
+    assert old_market["direction"] == "UNCERTAIN"
+    _, market = p2.offline_rebind_target(record, OPTIONS[0], [fact])
+    assert market["direction"] == "DOWN"
+    assert market["status"] == "PROPOSED"
+    # No picking the earlier valid answer after a genuinely unresolved final answer.
+    raw.update(market_assessment="UNRESOLVED", market_reason="The market effect cannot be ranked.")
+    record["attempts"].append({"doneReason": "stop", "rawResponse": json.dumps(raw)})
+    assert p2.offline_rebind_target(record, OPTIONS[0], [fact])[1]["direction"] == "UNCERTAIN"
+
+
+def test_exact_numeric_check_does_not_admit_wrong_currency_scale():
+    fact = {**FACTS[0], "unit": "USD_100M", "value": "212.2"}
+    with pytest.raises(ValueError):
+        p2.check_exact_source_reference("Holdings rose by $212.2 billion.", [fact])
