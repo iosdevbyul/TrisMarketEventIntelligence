@@ -69,10 +69,14 @@ def test_actual_f5_f6_counterargument_cannot_bypass_structured_claims():
 
 @pytest.mark.parametrize("reason", [
     "Mixed trade data points to an uncertain near-term direction.",
-    "The data shows mixed signals: falling prices but rising volume. "
-    "Without firm-level data, the net effect is unclear.",
-    "The overall picture is mixed within the producer price data, suggesting no "
-    "strong directional signal for the broader KOSDAQ sector based solely on this data.",
+    (
+        "The data shows mixed signals: falling prices but rising volume. "
+        "Without firm-level data, the net effect is unclear."
+    ),
+    (
+        "The overall picture is mixed within the producer price data, suggesting no "
+        "strong directional signal for the broader KOSDAQ sector based solely on this data."
+    ),
 ])
 def test_actual_uncertainty_as_neutral_is_rejected(reason):
     row = proposal()
