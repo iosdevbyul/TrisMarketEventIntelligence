@@ -146,3 +146,30 @@ validation. No outcomes accessed or model calls in the failed v1.
 Actual recovered counts, inference receipts and subsequent price rows
 remain pending. Regression fixtures are drawn from actual excerpts;
 no article-ID-specific extraction or direction rule.
+
+## Correction of actual P2 v2 failure (same PR, no new phase)
+
+Actual real-price evaluation 41f060234f0a2fc492024a2561326c54a87030a436f2bbc21229ed689a9d71cc:
+40/40 H1/H5 rows scored (32 distinct windows); baseline 36 decisions,
+3 absolute and 8 relative hits; candidate all 40 abstentions. At 20
+distinct targets, 16 were genuine model abstentions, 3 missing responses,
+1 direction/basis mismatch (rejected UNCERTAIN). The original all-uncertain
+result is preserved. No realized direction was used to set a new rule.
+
+The correction replaces the redundant direction/basis pair with a single
+AI-selected basis, permits supported low-confidence leans without proof
+of expectations, and isolates one target per call so omissions cannot
+silently remove the second target. Each target checkpoint preserves raw
+model response and receipt. Source sign/period/basis and neutral guards
+remain. Python does not set direction from an indicator. Genuine
+uncertainty remains an abstention. Confidence is subjective, uncalibrated.
+New paired plans select the corrected candidate; old v2 plans remain readable.
+
+Replay the exact failed input (no baseline calls, no outcome access during
+inference) using regression-forecast --previous <v2> --output-dir <new>.
+Then regression-evaluate --previous <v2> --prior-evaluation <v2-recheck>/paired-evaluation.json
+--output-dir <new>. This uses already sealed observed rows, no new price
+reads, verifies the previous comparison reproduces and reports the same
+count/coverage gate. Exposed regression results cannot establish new
+development or independent improvement; fresh eligible chronological
+development comparison is still required. No automatic promotion.

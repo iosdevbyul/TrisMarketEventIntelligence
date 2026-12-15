@@ -440,3 +440,94 @@ def test_recovered_fact_keeps_rate_and_level_semantics_in_both_arms():
         claim(fact, "Slower inflation may ease expected tightening.")
     )
     assert p2.bind_channel(channel, {fact["evidence_id"]: fact}, OPTIONS[0])["fact"] == packet["facts"][0]
+
+
+def repaired_proposal():
+    row = proposal()
+    for key in ("instrument_id", "economic_direction", "market_direction"):
+        row.pop(key)
+    row["market_confidence"] = "LOW"
+    return row
+
+
+def test_repair_keeps_low_confidence_supported_direction_and_unknown_economics():
+    economic, market = p2.bind_repaired_proposal(repaired_proposal(), OPTIONS[0], FACTS)
+    assert economic["model_net_direction_unverified"] == "UNKNOWN"
+    assert market["direction"] == "UP"
+    assert market["confidence_unverified"] == "LOW"
+
+
+@pytest.mark.parametrize("reason", [
+    "The impact of decreased consumer sentiment on the KOSPI index direction is uncertain.",
+    "The conflicting sentiment data does not provide a clear market direction.",
+    "No defensible evidence for market direction.",
+    "No clear directional signal from the provided spending data.",
+    "No specific market direction is evident from the provided data.",
+    "No specific market direction is established from the provided data.",
+    "Unclear how the divergence between consumer and core inflation will affect market sentiment.",
+])
+def test_actual_v2_abstention_reasons_are_not_forced_into_direction(reason):
+    row = repaired_proposal()
+    row.update(market_basis="UNRESOLVED", market_reason=reason, market_confidence="NONE")
+    _, market = p2.bind_repaired_proposal(row, OPTIONS[0], FACTS)
+    assert market["direction"] == "UNCERTAIN"
+    assert market["status"] == "ABSTAINED"
+
+
+def test_repair_has_no_redundant_direction_or_variable_target_list():
+    schema = p2.repaired_schema(FACTS)
+    assert "market_direction" not in schema["properties"]
+    assert "economic_direction" not in schema["properties"]
+    assert "instrument_id" not in schema["properties"]
+    assert "candidates" not in schema["properties"]
+    assert schema["properties"]["market_confidence"]["enum"] == ["LOW", "MEDIUM", "HIGH", "NONE"]
+
+
+def test_repair_still_rejects_source_sign_mismatch():
+    row = repaired_proposal()
+    row["downside"]["change"] = "DECREASE"
+    with pytest.raises(ValueError, match="FACT_CHANGE_MISMATCH"):
+        p2.bind_repaired_proposal(row, OPTIONS[0], FACTS)
+
+
+def test_repair_retains_neutral_guard_and_correct_down_counterargument():
+    row = repaired_proposal()
+    row.update(market_basis="BOUNDED_REACTION", market_reason="Unclear net effect.")
+    assert p2.bind_repaired_proposal(row, OPTIONS[0], FACTS)[1]["status"] == "VALIDATION_FAILED"
+    row.update(market_basis="NEGATIVE_DOMINANT",
+               market_reason="Persistent higher purchaser costs may dominate near-term relief.")
+    market = p2.bind_repaired_proposal(row, OPTIONS[0], FACTS)[1]
+    assert market["direction"] == "DOWN"
+    assert market["counterargument"] == row["upside"]["transmission"]
+
+
+def test_repair_single_target_checkpoint_avoids_missing_second_instrument(tmp_path, monkeypatch):
+    seen = []
+
+    @contextmanager
+    def capture(*_):
+        yield [{"model_digest": "approved"}]
+
+    monkeypatch.setattr(p2, "capture_inference", capture)
+    monkeypatch.setattr(p2, "approved_digest", lambda _: "approved")
+
+    class Adapter:
+        def chat(self, payload):
+            seen.append(json.loads(payload["messages"][1]["content"]))
+            return {"done_reason": "stop", "message": {"content": json.dumps(repaired_proposal())}}
+
+    article = {
+        "articleId": 123, "bodySha256": "a" * 64, "rawSha256": "b" * 64,
+        "packet": {"title": "Output prices", "source": "bok_all",
+                   "publishedAt": "2026-01-01T09:00:00+09:00",
+                   "horizons": [1, 5], "window": p2.WINDOW,
+                   "facts": FACTS, "instruments": OPTIONS},
+    }
+    plan = {"recordSha256": "c" * 64, "modelDigest": "approved", "model": "gemma4:e2b"}
+    _, market, calls = p2.repaired_records(Adapter(), plan, article, tmp_path)
+    assert calls == 2
+    assert [len(packet["instruments"]) for packet in seen] == [1, 1]
+    assert [f["direction"] for f in market["forecasts"]] == ["UP", "UP"]
+    _, resumed, calls = p2.repaired_records(Adapter(), plan, article, tmp_path)
+    assert calls == 0
+    assert resumed == market
