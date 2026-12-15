@@ -1,54 +1,35 @@
 {
-  "id": "P2-prediction-error-correction",
-  "title": "Prediction Error Correction — neutral/uncertain semantics and source-grounded market reasoning",
-  "mission": "Improve actual subsequent market-direction prediction by correcting evidenced semantic and reasoning failures. Separate intrinsic economic assessment from market forecast; evaluate unchanged paired targets and horizons against real observed market prices. No apparent improvement from hiding abstentions or modifying ground truth.",
+  "id": "NEWS-understanding",
+  "title": "News understanding only",
+  "mission": "Verify that the system understands original news before resuming economic-impact or market-direction work. This is a temporary active work scope, not an amendment to the project charter or a claim about forecast accuracy.",
   "decision": {
-    "previous": "P1-economic-impact",
-    "userApproval": "2026-12-15 KST, TrisMarketEventIntelligence project conversation: after the explicit proposal to transition to P2 — Prediction Error Correction (neutral versus uncertain, period/sign validation, market reasoning, failure-based comparison), user replied '그러자' (agreed). Authorized this separate governance-only transition; not production activation, training promotion, changed thresholds, or new target universe.",
-    "evidence": "PR339 merged 2f342bcf8a0a81054cad5b801dff428116afaed8; actual operator audit 55a1f3b4f22c38662e454781cec87b021a29d7825a3ae87a5611598125c91d81, forecasts f1ad1d8f726aa81114e2de0cd746b0ca09a9c57d19f3353089fbcf8a4229103a, plan bcffd66cc1c099b948d2fef398950ede25152fd640e6fbc45acbb43f74a00960, prices b5f525ff2a2983cfb96fcc6b97906b82ef82fd202cec8af7cdfa511802069e51. 4 articles, 3 model calls, 6 target forecasts, 12 observed H1/H5 rows, 10 decided/2 abstained, 2/10 absolute and 2/10 relative correct, 83.33% decision coverage, 2/12 all-observed hit rate. At each horizon 1/5 absolute and relative correct. No UP predictions; actual absolute UP7 DOWN3 NEUTRAL2; NEUTRAL 1/6 absolute and 0/6 relative. Actual PPI F5/F6 sign/period confusion and uncertainty-as-neutral. CI #1858/#1859 passed, 2258 tests. Issue #337 remains open.",
-    "status": "P1 experimental infrastructure preserved; scientific P1 acceptance incomplete. Magnitude calibration, independently reviewed economic reference labels, first availability/PIT and matched baseline improvement deferred, not declared complete. P2 authorized; prediction corrections not yet implemented or validated."
+    "previous": "P2-prediction-error-correction",
+    "userApproval": "The repository owner explicitly authorized the news-understanding-only scope transition and the merge of this separate configuration-only change after successful required CI.",
+    "evidence": "The source-admission and factual interpretation changes are tracked in PR #342. Existing prediction, price and learning evidence remains unchanged.",
+    "status": "News understanding is the only active task. Economic-impact and market-direction work is paused and is not accepted or completed by this transition."
   },
   "orderedProblems": [
-    "P1 Economic-market mismatch (experimental, unresolved scientific acceptance)",
-    "P2 Prediction Error Correction (neutral/uncertain semantics, period/sign and market reasoning)",
-    "P3 Market/event data support",
-    "P4 Autonomous research",
-    "P5 Sustained independent improvement"
-  ],
-  "p1Sequence": [
-    "P1-1 completed diagnosis",
-    "P1-2: a source integrity and official archive pilot (partial source repair remains); b source-grounded target-specific forecast research; c matched-market comparison; d independent validation",
-    "P1-3 Economic pressure and surprise enhancement",
-    "P1-4 Similar event experience learning",
-    "P1-5 Integrated model comparison",
-    "P1-6 Independent validation"
-  ],
-  "p2Sequence": [
-    "P2-1: Freeze prior failure evidence; reproduce observed semantic defects with actual excerpts and responses; implement general, source-only corrections for neutral versus uncertainty and period/sign consistency, not case-specific labels.",
-    "P2-2: Require distinct economic and market hypotheses, explicit opposing channels and supported direction; preserve abstention for unavailable evidence, not forced direction. Reuse existing source facts, target universe, TrisLocalAI and sealed forecast/evaluation APIs.",
-    "P2-3: Compare fixed original baseline method and candidate on the same new chronologically selected development event-family/target/horizon cohort, precommitted without outcomes. Store both arms before loading prices. Exclude exposed events and duplicates; report source and price exclusions. If no eligible cohort, report blocker rather than reuse old cases as independent evidence.",
-    "P2-4: Evaluate actual H1/H5 absolute and relative returns, correct counts, all-eligible and decided-only denominators, coverage, confusion and per-class results; report uncertainty and no improvement honestly. Keep independent holdout sealed; later independent validation/learning promotion requires separate scope approval."
+    "Understand the news first",
+    "Economic-impact work paused",
+    "Market-direction work paused"
   ],
   "acceptance": [
-    "Reproduce actual failure patterns from PR339 without using future price outcomes to choose a direction. Regression tests must distinguish an evidence-supported neutral forecast from insufficient/conflicting evidence, preserve monthly versus annual sign/measurement basis, and prevent unsupported factual or instrument claims.",
-    "Use the existing source-only inputs and authorized local model; retain independent economic draft and market direction artifacts. No assumed expectations data or causal claims. Do not force UP/DOWN or erase legitimate NEUTRAL predictions; retain model abstention/validation failures and report reasons.",
-    "Seal both fixed baseline and candidate predictions for the same precommitted event-family, instrument, horizon, benchmark, price convention and windows before accessing evaluation outcomes. Maintain distinct, untouched evaluation evidence; exposed four articles are regression/development evidence only.",
-    "Compare new chronological development cases with actual price rows, identical denominators, H1/H5 absolute and relative accuracy, correct counts, decision coverage, unavailable rows, class-level confusion, balanced accuracy/macro F1 where defined, and paired outcomes. Claim development improvement only if correct counts increase on the same eligible observations without lower decision coverage; also report contrary horizons, uncertainty and any coverage gain. Do not claim learning from replacing neutral with abstention. No independent improvement claim from development data.",
-    "Preserve original prediction, price, and experience artifacts, source hashes, model/receipt provenance, scope gates and holdout. Reuse current validator and target universe, with unchanged thresholds and windows. Run exact preflight and PR CI; record actual inference, observed price comparisons, limitations and unresolved P1 magnitude/reference work."
+    "Reject recommendation-only shells before model analysis without rejecting real, short factual alerts or articles next to recommendations. Preserve raw captures and use only verified source content.",
+    "Distinguish reported actions, states and observations from proposed, attributed and conditional claims. Keep figures tied to their actor, unit, time period and evidence.",
+    "Distinguish Form 4 sales, purchases, grants, tax withholding, actual transaction rows and holdings using supported source fields. Do not guess absent or conflicting fields.",
+    "Preserve prior Test A evidence as regression only. For new comparison cases, freeze source hashes and factual labels before inference, use matching inputs across arms, report unsupported or wrong factual assertions and exclusions, and do not claim independence without evidence."
   ],
   "nonGoals": [
-    "No live collection/refetch, production DB/parser change, arbitrary external context, new price source or target universe, threshold tuning, hindsight relabeling, retroactive scoring window change, automatic training, model promotion, trading, or 24/7 activation.",
-    "No P3/P4/P5 implementation, independent holdout access, automatic experience updates or promotion. No claim of independently verified economic labels or calibrated magnitude. P1 unfinished scientific acceptance remains explicitly deferred; no declaration of P1 success.",
-    "No optimization on the four exposed cases or hand-coded article IDs/dates/expected price labels. No lower-coverage accuracy-only success; no arbitrary reversal of failed forecasts. Preserve no-prediction and missing-price denominators.",
-    "No replacement of existing market outcome, source acquisition or TrisLocalAI infrastructure. No broad unrelated refactor, no scope gate bypass."
+    "No economic-impact, future market-direction, price joins, training, model promotion, trading, broad collection redesign, or other project work.",
+    "No deployment or automatic merge of the implementation PR, changes to the verification workflow or scope checker, or edits to protected records or production databases."
   ],
   "allowedPaths": [
-    "src/tris_market_event_intelligence/economic_impact_cli.py",
-    "src/tris_market_event_intelligence/economic_impact.py",
-    "src/tris_market_event_intelligence/prediction_error_correction_cli.py",
-    "tests/test_economic_impact.py",
-    "tests/test_prediction_error_correction.py",
-    "docs/economic-impact.md",
-    "docs/prediction-error-correction.md"
+    "src/tris_market_event_intelligence/gemma_original_article_batch_cli.py",
+    "src/tris_market_event_intelligence/news_content_quality.py",
+    "src/tris_market_event_intelligence/news_understanding_evidence.py",
+    "src/tris_market_event_intelligence/source_article_content.py",
+    "tests/test_automatic_news_pipeline.py",
+    "tests/test_news_content_quality.py",
+    "tests/test_news_understanding_evidence.py"
   ]
 }
