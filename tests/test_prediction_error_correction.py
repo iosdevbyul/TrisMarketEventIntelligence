@@ -531,3 +531,131 @@ def test_repair_single_target_checkpoint_avoids_missing_second_instrument(tmp_pa
     _, resumed, calls = p2.repaired_records(Adapter(), plan, article, tmp_path)
     assert calls == 0
     assert resumed == market
+
+
+
+def grounded_proposal():
+    row = repaired_proposal()
+    row.pop("market_basis")
+    row.pop("market_confidence")
+    row["market_assessment"] = "UP_LOW"
+    return row
+
+
+def test_grounded_assessment_cannot_repeat_confidence_without_lean_failure():
+    schema = p2.grounded_schema(FACTS)
+    assert "market_basis" not in schema["properties"]
+    assert "market_confidence" not in schema["properties"]
+    row = grounded_proposal()
+    _, market = p2.bind_grounded_proposal(row, OPTIONS[0], FACTS)
+    assert market["direction"] == "UP"
+    assert market["confidence_unverified"] == "LOW"
+    row["market_assessment"] = "UNRESOLVED"
+    _, market = p2.bind_grounded_proposal(row, OPTIONS[0], FACTS)
+    assert market["direction"] == "UNCERTAIN"
+    assert market["status"] == "ABSTAINED"
+
+
+@pytest.mark.parametrize(("metric", "actual_response"), [
+    ("RESIDENT_FX_DEPOSITS",
+     "An increase in resident foreign currency deposits suggests a positive inflow of foreign currency into the domestic economy, which could support the value of the instrument."),
+    ("FOREIGN_SECURITIES_HOLDINGS",
+     "Increased foreign securities holdings suggest foreign investors are actively investing in the market, which can provide a positive inflow of capital."),
+    ("FX_RESERVES",
+     "An increase in foreign exchange reserves suggests a strengthening of the currency, which could positively impact the value of Korean KOSPI stocks."),
+    ("MONETARY_STABILIZATION_BOND_ISSUANCE",
+     "The planned issuance of a large-scale monetary stabilization bond suggests an injection of liquidity into the market, which could support asset prices. This is a direct effect of the planned issuance."),
+    ("RESIDENT_OVERSEAS_CARD_SPENDING",
+     "The growth in resident overseas spending is a stronger signal than the decline in non-resident domestic spending, suggesting a positive flow of funds related to domestic economic activity."),
+    ("BILATERAL_SWAP_LIMIT",
+     "The fact that the bilateral swap limit was not drawn upon indicates that the current financial arrangement is stable, limiting downside risk from immediate liquidity stress."),
+])
+def test_actual_v3_misinterpreted_observation_rejected(metric, actual_response):
+    # Exact prose from the operator's sealed v3 responses. No actual return
+    # labels in this regression; the old binder accepted these claims.
+    facts = [{**FACTS[0], "metric": metric}, FACTS[1]]
+    row = grounded_proposal()
+    row["upside"]["transmission"] = actual_response
+    with pytest.raises(ValueError, match="UNSUPPORTED_OBSERVATION_" + metric):
+        p2.bind_grounded_proposal(row, OPTIONS[0], facts)
+    assert p2.grounding_notes(facts)[0]["fact_id"] == FACTS[0]["evidence_id"]
+
+
+@pytest.mark.parametrize("actual_response", [
+    "A decline in consumer sentiment suggests potential future spending moderation, which could temper corporate earnings expectations, leading to a positive impact on the market index.",
+    "A decline in consumer sentiment suggests potential future spending reductions, which could negatively impact the valuation of Korean KOSDAQ stocks.",
+])
+def test_actual_v3_adverse_earnings_path_cannot_be_upside(actual_response):
+    row = grounded_proposal()
+    row["upside"]["transmission"] = actual_response
+    with pytest.raises(ValueError, match="UPSIDE_CONTAINS_ADVERSE_VALUATION_PATH"):
+        p2.bind_grounded_proposal(row, OPTIONS[0], FACTS)
+
+
+def test_grounded_conditional_channel_not_a_fixed_indicator_sign():
+    facts = [{**FACTS[0], "metric": "FX_RESERVES"}, FACTS[1]]
+    row = grounded_proposal()
+    row["upside"]["transmission"] = (
+        "If reserve adequacy eases funding stress, risk premiums may decline."
+    )
+    row["market_reason"] = "Reduced funding risk could support valuations."
+    assert p2.bind_grounded_proposal(row, OPTIONS[0], facts)[1]["direction"] == "UP"
+    row["market_assessment"] = "DOWN_LOW"
+    row["market_reason"] = "Persistent price pressure could dominate the potential buffer effect."
+    assert p2.bind_grounded_proposal(row, OPTIONS[0], facts)[1]["direction"] == "DOWN"
+    row["market_assessment"] = "NEUTRAL_LOW"
+    row["market_reason"] = "The opposing valuation effects could offset each other."
+    assert p2.bind_grounded_proposal(row, OPTIONS[0], facts)[1]["direction"] == "NEUTRAL"
+    row["market_reason"] = "The net effect is unclear."
+    assert p2.bind_grounded_proposal(row, OPTIONS[0], facts)[1]["status"] == "VALIDATION_FAILED"
+
+
+def test_grounded_retry_is_bounded_and_retains_actual_rejected_response(tmp_path, monkeypatch):
+    seen = []
+
+    @contextmanager
+    def capture(*_):
+        yield [{"model_digest": "approved"}]
+
+    monkeypatch.setattr(p2, "capture_inference", capture)
+    monkeypatch.setattr(p2, "approved_digest", lambda _: "approved")
+
+    invalid = grounded_proposal()
+    invalid["upside"]["transmission"] = (
+        "An increase in foreign exchange reserves suggests a strengthening of the currency."
+    )
+    corrected = grounded_proposal()
+    corrected["market_assessment"] = "UNRESOLVED"
+    corrected["market_reason"] = "Neither conditional mechanism can be ranked."
+
+    class Adapter:
+        def chat(self, payload):
+            packet = json.loads(payload["messages"][1]["content"])
+            seen.append(packet)
+            answer = corrected if "validationFeedback" in packet else invalid
+            return {"done_reason": "stop", "message": {"content": json.dumps(answer)}}
+
+    article = {
+        "articleId": 123, "bodySha256": "a" * 64, "rawSha256": "b" * 64,
+        "packet": {"title": "Reserves", "source": "bok_all",
+                   "publishedAt": "2026-01-01T09:00:00+09:00",
+                   "horizons": [1, 5], "window": p2.WINDOW,
+                   "facts": [{**FACTS[0], "metric": "FX_RESERVES", "futureReturn": 1.0}, FACTS[1]],
+                   "instruments": OPTIONS[:1], "actualDirection": "DOWN"},
+    }
+    plan = {"recordSha256": "c" * 64, "modelDigest": "approved", "model": "gemma4:e2b"}
+    _, market, calls = p2.repaired_records(
+        Adapter(), plan, article, tmp_path, method=p2.REPAIR_VERSION,
+    )
+    assert calls == 2
+    assert market["forecasts"][0]["status"] == "ABSTAINED"
+    assert seen[1]["validationFeedback"]["marketError"] == "UNSUPPORTED_OBSERVATION_FX_RESERVES"
+    assert all("actualDirection" not in p and "futureReturn" not in p["facts"][0] for p in seen)
+    checkpoint = p2.engine.read(tmp_path / "repair-targets" / "123-M5.json")
+    assert json.loads(checkpoint["attempts"][0]["rawResponse"]) == invalid
+    assert checkpoint["inferenceAttempts"] == 2
+    _, resumed, calls = p2.repaired_records(
+        Adapter(), plan, article, tmp_path, method=p2.REPAIR_VERSION,
+    )
+    assert calls == 0
+    assert resumed == market

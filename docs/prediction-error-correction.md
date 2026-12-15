@@ -173,3 +173,32 @@ reads, verifies the previous comparison reproduces and reports the same
 count/coverage gate. Exposed regression results cannot establish new
 development or independent improvement; fresh eligible chronological
 development comparison is still required. No automatic promotion.
+
+## Correction of actual v3 economic-meaning failures (same P2)
+
+Regression 39d1421823064ab4a30e16cbc8a8ab934160e6d9e7b5abb0d3ebf2e5cdfdec9f
+on the same 40 observed rows improved absolute hits 3 to 9 and relative hits
+8 to 13 versus baseline, but coverage fell 90% to 70%, balanced accuracy
+fell in both channels, and the gate failed. Twenty retained raw responses
+show 14 proposed, three genuine abstentions, three CONFIDENCE_WITHOUT_LEAN
+validation failures. Actual false inferences include monetary stabilization
+bond issuance as injection, residents' foreign securities holdings as foreign
+investment into Korea, residents' FX deposit balance as cross-border inflow,
+reserves as appreciation, outbound spending as domestic inflow, and adverse
+earnings effects labeled upside. These errors are source/meaning defects,
+not proven by whether the later price went up or down.
+
+V4 adds static measurement definitions for existing extracted facts, narrow
+explicit contradiction checks based on those actual responses, and one
+combined AI-selected market assessment (direction and subjective confidence)
+to remove the invalid confidence/basis combination. The model still selects
+the hypothesis and may abstain; no deterministic indicator-to-stock sign,
+no new market or expectation data, no direction forced for a weak disclosure.
+One bounded retry only on invalid output supplies validation feedback and
+preserves both raw responses and receipts; genuine abstentions are not retried.
+The narrow language checks do not establish general semantic validity.
+No target-specific exposure is supplied, and no artificial divergence between
+indices is forced. Existing V2/V3 evidence and scoring remain readable;
+new paired plans use V4. Reuse the same regression-forecast and
+regression-evaluate commands in a NEW output directory. No baseline rerun
+or new prices. Actual regression and unseen development performance pending.
