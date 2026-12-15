@@ -340,10 +340,10 @@ def test_pair_evaluation_cannot_read_prices_before_both_arms(tmp_path, monkeypat
         [("CONSUMER_SENTIMENT", "MONTHLY", "2.3", "DECREASE", "INDEX_POINT", "103.1")],
     ),
     (
-        "□ 11월 중 전산업 기업심리지수(CBSI*)는 103.5로 전월에 비해 0.7p\n"
+        ("□ 11월 중 전산업 기업심리지수(CBSI*)는 103.5로 전월에 비해 0.7p\n"
         "하락하였으나, 다음달 전망 CBSI는 102.0으로 전월에 비해 0.2p 상승\n"
         "□ 기업경기실사지수(BSI)와 소비자동향지수(CSI)를 합성한 11월 경제심리\n"
-        "지수(ESI)는 99.9로 전월에 비해 0.9p 하락",
+        "지수(ESI)는 99.9로 전월에 비해 0.9p 하락"),
         [
             ("BUSINESS_SENTIMENT", "MONTHLY", "0.7", "DECREASE", "INDEX_POINT", "103.5"),
             ("BUSINESS_SENTIMENT_OUTLOOK", "MONTHLY", "0.2", "INCREASE", "INDEX_POINT", "102.0"),
@@ -351,16 +351,16 @@ def test_pair_evaluation_cannot_read_prices_before_both_arms(tmp_path, monkeypat
         ],
     ),
     (
-        "□ 금융통화위원회는 다음 통화정책방향 결정시까지 한국은행 기준금리를 현\n"
+        ("□ 금융통화위원회는 다음 통화정책방향 결정시까지 한국은행 기준금리를 현\n"
         "재의 3.00%수준에서 3.25%로상향 조정하여 통화정책을 운용하기로 하였\n"
-        "다.",
+        "다."),
         [("POLICY_RATE", "EVENT", "0.25", "INCREASE", "PERCENTAGE_POINT", "3.25")],
     ),
     (
-        "거주자의 카드(신용 + 체크 ) 해외 사용금액은\n"
+        ("거주자의 카드(신용 + 체크 ) 해외 사용금액은\n"
         "66.3억달러로 전분기(2026년 2/4분기, 58.5억달러)에 비해 13.3% 증가*\n"
         "비거주자 의 카드 국내 사용금액 은 47.1억달러 로 전분기"
-        "(2026년 2/4분기, 48.6억달러)에 비해 3.1% 감소",
+        "(2026년 2/4분기, 48.6억달러)에 비해 3.1% 감소"),
         [
             ("RESIDENT_OVERSEAS_CARD_SPENDING", "QUARTERLY", "13.3", "INCREASE", "PERCENT", "66.3"),
             ("NONRESIDENT_DOMESTIC_CARD_SPENDING", "QUARTERLY", "3.1", "DECREASE", "PERCENT", "47.1"),
@@ -375,11 +375,11 @@ def test_pair_evaluation_cannot_read_prices_before_both_arms(tmp_path, monkeypat
         [("FOREIGN_SECURITIES_HOLDINGS", "QUARTERLY", "212.2", "INCREASE", "USD_100M", "5706.4")],
     ),
     (
-        "소비자물가 상승률은 근원 품목 상승률이 확대되었으나 석유류 ·\n"
+        ("소비자물가 상승률은 근원 품목 상승률이 확대되었으나 석유류 ·\n"
         "농축수산물 등 비근원 품목 상승률이 다소 둔화되면서 전월2.8%보다\n"
         "소폭 낮아진 2.7%를 나타내었음\n"
         "§근원물가의 경우 내구재와 개인서비스를 중심으로 전월2.8%보다 확대된\n"
-        "2.9% 상승",
+        "2.9% 상승"),
         [
             ("CONSUMER_INFLATION_RATE", "MONTHLY", "0.1", "DECREASE", "PERCENTAGE_POINT", "2.7"),
             ("CORE_INFLATION_RATE", "MONTHLY", "0.1", "INCREASE", "PERCENTAGE_POINT", "2.9"),
@@ -410,10 +410,10 @@ def test_actual_failed_bok_observations_recovered(source, expected):
 @pytest.mark.parametrize("source", [
     "□ 총 51편의 응모작 중 총 10편의 수상작을 선정하고 상장과 상금을 수여하였음",
     "부의장(Vice-Chair)직을 맡게 되어 2027년 1월 1일부터 임기(2년)를 시작할 예정",
-    "금융통화위원회는 다음 통화정책방향 결정시까지 한국은행 기준금리를 "
-    "현재의 3.25%수준에서 3.00%로상향 조정하여 통화정책을 운용하기로 하였다.",
-    "외화증권투자 잔액(시가 기준)은 5,706.4억달러로 "
-    "3/4분기중 212.2억달러 증가(-3.9%)",
+    ("금융통화위원회는 다음 통화정책방향 결정시까지 한국은행 기준금리를 "
+    "현재의 3.25%수준에서 3.00%로상향 조정하여 통화정책을 운용하기로 하였다."),
+    ("외화증권투자 잔액(시가 기준)은 5,706.4억달러로 "
+    "3/4분기중 212.2억달러 증가(-3.9%)"),
 ])
 def test_no_invented_observations_from_notices_or_inconsistent_source(source):
     assert p2.official_bok_facts(source, "bok_all", "https://www.bok.or.kr/example") == []
