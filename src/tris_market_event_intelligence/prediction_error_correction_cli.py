@@ -346,7 +346,7 @@ def read_metadata(path: Path) -> tuple[dict, str]:
     data = path.read_bytes()
     value = json.loads(data)
     if not isinstance(value, dict):
-        raise ValueError("Metadata object required")
+        raise TypeError("Metadata object required")
     return value, hashlib.sha256(data).hexdigest()
 
 
