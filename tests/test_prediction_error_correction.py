@@ -329,3 +329,114 @@ def test_pair_evaluation_cannot_read_prices_before_both_arms(tmp_path, monkeypat
     monkeypatch.setattr(p2, "checked_plan", lambda _: plan)
     with pytest.raises(ValueError, match="Missing or symlink"):
         p2.evaluate_pair(tmp_path, tmp_path / "prices.csv")
+
+
+
+# Exact observed announcement excerpts from the failed 26-item preparation
+# (operator log 2026-12-15). Whitespace reflects PDF extraction, not new data.
+@pytest.mark.parametrize(("source", "expected"), [
+    (
+        "□ 11월 중 소비자심리지수(CCSI*)는 103.1로 전월 대비 2.3p 하락",
+        [("CONSUMER_SENTIMENT", "MONTHLY", "2.3", "DECREASE", "INDEX_POINT", "103.1")],
+    ),
+    (
+        "□ 11월 중 전산업 기업심리지수(CBSI*)는 103.5로 전월에 비해 0.7p\n"
+        "하락하였으나, 다음달 전망 CBSI는 102.0으로 전월에 비해 0.2p 상승\n"
+        "□ 기업경기실사지수(BSI)와 소비자동향지수(CSI)를 합성한 11월 경제심리\n"
+        "지수(ESI)는 99.9로 전월에 비해 0.9p 하락",
+        [
+            ("BUSINESS_SENTIMENT", "MONTHLY", "0.7", "DECREASE", "INDEX_POINT", "103.5"),
+            ("BUSINESS_SENTIMENT_OUTLOOK", "MONTHLY", "0.2", "INCREASE", "INDEX_POINT", "102.0"),
+            ("ECONOMIC_SENTIMENT", "MONTHLY", "0.9", "DECREASE", "INDEX_POINT", "99.9"),
+        ],
+    ),
+    (
+        "□ 금융통화위원회는 다음 통화정책방향 결정시까지 한국은행 기준금리를 현\n"
+        "재의 3.00%수준에서 3.25%로상향 조정하여 통화정책을 운용하기로 하였\n"
+        "다.",
+        [("POLICY_RATE", "EVENT", "0.25", "INCREASE", "PERCENTAGE_POINT", "3.25")],
+    ),
+    (
+        "거주자의 카드(신용 + 체크 ) 해외 사용금액은\n"
+        "66.3억달러로 전분기(2026년 2/4분기, 58.5억달러)에 비해 13.3% 증가*\n"
+        "비거주자 의 카드 국내 사용금액 은 47.1억달러 로 전분기"
+        "(2026년 2/4분기, 48.6억달러)에 비해 3.1% 감소",
+        [
+            ("RESIDENT_OVERSEAS_CARD_SPENDING", "QUARTERLY", "13.3", "INCREASE", "PERCENT", "66.3"),
+            ("NONRESIDENT_DOMESTIC_CARD_SPENDING", "QUARTERLY", "3.1", "DECREASE", "PERCENT", "47.1"),
+        ],
+    ),
+    (
+        "거주자외화예금은 1,570.3억달러로 전월말 대비 23.2억달러 증가",
+        [("RESIDENT_FX_DEPOSITS", "MONTHLY", "23.2", "INCREASE", "USD_100M", "1570.3")],
+    ),
+    (
+        "외화증권투자 잔액\n(시가 기준)은 5,706.4억달러로 3/4분기중 212.2억달러 증가(+3.9%)",
+        [("FOREIGN_SECURITIES_HOLDINGS", "QUARTERLY", "212.2", "INCREASE", "USD_100M", "5706.4")],
+    ),
+    (
+        "소비자물가 상승률은 근원 품목 상승률이 확대되었으나 석유류 ·\n"
+        "농축수산물 등 비근원 품목 상승률이 다소 둔화되면서 전월2.8%보다\n"
+        "소폭 낮아진 2.7%를 나타내었음\n"
+        "§근원물가의 경우 내구재와 개인서비스를 중심으로 전월2.8%보다 확대된\n"
+        "2.9% 상승",
+        [
+            ("CONSUMER_INFLATION_RATE", "MONTHLY", "0.1", "DECREASE", "PERCENTAGE_POINT", "2.7"),
+            ("CORE_INFLATION_RATE", "MONTHLY", "0.1", "INCREASE", "PERCENTAGE_POINT", "2.9"),
+        ],
+    ),
+    (
+        "외환보유액은 4,492.6억달러로 전월\n말 대비 61.0억달러 증가",
+        [("FX_RESERVES", "MONTHLY", "61.0", "INCREASE", "USD_100M", "4492.6")],
+    ),
+    (
+        "한국은행은 2026년 12월중 5.7조원* 규모의 통화안정증권을 발행할 계획",
+        [("MONETARY_STABILIZATION_BOND_ISSUANCE", "EVENT", None, "UNKNOWN", "KRW_TRILLION", "5.7")],
+    ),
+    (
+        "통화스왑 연장 계약을 체결하였음\nㅇ 계약금액은 기존과 동일한 100억달러",
+        [("BILATERAL_SWAP_LIMIT", "EVENT", "0", "UNCHANGED", "USD_100M", "100")],
+    ),
+])
+def test_actual_failed_bok_observations_recovered(source, expected):
+    facts = p2.official_bok_facts(source, "bok_all", "https://www.bok.or.kr/example")
+    keys = ("metric", "period", "value", "change", "unit", "level")
+    assert [tuple(f[k] for k in keys) for f in facts] == expected
+    assert all(source[f["source_start"]:f["source_end"]] == f["quote"] for f in facts)
+    assert all(p2.project_fact(f)["observation_kind"] for f in facts)
+    assert p2.official_bok_facts(source, "bok_all", "https://bok.or.kr.example.com") == []
+
+
+@pytest.mark.parametrize("source", [
+    "□ 총 51편의 응모작 중 총 10편의 수상작을 선정하고 상장과 상금을 수여하였음",
+    "부의장(Vice-Chair)직을 맡게 되어 2027년 1월 1일부터 임기(2년)를 시작할 예정",
+    "금융통화위원회는 다음 통화정책방향 결정시까지 한국은행 기준금리를 "
+    "현재의 3.25%수준에서 3.00%로상향 조정하여 통화정책을 운용하기로 하였다.",
+    "외화증권투자 잔액(시가 기준)은 5,706.4억달러로 "
+    "3/4분기중 212.2억달러 증가(-3.9%)",
+])
+def test_no_invented_observations_from_notices_or_inconsistent_source(source):
+    assert p2.official_bok_facts(source, "bok_all", "https://www.bok.or.kr/example") == []
+
+
+def test_recovered_fact_keeps_rate_and_level_semantics_in_both_arms():
+    source = (
+        "소비자물가 상승률은 전월2.8%보다 소폭 낮아진 2.7%를 나타내었음"
+    )
+    facts = p2.official_bok_facts(source, "bok_all", "https://www.bok.or.kr/example")
+    fact = facts[0]
+    assert fact["observation_kind"] == "CHANGE_IN_REPORTED_INFLATION_RATE"
+    assert fact["previous_level"] == "2.8"
+    assert fact["level"] == "2.7"
+    assert fact["unit"] == "PERCENTAGE_POINT"
+    packet = {
+        "title": "물가상황점검", "source": "bok_all",
+        "publishedAt": "2026-12-02T00:00:00+00:00",
+        "facts": [p2.project_fact(fact)], "instruments": OPTIONS,
+        "horizons": [1, 5], "window": p2.WINDOW,
+    }
+    assert p2.source_packet(packet)["facts"] == packet["facts"]
+    channel = p2.Channel.model_validate(
+        claim(fact, "Slower inflation may ease expected tightening.")
+    )
+    assert p2.bind_channel(channel, {fact["evidence_id"]: fact}, OPTIONS[0])["fact"] == packet["facts"][0]

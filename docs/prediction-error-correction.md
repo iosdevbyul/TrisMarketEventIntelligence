@@ -115,3 +115,34 @@ lower coverage. This conservative gate is a design decision, not a
 statistical qualification; overlapping windows are dependent. No
 independent improvement, calibrated magnitude, training or promotion
 claim. Actual new data and local inference remain pending.
+
+## Actual v1 preparation failure and shared-input repair (2026-12-15)
+
+The operator's sealed v1 preparation selected zero of 26 development
+announcements. Actual diagnostic: 20 had zero extracted facts despite
+existing instruments; six were REVIEW_REQUIRED PDFs with sparse pages.
+The supplied original excerpts include CCSI, CBSI/current versus outlook,
+ESI, Korean policy decision, quarterly card spending, FX deposits,
+market-valued securities holdings, reported inflation rate changes,
+FX reserves, a planned bond issuance and unchanged swap renewal limit.
+The bounded P2-only fallback recovers explicit original spans and
+typed levels/changes/units when the existing extractor returns no facts.
+It uses the same recovered packet for both arms and retains literal
+offsets separately. Quarterly comparison is now allowed; no change to
+H1/H5, price labels, original inference method or target universe.
+Duplicate raw captures are excluded in addition to existing identities.
+Incomplete PDFs remain excluded. This does not cover every official
+release (Fed discount minutes, regulatory rules, FedNow, non-economic
+notices and IT survey remain outside this targeted recovery), nor does
+it solve general AI-based extraction. Do not equate slower positive
+inflation with falling prices, an outlook with a realized index,
+valuation changes with pure capital flows, a planned issue with an
+executed issue, or an unchanged swap limit with actual liquidity drawn.
+
+v1 is immutable; use the same precommitted partition/exposure/mappings
+with a NEW p2-paired-development-v2 directory. These 26 source-only
+development records were inspected for admission repair, not independent
+validation. No outcomes accessed or model calls in the failed v1.
+Actual recovered counts, inference receipts and subsequent price rows
+remain pending. Regression fixtures are drawn from actual excerpts;
+no article-ID-specific extraction or direction rule.
