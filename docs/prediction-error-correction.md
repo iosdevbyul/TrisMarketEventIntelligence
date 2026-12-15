@@ -44,15 +44,74 @@ and transmission mechanisms require review. Actual semantic regression
 fixtures use the observed P1 rationales and source comparison labels.
 Tests use mock inference only, not actual Gemma or new market outcomes.
 
-## Remaining P2-3/4 work
+## P2-3/4 paired development runner
 
-Construct a source-only chronological development cohort excluding already
-exposed event families, using the existing source admission and existing
-instrument universe. Precommit common targets and windows; freeze both
-baseline and candidate outputs before prices. Reuse existing evaluation
-and explicit abstention metrics; include no-prediction and missing-price
-rows in coverage, compare correct counts and coverage together. Keep the
-independent holdout untouched. Do not run the old four articles as a new
-performance experiment. Current commit provides the candidate inference
-function and regression tests, not a completed cohort runner or a local
-execution command. Actual inference and performance remain unverified.
+The three explicit commands are prepare, forecast and evaluate. Prepare
+uses the existing source-only news_holdout_plan_v1 metadata, specifically
+its VALIDATION partition (development use only, never TEST), plus an
+operator-reviewed metadata-only index of prior research exposure. This
+precondition is intentional: the tool cannot authenticate that arbitrary
+local historical experiments are unexposed. No raw protected article or
+outcome is read. Only article IDs, story groups, body hashes and canonical
+URLs are read across the DB for exclusion; candidate bodies are read by
+admitted ID only. Expand protected/exposed duplicate identities
+transitively; reject the actual four prior P1 IDs. Exact feed/body/raw
+hashes, original text metadata and chronology must match. Select one
+article per stored event-family candidate, chronologically by detection.
+Unverified cross-publication links and retrospective clocks remain
+limitations. Existing supported source facts and target universe only;
+directly mapped issuer first, then existing universe order, capped at
+three fixed targets. No price-dependent selection.
+
+Required exposure-index schema (illustrative only, NOT an approved
+inventory; do not use empty placeholders as a substitute for review):
+
+```json
+{
+  "schemaVersion": "p2-exposure-index-v1",
+  "reviewedHistoricalExposureInventory": false,
+  "reviewReference": "reference to actual prior research inventory review",
+  "articleIds": [],
+  "storyGroupIds": [],
+  "bodySha256s": [],
+  "canonicalUrls": []
+}
+```
+
+The index must include all known prior exposed research events and
+protected identities not already excluded by the partition. The
+operator must review the actual metadata and record the review;
+the boolean alone cannot certify independent exposure completeness.
+The existing holdout plan has no outcome labels. No new partition
+is created or protected data opened by this command. If prerequisites
+are absent or the eligible development cohort is empty, report the
+blocker rather than substitute exposed events.
+
+```sh
+python -m tris_market_event_intelligence.prediction_error_correction_cli prepare \
+  --db "$DATA/news.sqlite3" --partition-plan "$PARTITION_PLAN" \
+  --exposure-index "$EXPOSURE_INDEX" \
+  --mappings "$DATA/semantic-market-resolution-v2/reviewed-alias-mappings.csv" \
+  --output-dir "$DATA/p2-paired-development-v1" --limit 12 --model gemma4:e2b
+python -m tris_market_event_intelligence.prediction_error_correction_cli forecast \
+  --output-dir "$DATA/p2-paired-development-v1"
+python -m tris_market_event_intelligence.prediction_error_correction_cli evaluate \
+  --output-dir "$DATA/p2-paired-development-v1" \
+  --prices "$DATA/semantic-market-resolution-v2/expanded-adjusted-daily.csv"
+```
+
+Both arms use identical precommitted source facts, targets and H1/H5
+windows. Original P1 inference is unchanged. Separate raw market and
+economic artifacts are sealed, with per-article checkpoints. Missing
+baseline targets are UNCERTAIN only in a separate scoring view, not
+in-place changes. Validate both arm manifests and every record before
+reading prices; reuse score_pilot once and compare the other presealed
+direction on identical observed windows. The report retains missing
+prices, abstentions, confusion, per-horizon paired wins/losses, supported
+class balanced accuracy and observed/predicted class macro F1. No claim
+of development improvement unless both overall absolute and relative
+correct counts increase, with no per-horizon channel degradation or
+lower coverage. This conservative gate is a design decision, not a
+statistical qualification; overlapping windows are dependent. No
+independent improvement, calibrated magnitude, training or promotion
+claim. Actual new data and local inference remain pending.

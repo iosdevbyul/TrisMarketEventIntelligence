@@ -5,12 +5,21 @@ either arm. This module consumes only the source packet, not price observations.
 """
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 import re
+import sqlite3
+from collections import Counter
+from contextlib import closing
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from tris_market_event_intelligence import autonomous_continuous_learning_cli as engine
+from tris_market_event_intelligence import economic_impact_cli as original
 from tris_market_event_intelligence.local_ai_adapter import (
     LocalAIAdapter,
     approved_digest,
@@ -320,3 +329,533 @@ def infer_corrected_instrument_pilot(adapter: LocalAIAdapter, model: str,
     economic["status"] = "DRAFT_REVIEW_REQUIRED"
     market["status"] = "SEALED"
     return economic, market
+
+
+PAIRED_POLICY = "p2-paired-development-v1"
+WINDOW = "first benchmark session strictly after historical source anchor, then H1/H5"
+TIMING = "HISTORICAL_STORED_PUBLICATION_UNVERIFIED"
+BASELINE = "instrument-pilot-v1"
+# The four actual P1 cases must remain excluded even if the operator's
+# exposure inventory is incomplete. This is exclusion, not a direction rule.
+EXPOSED_P1_IDS = frozenset({5, 63, 100, 60155})
+
+
+def read_metadata(path: Path) -> tuple[dict, str]:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Existing regular metadata file required")
+    data = path.read_bytes()
+    value = json.loads(data)
+    if not isinstance(value, dict):
+        raise ValueError("Metadata object required")
+    return value, hashlib.sha256(data).hexdigest()
+
+
+def instant(value: str) -> datetime:
+    result = datetime.fromisoformat(value)
+    if result.utcoffset() is None:
+        raise ValueError("Timezone-aware chronology required")
+    return result.astimezone(UTC)
+
+
+def metadata_inputs(partition: dict, exposure: dict) -> tuple[dict, set, set, set, set]:
+    """Only the existing split metadata is admitted, never holdout text or labels."""
+    if (partition.get("schemaVersion") != "news_holdout_plan_v1"
+            or partition.get("testSetReservedForFinalIndependentEvaluation") is not True
+            or partition.get("stockPricesUsed") is not False
+            or partition.get("humanGoldValuesExposed") is not False):
+        raise ValueError("Existing source-only reserved split metadata required")
+    if (exposure.get("schemaVersion") != "p2-exposure-index-v1"
+            or exposure.get("reviewedHistoricalExposureInventory") is not True
+            or not isinstance(exposure.get("reviewReference"), str)
+            or not exposure["reviewReference"].strip()):
+        raise ValueError("Reviewed source-only prior exposure metadata required")
+    fields = ("articleIds", "storyGroupIds", "bodySha256s", "canonicalUrls")
+    if any(not isinstance(exposure.get(k), list) for k in fields):
+        raise ValueError("Incomplete prior exposure index")
+    if any(type(v) is not int or v < 1 for k in fields[:2] for v in exposure[k]):
+        raise ValueError("Invalid exposure ID")
+    if any(not isinstance(v, str) or not re.fullmatch(r"[a-f0-9]{64}", v)
+           for v in exposure["bodySha256s"]):
+        raise ValueError("Invalid exposed body hash")
+    from tris_market_event_intelligence.story_index import canonical_url
+
+    excluded_ids = set(exposure["articleIds"]) | EXPOSED_P1_IDS
+    excluded_stories = set(exposure["storyGroupIds"])
+    excluded_bodies = set(exposure["bodySha256s"])
+    excluded_urls = {canonical_url(v) for v in exposure["canonicalUrls"]}
+    allowed = {}
+    seen = set()
+    for item in partition["items"]:
+        article_id = item["articleId"]
+        if type(article_id) is not int or article_id < 1 or article_id in seen:
+            raise ValueError("Duplicate or invalid split identity")
+        seen.add(article_id)
+        if item["split"] == "VALIDATION":
+            # Keep only metadata; do not retrieve TEST articles or judgments.
+            allowed[article_id] = {
+                "textSha256": item["textSha256"],
+                "firstObservedAt": item["firstObservedAt"],
+            }
+        else:
+            excluded_ids.add(article_id)
+    return allowed, excluded_ids, excluded_stories, excluded_bodies, excluded_urls
+
+
+def metadata_groups(db: sqlite3.Connection, excluded_ids: set, excluded_stories: set,
+                    excluded_bodies: set, excluded_urls: set) -> dict:
+    """Expand exclusions using stored identities only, without protected source content."""
+    from tris_market_event_intelligence.story_index import canonical_url
+
+    rows = db.execute(
+        """SELECT a.id, a.url, m.story_id, f.body_sha256
+           FROM articles a LEFT JOIN story_members m ON m.article_id=a.id
+           LEFT JOIN article_full_text f ON f.article_id=a.id"""
+    ).fetchall()
+    index = {}
+    for article_id, url, story, body_hash in rows:
+        try:
+            url = canonical_url(url)
+        except (ValueError, TypeError):
+            url = None
+        if article_id in index:
+            raise ValueError("Duplicate stored article identity")
+        index[article_id] = (story, body_hash, url)
+    # Transitive exclusion: an exposed URL can connect a second story group.
+    # Never read source content or outcomes from excluded rows.
+    changed = True
+    while changed:
+        before = (len(excluded_ids), len(excluded_stories), len(excluded_bodies),
+                  len(excluded_urls))
+        for article_id, (story, body_hash, url) in index.items():
+            if (article_id in excluded_ids or story in excluded_stories
+                    or body_hash in excluded_bodies or url in excluded_urls):
+                excluded_ids.add(article_id)
+                if story is not None:
+                    excluded_stories.add(story)
+                if body_hash:
+                    excluded_bodies.add(body_hash)
+                if url:
+                    excluded_urls.add(url)
+        changed = before != (len(excluded_ids), len(excluded_stories),
+                             len(excluded_bodies), len(excluded_urls))
+    return index
+
+
+def verified_development_article(db: sqlite3.Connection, article_id: int,
+                                 item: dict) -> dict | None:
+    """Read only an explicitly admitted development ID and its original captures."""
+    from tris_market_event_intelligence.news_content_quality import classify
+
+    row = db.execute(
+        """SELECT a.source,a.title,a.summary,a.url,a.published_at,a.detected_at,
+                  c.payload,c.sha256,c.fetched_at,c.source,
+                  f.body,f.body_sha256,f.raw_payload,f.raw_sha256,
+                  f.status,f.sparse_pages,f.observed_at
+           FROM articles a JOIN captures c ON c.id=a.capture_id
+           JOIN article_full_text f ON f.article_id=a.id WHERE a.id=?""",
+        (article_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    (source, title, summary, url, published, detected, feed, feed_sha,
+     fetched, feed_source, body, body_sha, raw, raw_sha, status, sparse, observed) = row
+    if not all(isinstance(v, str) for v in (source, title, url, body)):
+        return None
+    if (status != "COMPLETE" or not isinstance(feed, bytes) or not isinstance(raw, bytes)
+            or feed_source != source or hashlib.sha256(feed).hexdigest() != feed_sha
+            or hashlib.sha256(raw).hexdigest() != raw_sha
+            or hashlib.sha256(body.encode()).hexdigest() != body_sha
+            or hashlib.sha256((title + "\n" + (summary or "")).encode()).hexdigest()
+            != item["textSha256"]
+            or classify(body, url=url, title=title, digest=body_sha, sparse=sparse)
+            != "TEXT_CANDIDATE"):
+        return None
+    try:
+        if (instant(detected) != instant(item["firstObservedAt"])
+                or instant(published) > instant(detected)
+                or instant(fetched) > instant(detected)
+                or instant(observed) < instant(published)):
+            return None
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return {
+        "articleId": article_id, "source": source, "title": title, "url": url,
+        "publishedAt": published, "detectedAt": detected, "bodyCapturedAt": observed,
+        "body": body, "bodySha256": body_sha, "rawSha256": raw_sha,
+        "feedSha256": feed_sha,
+    }
+
+
+def fixed_article(article: dict, family: int, mappings: dict) -> dict | None:
+    """Reuse the existing deterministic source-fact and instrument definitions."""
+    core, _ = original.select_news_core(article["body"])
+    facts = original.source_facts_v4(core, basis_aware=True, source_repair=True)
+    if not facts:
+        return None
+    options = original.existing_instrument_options({**article, "body": core}, facts, mappings)
+    # Existing directly mapped issuers first, otherwise original universe order.
+    # Fixed cap is shared by both arms; no price-dependent selection.
+    options = sorted(options, key=lambda o: o["mappingKind"] != "DIRECT_EQUITY")[:3]
+    if not options:
+        return None
+    return {
+        "articleId": article["articleId"], "eventFamily": family,
+        "bodySha256": article["bodySha256"], "rawSha256": article["rawSha256"],
+        "feedSha256": article["feedSha256"], "source": article["source"],
+        "url": article["url"], "publishedAt": article["publishedAt"],
+        "detectedAt": article["detectedAt"], "bodyCapturedAt": article["bodyCapturedAt"],
+        "timing": TIMING, "firstAvailabilityVerified": False,
+        "packet": {
+            "title": article["title"], "source": article["source"],
+            "publishedAt": article["publishedAt"], "facts": facts,
+            "instruments": options, "horizons": [1, 5], "window": WINDOW,
+        },
+    }
+
+
+def prepare_pair(db_path: Path, partition_path: Path, exposure_path: Path,
+                 mappings_path: Path, output: Path, model: str, limit: int) -> dict:
+    from tris_market_event_intelligence.market_outcome_validation_cli import _mappings
+
+    if not 1 <= limit <= 24:
+        raise ValueError("Development limit must be 1..24")
+    model_digest = approved_digest(model)
+    partition, partition_hash = read_metadata(partition_path)
+    exposure, exposure_hash = read_metadata(exposure_path)
+    allowed, excluded_ids, stories, bodies, urls = metadata_inputs(partition, exposure)
+    if not db_path.is_file() or db_path.is_symlink():
+        raise ValueError("Existing ordinary source database required")
+    mapping_hash = hashlib.sha256(mappings_path.read_bytes()).hexdigest()
+    mappings = _mappings(mappings_path)
+    if hashlib.sha256(mappings_path.read_bytes()).hexdigest() != mapping_hash:
+        raise ValueError("Mappings changed during reading")
+    if output.exists() or output.is_symlink():
+        raise ValueError("New paired run directory required")
+    selected, exclusions = [], Counter()
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        identities = metadata_groups(db, excluded_ids, stories, bodies, urls)
+        for article_id, item in sorted(
+            allowed.items(), key=lambda pair: (instant(pair[1]["firstObservedAt"]), pair[0]),
+        ):
+            if article_id in excluded_ids:
+                exclusions["EXPOSED_OR_PROTECTED_IDENTITY"] += 1
+                continue
+            family, body_hash, url = identities.get(article_id, (None, None, None))
+            if family is None or body_hash is None or url is None:
+                exclusions["MISSING_IDENTITY"] += 1
+                continue
+            if family in stories or body_hash in bodies or url in urls:
+                exclusions["DUPLICATE_FAMILY_OR_ORIGINAL"] += 1
+                continue
+            if len(selected) >= limit:
+                exclusions["DEVELOPMENT_LIMIT"] += 1
+                continue
+            article = verified_development_article(db, article_id, item)
+            if article is None:
+                exclusions["SOURCE_ADMISSION_FAILED"] += 1
+                continue
+            fixed = fixed_article(article, family, mappings)
+            if fixed is None:
+                exclusions["NO_SUPPORTED_FACT_OR_INSTRUMENT"] += 1
+                continue
+            selected.append(fixed)
+            stories.add(family)
+            bodies.add(body_hash)
+            urls.add(url)
+    output.mkdir(parents=True)
+    return engine.seal(output / "paired-plan.json", {
+        "policy": PAIRED_POLICY, "model": model, "modelDigest": model_digest,
+        "baselineMethod": BASELINE, "candidateMethod": VERSION,
+        "partitionSha256": partition_hash, "exposureIndexSha256": exposure_hash,
+        "exposureReviewReference": exposure["reviewReference"],
+        "mappingsSha256": mapping_hash, "selected": selected, "horizons": [1, 5],
+        "window": WINDOW, "priceConvention": "existing adjusted daily close",
+        "status": "READY" if selected else "NO_ELIGIBLE_DEVELOPMENT_COHORT",
+        "validationMetadataRows": len(allowed), "exclusions": dict(exclusions),
+        "outcomesUsedForSelection": False, "historicalResearchOnly": True,
+        "independentExposureInventoryAuthenticated": False,
+        "pointInTimeQualified": False, "promotionAllowed": False,
+    })
+
+
+def pair_identity(article: dict, plan: dict) -> dict:
+    return {
+        "planSha256": plan["recordSha256"], "articleId": article["articleId"],
+        "bodySha256": article["bodySha256"], "rawSha256": article["rawSha256"],
+    }
+
+
+def checked_plan(output: Path) -> dict:
+    plan = engine.read(output / "paired-plan.json")
+    if (plan["policy"] != PAIRED_POLICY or plan["outcomesUsedForSelection"] is not False
+            or plan["modelDigest"] != approved_digest(plan["model"])
+            or plan["baselineMethod"] != BASELINE or plan["candidateMethod"] != VERSION
+            or plan["horizons"] != [1, 5] or plan["window"] != WINDOW):
+        raise ValueError("Paired plan binding mismatch")
+    families = set()
+    seen = set()
+    for article in plan["selected"]:
+        aid = article["articleId"]
+        if aid in seen or aid in EXPOSED_P1_IDS or article["eventFamily"] in families:
+            raise ValueError("Duplicate or exposed paired identity")
+        seen.add(aid)
+        families.add(article["eventFamily"])
+        if article["packet"]["window"] != WINDOW:
+            raise ValueError("Article window mismatch")
+        source_packet(article["packet"])
+    if bool(plan["selected"]) != (plan["status"] == "READY"):
+        raise ValueError("Paired plan status mismatch")
+    return plan
+
+
+def complete_market_record(record: dict, article: dict, plan: dict) -> dict:
+    """Keep original proposals immutable; pad omitted targets only in scoring view."""
+    if record["identity"] != pair_identity(article, plan):
+        raise ValueError("Paired record identity mismatch")
+    if record["inferenceAttempts"] and (
+        not record["inferenceProvenance"] or any(
+            r["model_digest"] != plan["modelDigest"] for r in record["inferenceProvenance"]
+        )
+    ):
+        raise ValueError("Paired inference provenance mismatch")
+    allowed = {o["id"]: o for o in article["packet"]["instruments"]}
+    proposed = {}
+    for f in record["forecasts"]:
+        key = f["instrument"]["id"]
+        if (key not in allowed or f["instrument"] != allowed[key] or key in proposed
+                or f["direction"] not in ("UP", "DOWN", "NEUTRAL", "UNCERTAIN")):
+            raise ValueError("Paired target or direction mismatch")
+        proposed[key] = f
+    completed = []
+    for key, instrument in allowed.items():
+        if key in proposed:
+            completed.append(proposed[key])
+        else:
+            _, missing = absent_target(instrument, "NO_PREDICTION")
+            completed.append(missing)
+    return {**record, "forecasts": completed}
+
+
+def infer_pair(output: Path) -> dict:
+    plan = checked_plan(output)
+    if not plan["selected"]:
+        return {"status": plan["status"], "newInferenceCalls": 0, "marketReturnsAnalyzed": False}
+    if (output / "paired-evaluation.json").exists():
+        raise ValueError("Pair already evaluated; do not re-infer")
+    adapter = LocalAIAdapter()
+    sealed_arms = {}
+    new_calls = 0
+    # Complete each article in both arms with identical packet and fixed model.
+    # Checkpoints are sealed immediately; a restart never repeats completed calls.
+    for arm, infer in (("baseline", original.infer_instrument_pilot),
+                       ("candidate", infer_corrected_instrument_pilot)):
+        economics, markets = [], []
+        for article in plan["selected"]:
+            aid = article["articleId"]
+            checkpoint = output / arm / f"{aid}.json"
+            if checkpoint.exists():
+                record = engine.read(checkpoint)
+            else:
+                print(f"P2 {arm} article {aid}", flush=True)
+                economic, market = infer(adapter, plan["model"], article, plan["recordSha256"])
+                complete_market_record(market, article, plan)
+                new_calls += market["inferenceAttempts"]
+                record = engine.seal(checkpoint, {
+                    "arm": arm, "identity": pair_identity(article, plan),
+                    "economic": economic, "market": market,
+                })
+            if record["arm"] != arm or record["identity"] != pair_identity(article, plan):
+                raise ValueError("Paired checkpoint mismatch")
+            if record["economic"]["identity"] != record["identity"]:
+                raise ValueError("Paired economic identity mismatch")
+            complete_market_record(record["market"], article, plan)
+            economics.append(record["economic"])
+            markets.append(record["market"])
+        econ = engine.seal(output / arm / "economic-drafts.json", {
+            "planSha256": plan["recordSha256"], "arm": arm, "records": economics,
+            "economicAccuracyVerified": False,
+        })
+        sealed_arms[arm] = engine.seal(output / arm / "market-forecasts.json", {
+            "planSha256": plan["recordSha256"], "arm": arm, "records": markets,
+            "economicDraftsSha256": econ["recordSha256"], "evaluationPricesRead": False,
+            "historicalResearchOnly": True, "promotionAllowed": False,
+        })
+    paired = engine.seal(output / "paired-forecasts.json", {
+        "planSha256": plan["recordSha256"],
+        "baselineSha256": sealed_arms["baseline"]["recordSha256"],
+        "candidateSha256": sealed_arms["candidate"]["recordSha256"],
+        "evaluationPricesRead": False, "historicalResearchOnly": True,
+    })
+    return {
+        "status": "PAIRED_FORECASTS_SEALED", "articles": len(plan["selected"]),
+        "fixedTargets": sum(len(a["packet"]["instruments"]) for a in plan["selected"]),
+        "newInferenceCalls": new_calls, "pairedForecastSha256": paired["recordSha256"],
+        "marketReturnsAnalyzed": False,
+    }
+
+
+def load_arm(output: Path, plan: dict, paired: dict, arm: str) -> tuple[dict, dict]:
+    market = engine.read(output / arm / "market-forecasts.json")
+    economic = engine.read(output / arm / "economic-drafts.json")
+    if (market["recordSha256"] != paired[arm + "Sha256"]
+            or market["economicDraftsSha256"] != economic["recordSha256"]
+            or market["arm"] != arm or economic["arm"] != arm
+            or market["planSha256"] != plan["recordSha256"]
+            or economic["planSha256"] != plan["recordSha256"]
+            or market["evaluationPricesRead"] is not False
+            or len(market["records"]) != len(plan["selected"])
+            or len(economic["records"]) != len(plan["selected"])):
+        raise ValueError("Paired arm manifest mismatch")
+    completed = []
+    for article, m, e in zip(plan["selected"], market["records"], economic["records"], strict=True):
+        checkpoint = engine.read(output / arm / f"{article['articleId']}.json")
+        if (checkpoint["arm"] != arm or checkpoint["identity"] != pair_identity(article, plan)
+                or checkpoint["economic"] != e or checkpoint["market"] != m
+                or e["identity"] != checkpoint["identity"]):
+            raise ValueError("Paired checkpoint changed")
+        completed.append(complete_market_record(m, article, plan))
+    return market, {**market, "records": completed}
+
+
+def with_class_metrics(metrics: dict) -> dict:
+    """Abstentions count as misses; report supported-class BA and macro F1."""
+    for group in [metrics["overall"], *metrics["byHorizon"].values()]:
+        for channel in ("absolute", "relative"):
+            stats = group[channel]
+            matrix = stats["confusionActualByPrediction"]
+            recalls, f1s = [], []
+            for label, row in matrix.items():
+                tp = row[label]
+                support = sum(row.values())
+                predicted = sum(r[label] for r in matrix.values())
+                if support:
+                    recalls.append(tp / support)
+                if support + predicted:
+                    f1s.append(2 * tp / (support + predicted))
+            stats["balancedAccuracySupportedClasses"] = (
+                sum(recalls) / len(recalls) if recalls else None
+            )
+            stats["macroF1ObservedOrPredictedClasses"] = sum(f1s) / len(f1s) if f1s else None
+    return metrics
+
+
+def compare_rows(baseline: list[dict], candidate: list[dict]) -> dict:
+    """Identical observed windows, counts and actual labels in both arms."""
+    if len(baseline) != len(candidate):
+        raise ValueError("Unequal paired denominators")
+    rows = []
+    for b, c in zip(baseline, candidate, strict=True):
+        if {k: v for k, v in b.items() if k != "prediction"} != {
+            k: v for k, v in c.items() if k != "prediction"
+        }:
+            raise ValueError("Paired outcome mismatch")
+        rows.append({**b, "baselinePrediction": b["prediction"], "candidatePrediction": c["prediction"]})
+    bm = with_class_metrics(original.instrument_pilot_metrics(baseline))
+    cm = with_class_metrics(original.instrument_pilot_metrics(candidate))
+    pairs = {}
+    for horizon in (1, 5):
+        group = [r for r in rows if r["horizon"] == horizon and r["status"] == "SCORED"]
+        for name, actual in (("absolute", "actualDirection"), ("relative", "relativeActualDirection")):
+            counts = Counter()
+            for row in group:
+                b = row["baselinePrediction"] == row[actual]
+                c = row["candidatePrediction"] == row[actual]
+                key = "both" if b and c else "candidateOnly" if c else "baselineOnly" if b else "neither"
+                counts[key] += 1
+            pairs[f"H{horizon}:{name}"] = {
+                key: counts[key] for key in ("both", "candidateOnly", "baselineOnly", "neither")
+            }
+    # A conservative research gate, not a statistical or deployment qualification.
+    # Coverage must not shrink at either horizon, no channel/horizon may regress,
+    # and both overall absolute/relative correct counts must increase.
+    no_regression = all(
+        cm["byHorizon"][h]["decided"] >= bm["byHorizon"][h]["decided"]
+        and all(cm["byHorizon"][h][ch]["correct"] >= bm["byHorizon"][h][ch]["correct"]
+                for ch in ("absolute", "relative"))
+        for h in ("H1", "H5")
+    )
+    improved = bool(bm["overall"]["scored"] and no_regression and all(
+        cm["overall"][ch]["correct"] > bm["overall"][ch]["correct"]
+        for ch in ("absolute", "relative")
+    ))
+    return {
+        "baseline": bm, "candidate": cm, "pairedOutcomes": pairs, "rows": rows,
+        "developmentImprovementGatePassed": improved,
+        "independentImprovementEstablished": False,
+        "uncertainty": "Descriptive paired counts; horizons and targets within events are dependent.",
+    }
+
+
+def evaluate_pair(output: Path, prices: Path) -> dict:
+    from tris_market_event_intelligence.source_integrity_research_cli import score_pilot
+
+    plan = checked_plan(output)
+    if not plan["selected"]:
+        return {"status": plan["status"], "marketReturnsAnalyzed": False}
+    paired = engine.read(output / "paired-forecasts.json")
+    if (paired["planSha256"] != plan["recordSha256"]
+            or paired["evaluationPricesRead"] is not False):
+        raise ValueError("Paired forecast seal mismatch")
+    _, baseline = load_arm(output, plan, paired, "baseline")
+    _, candidate = load_arm(output, plan, paired, "candidate")
+    # Neither arm may use market outcomes for inference. Evaluate the exact same
+    # windows once and assign the other presealed forecast to those rows.
+    evaluation = score_pilot(plan, baseline, prices)
+    original.validate_instrument_evaluation_rows(plan, baseline, evaluation)
+    lookup = {
+        (r["identity"]["articleId"], f["instrument"]["market"], f["instrument"]["symbol"]):
+        f["direction"] for r in candidate["records"] for f in r["forecasts"]
+    }
+    candidate_rows = [
+        {**r, "prediction": lookup[(r["articleId"], r["market"], r["symbol"])]}
+        for r in evaluation["rows"]
+    ]
+    original.validate_instrument_evaluation_rows(
+        plan, candidate, {**evaluation, "rows": candidate_rows},
+    )
+    comparison = compare_rows(evaluation["rows"], candidate_rows)
+    return engine.seal(output / "paired-evaluation.json", {
+        "policy": PAIRED_POLICY, "planSha256": plan["recordSha256"],
+        "pairedForecastSha256": paired["recordSha256"], "pricesSha256": evaluation["pricesSha256"],
+        "priceWindow": evaluation["priceWindow"],
+        "marketReturnsAnalyzed": evaluation["marketReturnsAnalyzed"],
+        "articles": len(plan["selected"]), "comparison": comparison,
+        "economicAccuracyVerified": False, "historicalResearchOnly": True,
+        "pointInTimeQualified": False, "trainingEligible": False, "promotionAllowed": False,
+    })
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    prepare = sub.add_parser("prepare")
+    prepare.add_argument("--db", type=Path, required=True)
+    prepare.add_argument("--partition-plan", type=Path, required=True)
+    prepare.add_argument("--exposure-index", type=Path, required=True)
+    prepare.add_argument("--mappings", type=Path, required=True)
+    prepare.add_argument("--output-dir", type=Path, required=True)
+    prepare.add_argument("--limit", type=int, default=12)
+    prepare.add_argument("--model", default="gemma4:e2b")
+    run = sub.add_parser("forecast")
+    run.add_argument("--output-dir", type=Path, required=True)
+    evaluate = sub.add_parser("evaluate")
+    evaluate.add_argument("--output-dir", type=Path, required=True)
+    evaluate.add_argument("--prices", type=Path, required=True)
+    args = parser.parse_args()
+    if args.command == "prepare":
+        plan = prepare_pair(args.db, args.partition_plan, args.exposure_index,
+                            args.mappings, args.output_dir, args.model, args.limit)
+        result = {k: v for k, v in plan.items() if k != "selected"}
+        result["articles"] = len(plan["selected"])
+        result["fixedTargets"] = sum(len(a["packet"]["instruments"]) for a in plan["selected"])
+    elif args.command == "forecast":
+        result = infer_pair(args.output_dir)
+    else:
+        result = evaluate_pair(args.output_dir, args.prices)
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

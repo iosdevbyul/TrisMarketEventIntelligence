@@ -207,3 +207,125 @@ def test_source_packet_requires_fixed_targets_and_windows():
         p2.source_packet({**packet, "instruments": [OPTIONS[0], OPTIONS[0]]})
     with pytest.raises(ValueError, match="preserve H1/H5"):
         p2.source_packet({**packet, "horizons": [1, 20]})
+
+
+
+def test_paired_metadata_excludes_protected_and_actual_exposed_ids():
+    split = {
+        "schemaVersion": "news_holdout_plan_v1",
+        "testSetReservedForFinalIndependentEvaluation": True,
+        "stockPricesUsed": False, "humanGoldValuesExposed": False,
+        "items": [
+            {"articleId": 123, "split": "VALIDATION", "textSha256": "a" * 64,
+             "firstObservedAt": "2026-01-01T09:00:00+09:00"},
+            {"articleId": 456, "split": "TEST"},
+            {"articleId": 789, "split": "TRAIN"},
+        ],
+    }
+    exposure = {
+        "schemaVersion": "p2-exposure-index-v1",
+        "reviewedHistoricalExposureInventory": True, "reviewReference": "local review",
+        "articleIds": [321], "storyGroupIds": [9],
+        "bodySha256s": ["b" * 64], "canonicalUrls": ["https://example.com/a?utm_source=x"],
+    }
+    allowed, excluded, families, bodies, urls = p2.metadata_inputs(split, exposure)
+    assert set(allowed) == {123}
+    assert {5, 63, 100, 60155, 456, 789, 321} <= excluded
+    assert families == {9}
+    assert bodies == {"b" * 64}
+    assert urls == {"https://example.com/a"}
+    with pytest.raises(ValueError, match="Reviewed source-only"):
+        p2.metadata_inputs(split, {**exposure, "reviewedHistoricalExposureInventory": False})
+
+
+def test_metadata_expands_exposure_without_article_body():
+    import sqlite3
+
+    db = sqlite3.connect(":memory:")
+    db.executescript("""
+        CREATE TABLE articles(id INTEGER,url TEXT);
+        CREATE TABLE story_members(article_id INTEGER,story_id INTEGER);
+        CREATE TABLE article_full_text(article_id INTEGER,body_sha256 TEXT);
+        INSERT INTO articles VALUES (5,'https://example.com/a'),
+            (21,'https://example.com/b'), (22,'https://example.com/c'),
+            (23,'https://example.com/d');
+        INSERT INTO story_members VALUES (5,8),(21,8),(22,9),(23,10);
+        INSERT INTO article_full_text VALUES (5,'hash-a'),(21,'hash-b'),
+            (22,'hash-b'),(23,'hash-c');
+    """)
+    ids = {5}
+    families, bodies, urls = set(), set(), set()
+    p2.metadata_groups(db, ids, families, bodies, urls)
+    assert ids == {5, 21, 22}
+    assert families == {8, 9}
+    db.close()
+
+
+def test_pair_padding_preserves_missing_baseline_target():
+    article = {
+        "articleId": 123, "bodySha256": "a" * 64, "rawSha256": "b" * 64,
+        "packet": {"instruments": OPTIONS},
+    }
+    plan = {"recordSha256": "c" * 64, "modelDigest": "approved"}
+    record = {
+        "identity": p2.pair_identity(article, plan), "inferenceAttempts": 1,
+        "inferenceProvenance": [{"model_digest": "approved"}],
+        "forecasts": [{"instrument": OPTIONS[0], "direction": "DOWN"}],
+    }
+    completed = p2.complete_market_record(record, article, plan)
+    assert len(record["forecasts"]) == 1
+    assert len(completed["forecasts"]) == 2
+    assert completed["forecasts"][1]["direction"] == "UNCERTAIN"
+    assert completed["forecasts"][1]["status"] == "NO_PREDICTION"
+    with pytest.raises(ValueError, match="provenance"):
+        p2.complete_market_record({**record, "inferenceProvenance": []}, article, plan)
+
+
+def paired_example(prediction, actual, symbol, horizon=1):
+    return {
+        "articleId": 123, "symbol": symbol, "market": "XKRX",
+        "source": "bok_all", "timing": p2.TIMING, "horizon": horizon,
+        "prediction": prediction, "status": "SCORED",
+        "actualDirection": actual, "relativeActualDirection": actual,
+        "entryDay": "2026-01-02", "exitDay": "2026-01-05",
+    }
+
+
+def test_pair_accuracy_gain_from_abstention_alone_is_not_success():
+    baseline = [paired_example("NEUTRAL", "UP", "^KS11"),
+                paired_example("DOWN", "DOWN", "^KQ11")]
+    candidate = [{**baseline[0], "prediction": "UNCERTAIN"}, baseline[1]]
+    report = p2.compare_rows(baseline, candidate)
+    assert report["baseline"]["overall"]["absolute"]["accuracy"] == 0.5
+    assert report["candidate"]["overall"]["absolute"]["accuracy"] == 1.0
+    assert report["candidate"]["overall"]["decided"] == 1
+    assert report["developmentImprovementGatePassed"] is False
+    assert report["independentImprovementEstablished"] is False
+
+
+def test_pair_correct_counts_and_coverage_improve_on_identical_rows():
+    baseline = [paired_example("NEUTRAL", "UP", "^KS11"),
+                paired_example("DOWN", "DOWN", "^KQ11")]
+    candidate = [{**baseline[0], "prediction": "UP"}, baseline[1]]
+    report = p2.compare_rows(baseline, candidate)
+    assert report["candidate"]["overall"]["absolute"]["correct"] == 2
+    assert report["candidate"]["overall"]["absolute"]["balancedAccuracySupportedClasses"] == 1.0
+    assert report["pairedOutcomes"]["H1:absolute"]["candidateOnly"] == 1
+    assert report["developmentImprovementGatePassed"] is True
+    with pytest.raises(ValueError, match="outcome mismatch"):
+        p2.compare_rows(baseline, [{**candidate[0], "actualDirection": "DOWN"}, candidate[1]])
+
+
+def test_pair_evaluation_cannot_read_prices_before_both_arms(tmp_path, monkeypatch):
+    from tris_market_event_intelligence import source_integrity_research_cli as integrity
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Price read before sealed paired forecasts")
+
+    monkeypatch.setattr(integrity, "score_pilot", forbidden)
+    plan = {
+        "recordSha256": "a" * 64, "selected": [{"articleId": 123}],
+    }
+    monkeypatch.setattr(p2, "checked_plan", lambda _: plan)
+    with pytest.raises(ValueError, match="Missing or symlink"):
+        p2.evaluate_pair(tmp_path, tmp_path / "prices.csv")
