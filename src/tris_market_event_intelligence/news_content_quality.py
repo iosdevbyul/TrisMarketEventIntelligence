@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
-POLICY = "content_quality_v1"
+POLICY = "content_quality_v2"
 _BLOCK = re.compile(
     r"^(?:close|loading|advertisement|subscribe|sign in|log in|"
     r"not enough text|summary only|only a title|read more|watch the video|"
@@ -45,6 +45,16 @@ def classify(body: object, *, url: str = "", title: str = "",
         return "EMPTY_CONTENT"
     if _BLOCK.fullmatch(normalized) or _ACCESS.match(normalized):
         return "NO_INFORMATION"
+    # This publisher's recommendation rail was captured as an entire body.
+    # Require both shell markers and the known article page. Do not impose a
+    # minimum length, strip the original, or reject a story followed by a rail.
+    if (normalized.startswith("함께 보면 좋은 기사 ")
+            and normalized.endswith(" 새로보기")
+            and normalized.count("함께 보면 좋은 기사") == 1
+            and normalized.count("새로보기") == 1):
+        page = urlsplit(url)
+        if page.hostname == "view.asiae.co.kr" and page.path.startswith("/article/"):
+            return "RELATED_ARTICLES_ONLY"
     # Video descriptions are not transcripts. Do not infer completeness from
     # text volume; keep them for source review, including potential short alerts.
     if media_page(url):

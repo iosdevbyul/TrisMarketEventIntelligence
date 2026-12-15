@@ -246,3 +246,40 @@ def test_infrastructure_failure_is_not_recorded_as_market_analysis(tmp_path):
     assert ask.call_count == 1
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT COUNT(*) FROM automatic_news_analyses").fetchone()[0] == 0
+
+
+def test_recommendation_rail_never_reaches_model_or_becomes_neutral(tmp_path):
+    path = tmp_path / "news.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+        CREATE TABLE articles (
+          id INTEGER PRIMARY KEY, source TEXT, url TEXT, title TEXT, summary TEXT,
+          published_at TEXT, detected_at TEXT
+        );
+        CREATE TABLE article_full_text (
+          article_id INTEGER PRIMARY KEY, status TEXT, body TEXT, body_sha256 TEXT,
+          sparse_pages TEXT
+        );
+        """)
+        for i, body in enumerate((
+            "함께 보면 좋은 기사 국제 뉴스 날씨 새로보기",
+            "금리 동결.",
+        ), 1):
+            db.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?)", (
+                i, "asiaeconomy_all", f"https://view.asiae.co.kr/article/{i}",
+                "금리 관련 최신소식", "금리 속보", "2026-12-16", "2026-12-16",
+            ))
+            db.execute("INSERT INTO article_full_text VALUES (?,'COMPLETE',?,?,?)",
+                       (i, body, hashlib.sha256(body.encode()).hexdigest(), "[]"))
+    with patch(
+        "tris_market_event_intelligence.automatic_news_pipeline.ask_gemma",
+        return_value={"summary": "금리 동결", "limitations": "", "impacts": []},
+    ) as ask:
+        report = process(path, collect=False)
+    assert report["completed"] == 1
+    assert report["failed"] == 0
+    assert report["coverage"]["contentQualityRejected"] == 1
+    assert ask.call_count == 1
+    assert ask.call_args.args[2]["body"] == "금리 동결."
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT article_id FROM automatic_news_analyses").fetchall() == [(2,)]
