@@ -17,7 +17,10 @@ from pathlib import Path
 import httpx
 
 from tris_market_event_intelligence.local_ai_adapter import capture_inference, local_chat
-from tris_market_event_intelligence.news_content_quality import classify
+from tris_market_event_intelligence.news_content_quality import (
+    classify,
+    without_related_article_rails,
+)
 from tris_market_event_intelligence.news_impact_target_policy import (
     target_error,
     target_key,
@@ -149,6 +152,9 @@ def ask_gemma(client: httpx.Client, model: str, request: dict, *, recovery: bool
     quality = classify(body, url=article.get("url", ""), title=article.get("title", ""))
     if quality != "TEXT_CANDIDATE":
         raise AnswerError("NO_USABLE_EVIDENCE")
+    # Both the model and deterministic facts use the identical source view.
+    # Masked positions still reference the immutable original body.
+    body = without_related_article_rails(body, url=article.get("url", ""))
     passages = evidence_passages(body)
     evidence = {entry["id"]: entry["text"] for entry in passages}
     if not evidence:

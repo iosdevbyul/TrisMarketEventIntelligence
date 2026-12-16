@@ -9,6 +9,10 @@ import pytest
 
 from tris_market_event_intelligence.events import extract_policy_event
 from tris_market_event_intelligence.gemma_original_article_batch_cli import AnswerError, ask_gemma
+from tris_market_event_intelligence.news_content_quality import (
+    classify,
+    without_related_article_rails,
+)
 from tris_market_event_intelligence.news_understanding_evidence import form4_facts, source_facts
 
 FORM = "/ownershipDocument/documentType: 4"
@@ -363,3 +367,84 @@ def test_krw_ranges_and_truncated_trailing_money_do_not_become_verified_amounts(
     assert [(value["text"], value["amountWon"]) for value in amounts] == [
         ("-18억 원", "-1800000000"),
     ]
+
+
+ZDNET_EXAMPLE = "https://zdnet.co.kr/view/?no=20251118120000"
+SYNTHETIC_RAIL = (
+    "관련기사 공방 매출 71% 증가 2025.10.18"
+    " 체육관 이용료 29% 인상 2025.11.17"
+    " 시립병원 환기 설비 교체 2025.10.22"
+    " 오케스트라 신규 단원 모집 2025.09.12"
+)
+
+
+def test_inline_rail_is_excluded_from_model_and_grounded_summary_but_offsets_match_raw():
+    original_before = "시설마다 관련기사 링크를 인용했다. 설문조사에서 응답자 84%는 주말을 택했다. "
+    original_after = " 이 설문조사에서 응답자 16%는 평일을 택했다. 후속 연구는 아직 예정이다."
+    raw = original_before + SYNTHETIC_RAIL + original_after
+    clean = without_related_article_rails(raw, url=ZDNET_EXAMPLE)
+    assert (clean[:len(original_before)], clean[-len(original_after):]) == (
+        original_before, original_after,
+    )
+    assert len(clean) == len(raw)
+    assert "71%" not in clean and "29%" not in clean
+    assert without_related_article_rails(clean, url=ZDNET_EXAMPLE) == clean
+    bodies = []
+
+    def response(request):
+        bodies.append(json.loads(json.loads(request.content)["messages"][1]["content"]))
+        return httpx.Response(200, json={"message": {"content": json.dumps(
+            {"summary": "주말과 평일 수치를 비교했다.", "limitations": "", "impacts": []},
+        )}})
+
+    with httpx.Client(transport=httpx.MockTransport(response)) as client:
+        result = ask_gemma(client, "gemma4:e2b", {
+            "article": {"source": "zdnet_kr", "url": ZDNET_EXAMPLE},
+            "body": raw, "bodyTruncated": False,
+        })
+    assert len(bodies) == 1
+    sent = bodies[0]
+    all_evidence = "\n".join(x["text"] for x in sent["evidence"])
+    assert "시설마다 관련기사 링크를 인용했다." in all_evidence
+    assert "84%" in all_evidence and "16%" in all_evidence
+    assert "후속 연구는 아직 예정이다." in all_evidence
+    for rejected in ("공방 매출", "71%", "29%", "2025.10.18"):
+        assert rejected not in all_evidence
+        assert rejected not in str(sent["surveyEvidence"])
+        assert rejected not in result["summary"]
+    assert "84%" in result["summary"] and "16%" in result["summary"]
+    facts = result["_newsUnderstanding"]["sourceFacts"]
+    for item in facts["measurements"]:
+        assert raw[item["start"]:item["end"]] == item["text"]
+
+
+@pytest.mark.parametrize("text", [
+    "이번 관련기사 정리에서는 본문에 인용된 원자료를 소개했다.",
+    ("발표는 관련기사 축제 개막 2025.10.18 프로그램 공개 2025.10.22"
+     " 공연 예고 2025.11.02 티켓 판매 2025.11.12 항목을 예로 들었다."),
+    "기자는 말했다. 관련기사 한 건을 인용: 행사 일정 2025.11.17. 실제 등록률은 40%였다.",
+    SYNTHETIC_RAIL.replace("2025.10.18", "2025.02.30"),
+    SYNTHETIC_RAIL.rsplit(" ", 1)[0],
+    ("기록에 따르면 다음 발표가 이어졌다. 관련기사 예산을 공개했다. 설명은 길었다. "
+     "공방 매출 증가 2025.10.18 체육관 이용료 2025.11.17"
+     " 시립병원 설비 2025.10.22 오케스트라 모집 2025.09.12"),
+])
+def test_ambiguous_prose_or_incomplete_widget_is_not_guessed(text):
+    assert without_related_article_rails(text, url=ZDNET_EXAMPLE) == text
+
+
+def test_confirmed_widget_only_skips_model_and_other_publisher_is_not_guessed():
+    assert classify(SYNTHETIC_RAIL, url=ZDNET_EXAMPLE) == "RELATED_ARTICLES_ONLY"
+    other = "https://example.org/view/?no=2"
+    assert without_related_article_rails(SYNTHETIC_RAIL, url=other) == SYNTHETIC_RAIL
+
+    def no_call(_request):
+        pytest.fail("The widget-only input must not reach the model")
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(no_call)) as client,
+        pytest.raises(AnswerError, match="NO_USABLE_EVIDENCE"),
+    ):
+        ask_gemma(client, "gemma4:e2b", {
+            "article": {"url": ZDNET_EXAMPLE}, "body": SYNTHETIC_RAIL, "bodyTruncated": False,
+        })
