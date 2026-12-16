@@ -410,3 +410,69 @@ def grounded_summary(facts: dict, *, draft: str = "") -> str | None:
         header = "설문 기사 내 수치 원문 발췌"
         return header + "\n" + "\n".join(lines)
     return None
+
+
+# Every displayed event fact is a verbatim source span rather than model prose.
+# These roles are extraction hints, not a semantic correctness guarantee.
+EVENT_FACT_LIMITS = {"actorAction": 3, "eventStatus": 3, "conditions": 9}
+
+
+def event_source_spans(body: str, *, truncated: bool) -> tuple[list[dict], bool]:
+    spans = _clauses(body)
+    if truncated:
+        spans = spans[:-1]
+    offered = []
+    budget = 6200
+    # Whole statements only. If the text is long, retain some tail context and
+    # distribute the remaining budget through the body rather than a lead cut.
+    order = list(range(len(spans)))
+    if len(spans) > 16 or sum(len(span["text"]) for span in spans) > budget:
+        order = []
+        if spans:
+            order.extend([0, len(spans) - 1])
+            for i in range(1, 45):
+                index = round(i * (len(spans) - 1) / 45)
+                if index not in order:
+                    order.append(index)
+    for i in order:
+        span = spans[i]
+        text = span["text"]
+        if len(text) > min(650, budget) or not any(char.isalnum() for char in text):
+            continue
+        offered.append(span)
+        budget -= len(text)
+    offered.sort(key=lambda span: span["start"])
+    return [{"id": f"F{i}", **span} for i, span in enumerate(offered, 1)], (
+        truncated or len(offered) < len(spans)
+    )
+
+
+def verify_event_selection(selection: object, offered: list[dict], *, body: str) -> dict:
+    """Resolve a model's identifiers against immutable, bounded source offsets."""
+    if not isinstance(selection, dict) or set(selection) != set(EVENT_FACT_LIMITS):
+        raise ValueError("EVENT_PACKET_SHAPE")
+    by_id = {span["id"]: span for span in offered}
+    packet: dict[str, list[dict]] = {}
+    for role, limit in EVENT_FACT_LIMITS.items():
+        identifiers = selection[role]
+        if (not isinstance(identifiers, list) or len(identifiers) > limit
+                or any(not isinstance(i, str) or i not in by_id for i in identifiers)
+                or len(set(identifiers)) != len(identifiers)):
+            raise ValueError("EVENT_PACKET_EVIDENCE")
+        spans = [by_id[i] for i in identifiers]
+        for span in spans:
+            first, last, exact = span["start"], span["end"], span["text"]
+            if not 0 <= first < last <= len(body) or body[first:last] != exact:
+                raise ValueError("EVENT_PACKET_SOURCE_MISMATCH")
+        packet[role] = spans
+    if not packet["actorAction"] and any(packet.values()):
+        raise ValueError("EVENT_PACKET_CORE_MISSING")
+    return packet
+
+
+def render_event_packet(packet: dict) -> str:
+    """Do not let an unverified phrase, translation, or inferred status escape."""
+    ordered = {span["start"]: span["text"] for spans in packet.values() for span in spans}
+    if not ordered:
+        return "기사 본문에서 핵심 사건을 확인할 수 없어 요약을 보류합니다."
+    return "\n".join(ordered[start] for start in sorted(ordered))

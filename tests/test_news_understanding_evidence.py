@@ -448,3 +448,98 @@ def test_confirmed_widget_only_skips_model_and_other_publisher_is_not_guessed():
         ask_gemma(client, "gemma4:e2b", {
             "article": {"url": ZDNET_EXAMPLE}, "body": SYNTHETIC_RAIL, "bodyTruncated": False,
         })
+
+def test_event_first_selects_and_only_renders_literal_cited_source_with_conditions():
+    raw = (
+        "한빛재단이 4월 18일에 지역 예술가 할인 사업 계획을 발표했다. "
+        "첫 달 신청 조건은 없다. 두 번째 달부터 월 12회 이상 서비스를 이용해야 한다. "
+        + SYNTHETIC_RAIL +
+        " 이사회 승인 후에만 1억 2천만원을 집행할 계획이다. 승인 결과는 아직 발표하지 않았다."
+    )
+    sent = []
+
+    def response(request):
+        payload = json.loads(request.content)
+        sent.append(payload)
+        user = json.loads(payload["messages"][1]["content"])
+        by_text = {item["text"]: item["id"] for item in user["evidence"]}
+        packet = {
+            "actorAction": [by_text["한빛재단이 4월 18일에 지역 예술가 할인 사업 계획을 발표했다."]],
+            "eventStatus": [by_text["승인 결과는 아직 발표하지 않았다."]],
+            "conditions": [by_text[t] for t in (
+                "이사회 승인 후에만 1억 2천만원을 집행할 계획이다.",
+                "첫 달 신청 조건은 없다.",
+                "두 번째 달부터 월 12회 이상 서비스를 이용해야 한다.",
+            )],
+        }
+        return httpx.Response(200, json={"message": {"content": json.dumps(packet)}})
+
+    with httpx.Client(transport=httpx.MockTransport(response)) as client:
+        answer = ask_gemma(client, "gemma4:e2b", {
+            "article": {"title": "한빛재단의 발표", "url": ZDNET_EXAMPLE},
+            "body": raw, "bodyTruncated": False,
+        }, news_understanding_only=True)
+    assert len(sent) == 1
+    assert set(sent[0]["format"]["properties"]) == {"actorAction", "eventStatus", "conditions"}
+    assert "71%" not in sent[0]["messages"][1]["content"]
+    assert answer["impacts"] == []
+    context = answer["_newsUnderstanding"]
+    assert context["summaryOrigin"] == "VERIFIED_EVENT_EXCERPTS"
+    assert "1억 2천만원" in answer["summary"] and "12회 이상" in answer["summary"]
+    assert answer["summary"].splitlines()[0].startswith("한빛재단이")
+    assert len(answer["summary"].splitlines()) == 5
+    for group in context["eventPacket"].values():
+        assert all(raw[x["start"]:x["end"]] == x["text"] for x in group)
+
+
+def test_event_first_rejects_free_prose_and_uncited_ids_without_legacy_fallback():
+    sent = []
+    outputs = [
+        {"summary": "Unsupported 80 billion won outcome."},
+        {"actorAction": ["F999"], "eventStatus": [], "conditions": []},
+    ]
+
+    def response(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"message": {"content": json.dumps(outputs[len(sent) - 1])}})
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(response)) as client,
+        pytest.raises(AnswerError, match="EVENT_PACKET_EVIDENCE"),
+    ):
+        ask_gemma(client, "gemma4:e2b", {
+            "article": {}, "body": "위원회가 다음 회의에서 심사를 진행할 예정이다.",
+            "bodyTruncated": False,
+        }, news_understanding_only=True)
+    assert len(sent) == 2
+    assert all("summary" not in payload["format"]["properties"] for payload in sent)
+
+
+def test_event_first_keeps_unknowns_unknown_without_a_model_paraphrase():
+    def response(_request):
+        return httpx.Response(200, json={"message": {"content": json.dumps(
+            {"actorAction": [], "eventStatus": [], "conditions": []},
+        )}})
+
+    with httpx.Client(transport=httpx.MockTransport(response)) as client:
+        answer = ask_gemma(client, "gemma4:e2b", {
+            "article": {"title": "미확인"}, "body": "숫자가 확인되지 않았다는 설명만 있었다. 문장이 잘려",
+            "bodyTruncated": True,
+        }, news_understanding_only=True)
+    assert answer["_newsUnderstanding"]["summaryOrigin"] == "ABSTAINED"
+    assert answer["_newsUnderstanding"]["sourceExcerptLimited"]
+    assert "보류" in answer["summary"] and "문장이 잘려" not in answer["summary"]
+
+
+def test_event_packet_requires_core_and_rejects_source_offset_mismatch():
+    from tris_market_event_intelligence.news_understanding_evidence import verify_event_selection
+
+    span = {"id": "F1", "start": 0, "end": 5, "text": "ABCDE"}
+    with pytest.raises(ValueError, match="EVENT_PACKET_CORE_MISSING"):
+        verify_event_selection(
+            {"actorAction": [], "eventStatus": [], "conditions": ["F1"]}, [span], body="ABCDE",
+        )
+    with pytest.raises(ValueError, match="EVENT_PACKET_SOURCE_MISMATCH"):
+        verify_event_selection(
+            {"actorAction": ["F1"], "eventStatus": [], "conditions": []}, [span], body="ABCDF",
+        )

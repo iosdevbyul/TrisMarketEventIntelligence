@@ -51,11 +51,48 @@ def _zdnet_rail_end(body: str, start: int) -> int | None:
     return position
 
 
+# Hankyung's flattened footer is a numbered card rail, bounded by ad labels.
+# Each observed card has a clipped blurb and a separate publication timestamp.
+_HANKYUNG_ARTICLE = re.compile(r"/article/[0-9]+/?")
+_HANKYUNG_HEADING = re.compile(r"(?<!\S)ADVERTISEMENT 관련 뉴스(?=\s)")
+_HANKYUNG_CARD = re.compile(
+    r"\s+(?P<number>[123])\s+(?P<blurb>[^\n]{1,600}?)\.\.\.\s+"
+    r"(?P<stamp>(?:19|20)[0-9]{2}\.[0-9]{2}\.[0-9]{2}) "
+    r"(?:[01][0-9]|2[0-3]):[0-5][0-9](?=\s)"
+)
+
+
+def _without_hankyung_footer(body: str) -> str:
+    heading = list(_HANKYUNG_HEADING.finditer(body))
+    if len(heading) != 1:
+        return body
+    start, position = heading[0].span()
+    for number in ("1", "2", "3"):
+        card = _HANKYUNG_CARD.match(body, position)
+        if card is None or card["number"] != number or "ADVERTISEMENT" in card["blurb"]:
+            return body
+        try:
+            date.fromisoformat(card["stamp"].replace(".", "-"))
+        except ValueError:
+            return body
+        position = card.end()
+    # A complete footer ends the saved article. Never delete what could be a
+    # later substantive paragraph merely because it follows a related-news label.
+    end = re.fullmatch(r"\s+ADVERTISEMENT(?P<tail>\s*)", body[position:])
+    if end is None:
+        return body
+    stop = position + end.start("tail")
+    return body[:start] + "\n" * (stop - start) + body[stop:]
+
+
 def without_related_article_rails(body: str, *, url: str) -> str:
     """Mask only an observed, dated widget, preserving all other source offsets."""
-    if "관련기사" not in body:
+    if "관련기사" not in body and "ADVERTISEMENT 관련 뉴스" not in body:
         return body
     page = urlsplit(url)
+    if (page.scheme == "https" and page.hostname in {"hankyung.com", "www.hankyung.com"}
+            and _HANKYUNG_ARTICLE.fullmatch(page.path)):
+        return _without_hankyung_footer(body)
     if (page.scheme != "https" or page.hostname not in {"zdnet.co.kr", "www.zdnet.co.kr"}
             or page.path.rstrip("/") != "/view"):
         return body

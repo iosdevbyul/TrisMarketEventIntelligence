@@ -2,7 +2,10 @@ import hashlib
 
 import pytest
 
-from tris_market_event_intelligence.news_content_quality import classify
+from tris_market_event_intelligence.news_content_quality import (
+    classify,
+    without_related_article_rails,
+)
 from tris_market_event_intelligence.source_article_content import extract_html
 
 
@@ -67,3 +70,41 @@ def test_asiaeconomy_uses_semantic_body_not_recommendations_before_or_after():
     assert body == "금리 동결."
     missing, _ = extract_html(recommendation.encode(), url, source="asiaeconomy_all")
     assert missing == ""
+
+
+_HANKYUNG_URL = "https://www.hankyung.com/article/202701018182"
+_HANKYUNG_FOOTER = (
+    "ADVERTISEMENT 관련 뉴스 "
+    "1 다른 분야 행사 주최측은 40명이라고 설명... 2027.01.02 07:00 "
+    "2 별개 조사의 결과는 19%로 집계됐어... 2027.01.01 18:10 "
+    "3 관련 없는 규정 시행 날짜도 공개... 2026.12.31 15:20 ADVERTISEMENT"
+)
+
+
+def test_hankyung_bounded_footer_is_masked_without_moving_body_offsets():
+    prose = "원문 첫 문단. 핵심 회의는 12명 참석으로 끝났다. "
+    body = prose + _HANKYUNG_FOOTER + "  "
+    assert without_related_article_rails(body, url=_HANKYUNG_URL) == (
+        prose + "\n" * len(_HANKYUNG_FOOTER) + "  "
+    )
+    assert classify(body, url=_HANKYUNG_URL) == "TEXT_CANDIDATE"
+    assert classify(_HANKYUNG_FOOTER, url=_HANKYUNG_URL) == "RELATED_ARTICLES_ONLY"
+
+
+@pytest.mark.parametrize("body", [
+    "편집자는 관련 뉴스 1건을 확인했다. 2027.01.02 07:00 열린 회의에 참석했다.",
+    _HANKYUNG_FOOTER.replace(" 3 관련", " 2 관련"),
+    _HANKYUNG_FOOTER.replace("2027.01.02", "2027.02.30"),
+    _HANKYUNG_FOOTER + " 그 뒤 발표한 별도의 조사에서 31%가 확인됐다.",
+    _HANKYUNG_FOOTER.removesuffix(" ADVERTISEMENT"),
+])
+def test_hankyung_ambiguous_footer_or_real_prose_is_untouched(body):
+    assert without_related_article_rails(body, url=_HANKYUNG_URL) == body
+
+
+@pytest.mark.parametrize("url", [
+    "https://other.example/article/202701018182",
+    "https://www.hankyung.com/markets/202701018182",
+])
+def test_hankyung_footer_not_applied_to_other_sources_or_paths(url):
+    assert without_related_article_rails(_HANKYUNG_FOOTER, url=url) == _HANKYUNG_FOOTER
