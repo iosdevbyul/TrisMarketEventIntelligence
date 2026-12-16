@@ -22,7 +22,10 @@ from tris_market_event_intelligence.news_impact_target_policy import (
     target_error,
     target_key,
 )
-from tris_market_event_intelligence.news_understanding_evidence import form4_facts
+from tris_market_event_intelligence.news_understanding_evidence import (
+    grounded_summary,
+    source_facts,
+)
 
 MODEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$")
 SYSTEM = """You analyze original financial news using ONLY numbered source excerpts.
@@ -156,10 +159,20 @@ def ask_gemma(client: httpx.Client, model: str, request: dict, *, recovery: bool
         "bodyTruncated": request["bodyTruncated"],
         "warning": "Choose evidence_id only; exact quotes are attached by Python",
     }
-    form4 = form4_facts(body, source=article.get("source", ""),
-                        truncated=request["bodyTruncated"])
-    if form4:
-        payload["form4Facts"] = form4
+    facts = source_facts(body, source=article.get("source", ""),
+                         truncated=request["bodyTruncated"])
+    if facts.get("kind") == "FORM4_TRANSACTIONS":
+        payload["form4Facts"] = facts["transactions"][:8]
+        payload["form4FilingHeader"] = {
+            k: facts[k] for k in ("issuer", "reportingPerson", "transactionCount")
+        }
+    elif facts.get("kind") == "SURVEY_EXCERPTS":
+        payload["surveyEvidence"] = {
+            "sampleQuotes": [entry["text"] for entry in facts["reportedSamples"]],
+            "literalMeasurements": [entry["text"] for entry in facts["measurements"]],
+        }
+    elif facts.get("kind") == "EVENT_EXCERPTS":
+        payload["originalQualifiers"] = [entry["text"] for entry in facts["statements"]]
     if recovery:
         payload["warning"] += "; return at most three material impacts, each with short reasoning"
     user_message = json.dumps(payload, ensure_ascii=False)
@@ -207,7 +220,19 @@ def ask_gemma(client: httpx.Client, model: str, request: dict, *, recovery: bool
             content = result["message"]["content"]
             if not isinstance(content, str) or not content.strip():
                 raise AnswerError("MODEL_CONTENT_EMPTY")
-            return validate_answer(content, evidence)
+            answer = validate_answer(content, evidence)
+            # A model in JSON recovery mode cannot supply or spoof this layer.
+            answer.pop("_newsUnderstanding", None)
+            if facts:
+                grounded = grounded_summary(facts)
+                answer["_newsUnderstanding"] = {
+                    "sourceFacts": facts,
+                    "modelSummary": answer["summary"],
+                    "summaryOrigin": "SOURCE_FACTS" if grounded is not None else "MODEL",
+                }
+                if grounded is not None:
+                    answer["summary"] = grounded
+            return answer
         except (ValueError, KeyError, TypeError) as exc:
             last_error = result_error(exc)
     raise AnswerError(last_error)
