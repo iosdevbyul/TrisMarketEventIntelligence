@@ -171,6 +171,14 @@ def ask_gemma(client: httpx.Client, model: str, request: dict, *, recovery: bool
             "sampleQuotes": [entry["text"] for entry in facts["reportedSamples"]],
             "literalMeasurements": [entry["text"] for entry in facts["measurements"]],
         }
+    elif facts.get("kind") in {"MOCK_APPLICATION_EXCERPTS", "KRW_EXCERPTS"}:
+        payload["literalNumericStatements"] = [
+            entry["text"] for entry in facts["statements"][:4]
+        ]
+        payload["warning"] += (
+            "; keep the original number and unit; do not translate Korean units or combine "
+            "whole-population and subgroup statistics. Mock application counts are not actual admissions."
+        )
     elif facts.get("kind") == "EVENT_EXCERPTS":
         payload["originalQualifiers"] = [entry["text"] for entry in facts["statements"]]
     if recovery:
@@ -224,7 +232,7 @@ def ask_gemma(client: httpx.Client, model: str, request: dict, *, recovery: bool
             # A model in JSON recovery mode cannot supply or spoof this layer.
             answer.pop("_newsUnderstanding", None)
             if facts:
-                grounded = grounded_summary(facts)
+                grounded = grounded_summary(facts, draft=answer["summary"])
                 answer["_newsUnderstanding"] = {
                     "sourceFacts": facts,
                     "modelSummary": answer["summary"],

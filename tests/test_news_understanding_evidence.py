@@ -174,9 +174,9 @@ def test_survey_percentages_are_source_bound_and_not_inferred_to_share_a_populat
     assert facts["kind"] == "SURVEY_EXCERPTS"
     measurements = facts["measurements"]
     assert [i["comparisonStatus"] for i in measurements if "comparisonStatus" in i] == [
-        "MATCHING_NEIGHBOUR", "BASIS_UNRESOLVED",
+        "BASIS_UNRESOLVED", "BASIS_UNRESOLVED",
     ]
-    assert measurements[1]["basisStatement"]["text"].endswith("52.5%였다.")
+    assert "basisStatement" not in measurements[1]
     assert measurements[-1]["text"] == "서비스를 쓰는 사람 중 7%는 매일 쓴다."
     assert all(original[x["start"]:x["end"]] == x["text"]
                for x in measurements + facts["reportedSamples"])
@@ -224,3 +224,142 @@ def test_wrong_survey_model_summary_does_not_replace_authoritative_population_te
     assert "응답자의 43%는 찬성했다" in result["summary"]
     assert "기술을 이미 쓰는 사람 중 반대는 9%" in result["summary"]
     assert hallucination not in result["summary"]
+
+
+@pytest.mark.parametrize(("old_population", "old_metric", "direction", "expected"), [
+    ("adult commuters", "favored lower ferry fares", "higher", "SOURCE_IDENTIFIED_BASIS"),
+    ("student commuters", "favored lower ferry fares", "higher", "BASIS_UNRESOLVED"),
+    ("adult commuters", "favored longer bike lanes", "higher", "BASIS_UNRESOLVED"),
+    ("adult commuters", "favored lower ferry fares", "lower", "BASIS_UNRESOLVED"),
+])
+def test_survey_requires_explicit_same_question_and_population(old_population, old_metric,
+                                                              direction, expected):
+    book = (
+        "A poll surveyed adult commuters. The survey repeated several questions. "
+        "Among adult commuters, 58% favored lower ferry fares. "
+        f"Last year, among {old_population}, 48% {old_metric}; "
+        f"the current rate is 10 percentage points {direction}."
+    )
+    facts = source_facts(book, source="news", truncated=False)
+    current, before = facts["measurements"]
+    assert before["comparisonStatus"] == expected
+    if expected == "SOURCE_IDENTIFIED_BASIS":
+        assert before["basisStatement"]["text"] == current["text"]
+        assert before["priorPeriodText"] == "Last year"
+    else:
+        assert "basisStatement" not in before
+    assert book[before["start"]:before["end"]] == before["text"]
+
+
+def test_krw_extracts_explicit_source_scale_compounds_and_decimals_only():
+    body = (
+        "재단은 계획을 확정했다. 전체 사업비는 2조 3,405억 6천2백만 900원이다. "
+        "소액 사업에는 1억2천만원과 1.75억 원을 책정했다. 950원은 건별 수수료다. "
+        "달러 2백만과 32%, 1,20억원, 6억원원, 3억 2억 원은 별개 표기다. "
+        "과거 6.4%는 비교 값이다."
+    )
+    facts = source_facts(body, source="news", truncated=False)
+    assert facts["kind"] == "KRW_EXCERPTS"
+    amounts = [(span, value) for span in facts["statements"] for value in span["amounts"]]
+    assert [(value["text"], value["amountWon"]) for _, value in amounts] == [
+        ("2조 3,405억 6천2백만 900원", "2340562000900"), ("1억2천만원", "120000000"),
+        ("1.75억 원", "175000000.00"), ("950원", "950"),
+    ]
+    for span, value in amounts:
+        assert value["currency"] == "KRW"
+        assert body[span["start"]:span["end"]] == span["text"]
+        assert span["text"][value["start"]:value["end"]] == value["text"]
+
+
+def test_unrelated_plain_amount_and_percent_do_not_trigger_krw_summary():
+    body = "영화관 표는 9000원이고 관객의 60%가 좌석을 고를 수 있다. 다음달에는 재검토할 계획이다."
+    facts = source_facts(body, source="news", truncated=False)
+    assert facts.get("kind") != "KRW_EXCERPTS"
+
+
+@pytest.mark.parametrize(("model_amount", "origin"), [
+    ("₩23 billion", "SOURCE_FACTS"),
+    ("57 billion won", "SOURCE_FACTS"),
+    ("57 billion South Korean won", "SOURCE_FACTS"),
+    ("310억 원", "SOURCE_FACTS"),
+    ("KRW 3.1 billion", "MODEL"),
+    ("5.7 billion won", "MODEL"),
+    ("31억 원", "MODEL"),
+    ("currency not stated", "MODEL"),
+])
+def test_unverified_krw_output_falls_back_to_exact_source_and_plan(model_amount, origin):
+    text = (
+        "새빛재단은 교육을 위한 기금 계획을 발표했다. "
+        "기금 계획에는 나래사 31억 원과 지음사 57억원의 지원 계획이 포함됐다. "
+        "이사회에서 승인할 예정이다."
+    )
+    draft = f"The plan reports {model_amount}."
+    logged = []
+
+    def response(request):
+        logged.append(json.loads(request.content))
+        return httpx.Response(200, json={"message": {"content": json.dumps(
+            {"summary": draft, "limitations": "", "impacts": []},
+        )}})
+
+    with httpx.Client(transport=httpx.MockTransport(response)) as client:
+        result = ask_gemma(client, "gemma4:e2b", {
+            "article": {"source": "news"}, "body": text, "bodyTruncated": False,
+        })
+    assert result["_newsUnderstanding"]["modelSummary"] == draft
+    assert result["_newsUnderstanding"]["summaryOrigin"] == origin
+    if origin == "SOURCE_FACTS":
+        assert model_amount not in result["summary"]
+        assert "나래사 31억 원과 지음사 57억원" in result["summary"]
+        assert "승인할 예정이다" in result["summary"]
+    else:
+        assert result["summary"] == draft
+    payload = json.loads(logged[0]["messages"][1]["content"])
+    assert all(x in text for x in payload["literalNumericStatements"])
+
+
+def test_mock_application_excerpts_keep_subgroup_whole_pool_and_years_but_not_admissions():
+    text = (
+        "2025·2026학년도 모의 지원 데이터를 집계했다. "
+        "의학 계열 모의 지원 건수는 2025학년도 225건에서 2026학년도 270건으로 20% 늘었다. "
+        "전체 정시 모의지원은 같은 기간 2600건에서 2730건으로 5% 늘었다. "
+        "현재 실제 선발 정원은 의학계열 30명이다. 옆 대학의 실제 지원 건수는 520건이었다."
+    )
+    hallucination = "전체 실제 등록이 225건에서 270건으로 20% 늘었다."
+
+    def response(_request):
+        return httpx.Response(200, json={"message": {"content": json.dumps(
+            {"summary": hallucination, "limitations": "", "impacts": []},
+        )}})
+
+    with httpx.Client(transport=httpx.MockTransport(response)) as client:
+        result = ask_gemma(client, "gemma4:e2b", {
+            "article": {"source": "news"}, "body": text, "bodyTruncated": False,
+        })
+    facts = result["_newsUnderstanding"]["sourceFacts"]
+    assert facts["kind"] == "MOCK_APPLICATION_EXCERPTS"
+    assert result["_newsUnderstanding"]["modelSummary"] == hallucination
+    assert result["_newsUnderstanding"]["summaryOrigin"] == "SOURCE_FACTS"
+    assert "의학 계열 모의 지원 건수는 2025학년도 225건에서 2026학년도 270건으로 20%" in result["summary"]
+    assert "전체 정시 모의지원은 같은 기간 2600건에서 2730건으로 5%" in result["summary"]
+    assert "정원은" not in result["summary"] and "520건" not in result["summary"]
+    assert all(text[x["start"]:x["end"]] == x["text"] for x in facts["statements"])
+
+
+def test_generic_adjacent_application_rates_are_not_given_mock_scope():
+    text = "지난해 모의지원에 80명이 참가했다. 실제 지원 인원은 150명으로 20% 줄어들었다."
+    facts = source_facts(text, source="news", truncated=False)
+    assert facts.get("kind") != "MOCK_APPLICATION_EXCERPTS"
+
+
+def test_krw_ranges_and_truncated_trailing_money_do_not_become_verified_amounts():
+    body = (
+        "정정한 예산은 -18억 원이다. 목표 범위는 3 ~ 7억 원으로 발표했다. "
+        "추가 금액 25억 원은 최종 선"
+    )
+    facts = source_facts(body, source="news", truncated=True)
+    assert facts["kind"] == "KRW_EXCERPTS"
+    amounts = [value for span in facts["statements"] for value in span["amounts"]]
+    assert [(value["text"], value["amountWon"]) for value in amounts] == [
+        ("-18억 원", "-1800000000"),
+    ]

@@ -1,9 +1,9 @@
-"""Literal facts from one supported SEC Form 4 text representation."""
+"""Extract bounded, literal news facts without guessing their relationships."""
 
 from __future__ import annotations
 
 import re
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 _PREFIX = "/ownershipDocument/"
 _FORM = re.compile(r"^/ownershipDocument/documentType: 4(?:/A)?[ \t]*\r?$", re.MULTILINE)
@@ -82,8 +82,53 @@ _CHANGE = re.compile(
     r"the previous quarter)(?: ago)?)\b",
     re.IGNORECASE,
 )
-_UP = re.compile(r"높(?:다|았다)|늘(?:었다|어났다)|상승|higher|rose|increase", re.IGNORECASE)
-_DOWN = re.compile(r"낮(?:다|았다)|줄(?:었다|어들었다)|하락|lower|fell|decreas", re.IGNORECASE)
+# Only link separate statements in one explicit and repeatable source form.
+# A nearby number, even one with exact arithmetic, supplies no question or population.
+_EN_SCOPED_RATE = re.compile(
+    r"among (?P<population>[^,.;:]{3,100}), "
+    r"(?P<rate>[0-9]+(?:\.[0-9]+)?)% (?P<metric>[^,.;:]{3,140})",
+    re.IGNORECASE,
+)
+_EN_RECONCILIATION = re.compile(
+    r"the current rate is (?P<delta>[0-9]+(?:\.[0-9]+)?) "
+    r"percentage points? (?P<direction>higher|lower)\.?",
+    re.IGNORECASE,
+)
+_MOCK = re.compile(r"모의\s*지원|\bmock (?:college |university )?applications?\b", re.IGNORECASE)
+_MOCK_COUNT = re.compile(
+    r"[0-9](?:\s*만\s*[0-9,]+)?\s*(?:건|명)(?=$|[^가-힣]|[이은을의으로에가과])|"
+    r"\b[0-9][0-9,]* (?:mock applications|mock applicants)\b", re.IGNORECASE,
+)
+
+_ACTUAL_ADMISSIONS = re.compile(
+    r"(?:실제|최종)\s*(?:(?:정시|대입)\s*)?(?:지원|접수|합격|등록|모집)|"
+    r"\bactual (?:applications|admissions|enrollment)\b", re.IGNORECASE,
+)
+_ACADEMIC_PERIOD = re.compile(r"[0-9]{4}\s*학년도|\bacademic year [0-9]{4}\b", re.IGNORECASE)
+
+# The broad match intentionally keeps malformed compounds together; the stricter
+# component parser rejects them rather than interpreting a valid-looking suffix.
+_AMOUNT_NUM = r"[0-9][0-9,]*(?:\.[0-9]+)?"
+_KRW_BIG = {"조": 10**12, "억": 10**8, "만": 10**4}
+_KRW_SMALL = {"천": 10**3, "백": 100, "십": 10}
+_KRW_TOKEN = re.compile(rf"{_AMOUNT_NUM}|[조억만천백십]|[ \t]+")
+_WON = re.compile(
+    r"(?<![0-9A-Za-z.,~∼–—−+\-])(?P<sign>[+−-]?)(?P<parts>[0-9][0-9., \t조억만천백십]{0,93})원"
+    r"(?![0-9A-Za-z원])"
+)
+_RANGE_LEFT = re.compile(r"[0-9조억만천백십]\s*[~∼–—-]\s*$")
+_KRW_PLAN = re.compile(
+    r"예정|계획|제안|확정|목표|\b(?:intends|planned|pending|targets?)\b", re.IGNORECASE,
+)
+_AMT_VALID = re.compile(r"(?:[0-9]{1,3}(?:,[0-9]{3}){1,5}|[0-9]{1,16})(?:\.[0-9]{1,6})?")
+_WESTERN_WON = re.compile(
+    rf"(?<![0-9A-Za-z.,+−-])(?:(?P<prefixSign>[+−-]?)(?:₩|KRW)\s*"
+    rf"(?P<leading>[+−-]?{_AMOUNT_NUM})"
+    rf"(?:\s*(?P<leadingScale>trillion|billion|million|thousand)\b)?|"
+    rf"(?P<trailing>[+−-]?{_AMOUNT_NUM})(?:\s*(?P<trailingScale>trillion|billion|million|thousand))?"
+    r"[-\s]*(?:KRW|(?:(?:South )?Korean )?won)\b)", re.IGNORECASE,
+)
+_WESTERN_SCALE = {"trillion": 10**12, "billion": 10**9, "million": 10**6, "thousand": 1000}
 _EVENT = re.compile(
     r"승인받|시험계획|허가|시행|상임위|확정|제안|추진 중|계획이다|아직|전망|"
     r"\b(?:approved|cleared|pending|proposal|not yet|intends|expects)\b",
@@ -111,12 +156,25 @@ def _rates(text: str) -> list[dict[str, str]]:
     )} for m in _RATE.finditer(text)]
 
 
-def survey_evidence(body: str) -> dict:
-    """Return original statements; compare periods only with a unique, reconciled base.
+def _explicit_comparison(previous: str, prior_clause: str) -> bool:
+    if len(previous) > 420:
+        return False
+    first, sep, change = prior_clause.strip().lstrip(",").partition(";")
+    current = _EN_SCOPED_RATE.fullmatch(previous.rstrip("."))
+    past = _EN_SCOPED_RATE.fullmatch(first.strip())
+    reconciled = _EN_RECONCILIATION.fullmatch(change.strip())
+    if not (current and sep and past and reconciled):
+        return False
+    for key in ("population", "metric"):
+        if current[key].casefold().split() != past[key].casefold().split():
+            return False
+    delta = Decimal(current["rate"]) - Decimal(past["rate"])
+    signed = Decimal(reconciled["delta"]) * (1 if reconciled["direction"].lower() == "higher" else -1)
+    return delta != 0 and delta == signed
 
-    The reported sample is a separate quotation, not the assumed denominator
-    for every response. In particular, a subset is never expanded to all voters.
-    """
+
+def survey_evidence(body: str) -> dict:
+    """Return original statements, with no guessed joint population or period."""
     signals = len(_SURVEY.findall(body))
     if not signals:
         return {}
@@ -135,24 +193,129 @@ def survey_evidence(body: str) -> dict:
         if period and any(i["unit"] == "PERCENTAGE_POINT" for i in values):
             measurement["comparisonStatus"] = "BASIS_UNRESOLVED"
             last_span = clauses[index - 1] if index else {}
-            previous = _rates(str(last_span.get("text", "")))
-            percent = [i for i in values if i["unit"] == "PERCENT"]
-            points = [i for i in values if i["unit"] == "PERCENTAGE_POINT"]
-            if (len(last_span.get("text", "")) <= 420 and len(previous) == len(percent)
-                    == len(points) == 1 and previous[0]["unit"] == "PERCENT"):
-                delta = Decimal(previous[0]["value"]) - Decimal(percent[0]["value"])
-                magnitude = abs(Decimal(points[0]["value"]))
-                up, down = bool(_UP.search(line)), bool(_DOWN.search(line))
-                if (abs(delta) == magnitude and ((delta > 0 and up and not down)
-                                                 or (delta < 0 and down and not up))):
-                    measurement["comparisonStatus"] = "MATCHING_NEIGHBOUR"
-                    measurement["priorPeriodText"] = period.group("period")
-                    measurement["basisStatement"] = last_span
+            if _explicit_comparison(str(last_span.get("text", "")), line[period.end():]):
+                measurement["comparisonStatus"] = "SOURCE_IDENTIFIED_BASIS"
+                measurement["priorPeriodText"] = period.group("period")
+                measurement["basisStatement"] = last_span
         measurements.append(measurement)
     if len(measurements) < 2:
         return {}
     return {"kind": "SURVEY_EXCERPTS", "measurements": measurements[:12],
             "reportedSamples": sample[:3], "additionalMeasurementsOmitted": len(measurements) > 12}
+
+
+def _mock_application_evidence(body: str) -> dict:
+    # A sentence must itself label the activity as mock. Do not inherit that
+    # status onto later clauses documenting actual openings or accepted applicants.
+    spans = [span for span in _clauses(body) if len(line := str(span["text"])) <= 420
+             and _MOCK.search(line) and not _ACTUAL_ADMISSIONS.search(line)]
+    matches = [span for span in spans if _MOCK_COUNT.search(str(span["text"]))]
+    if len(matches) < 2 or not any(_rates(str(span["text"])) for span in matches):
+        return {}
+    # Include any earlier explicitly named academic period without assigning
+    # it to a measurement that the source has not linked.
+    period = next((span for span in spans if span["start"] < matches[0]["start"]
+                   and _ACADEMIC_PERIOD.search(str(span["text"]))), None)
+    return {"kind": "MOCK_APPLICATION_EXCERPTS",
+            "statements": ([period] if period else []) + matches[:6]}
+
+
+def _won_number(parts: str) -> Decimal | None:
+    tokens = [match[0] for match in _KRW_TOKEN.finditer(parts) if match[0].strip()]
+    if "".join(tokens) != parts.replace(" ", "").replace("\t", ""):
+        return None
+    if sum(token[0].isdigit() for token in tokens) > 1 and any("." in t for t in tokens):
+        return None
+    total, group, pending = Decimal(0), Decimal(0), None
+    big_limit, small_limit = 10**13, 10**4
+    for token in tokens:
+        if _AMT_VALID.fullmatch(token):
+            if pending is not None:
+                return None
+            pending = Decimal(token.replace(",", ""))
+        elif token in _KRW_SMALL:
+            weight = _KRW_SMALL[token]
+            if pending is None or weight >= small_limit or pending > 9:
+                return None
+            group += pending * weight
+            pending, small_limit = None, weight
+        elif token in _KRW_BIG:
+            weight = _KRW_BIG[token]
+            component = group + (pending or 0)
+            if (weight >= big_limit or pending is None and not group
+                    or pending is not None and group and pending >= small_limit
+                    or total and component * weight >= big_limit):
+                return None
+            total += component * weight
+            group, pending, big_limit, small_limit = Decimal(0), None, weight, 10**4
+        else:
+            return None
+    if pending is not None and (group and pending >= small_limit or total and pending >= big_limit):
+        return None
+    return total + group + (pending or 0)
+
+
+def _krw_values(text: str) -> list[dict]:
+    found = []
+    for match in _WON.finditer(text):
+        if _RANGE_LEFT.search(text[max(0, match.start() - 16):match.start()]):
+            continue
+        with localcontext() as context:
+            context.prec = 48
+            amount = _won_number(match["parts"])
+            if amount is not None and match["sign"] in {"-", "−"}:
+                amount = -amount
+        if amount is not None:
+            found.append({"start": match.start(), "end": match.end(), "text": match[0],
+                          "currency": "KRW", "amountWon": format(amount, "f"),
+                          "scaled": any(c in _KRW_BIG or c in _KRW_SMALL for c in match["parts"])})
+    return found
+
+
+def _krw_evidence(body: str) -> dict:
+    clauses = _clauses(body)
+    statements = []
+    for span in clauses:
+        line = str(span["text"])
+        if len(line) > 420:
+            continue
+        amounts = _krw_values(line)
+        if amounts:
+            statements.append({**span, "amounts": amounts})
+    if not any(a["scaled"] for span in statements for a in span["amounts"]):
+        return {}
+    # Keep timing/plan qualification intact. These are exact quotes, not proof
+    # that a different statement or amount has the same scope.
+    head = [span for span in clauses[:2] if len(str(span["text"])) <= 420]
+    qualifiers = [span for span in clauses if len(line := str(span["text"])) <= 420
+                  and _KRW_PLAN.search(line)][:6]
+    return {
+        "kind": "KRW_EXCERPTS", "statements": statements[:8],
+        "context": sorted({span["start"]: span for span in head + qualifiers}.values(),
+                          key=lambda span: span["start"]),
+        "amountStatementsOmitted": len(statements) > 8,
+    }
+
+
+def _unsupported_draft_krw(draft: str, facts: dict) -> bool:
+    known = {Decimal(value["amountWon"])
+             for span in facts["statements"] for value in span["amounts"]}
+    if any(Decimal(value["amountWon"]) not in known for value in _krw_values(draft)):
+        return True
+    for match in _WESTERN_WON.finditer(draft):
+        number = match["leading"] or match["trailing"]
+        scale = (match["leadingScale"] or match["trailingScale"] or "").lower()
+        sign = match["prefixSign"] or ""
+        digits = number.lstrip("+−-")
+        negative = sign in {"-", "−"} or number[0] in {"-", "−"}
+        if not _AMT_VALID.fullmatch(digits):
+            return True
+        with localcontext() as context:
+            context.prec = 48
+            normalized = Decimal(digits.replace(",", "")) * _WESTERN_SCALE.get(scale, 1)
+            if (normalized.copy_negate() if negative else normalized) not in known:
+                return True
+    return False
 
 
 def event_qualifiers(body: str) -> list[dict]:
@@ -188,7 +351,7 @@ def source_facts(body: str, *, source: str, truncated: bool) -> dict:
     if truncated:
         parts = _clauses(body)
         body = body[:int(parts[-2]["end"])] if len(parts) >= 2 else ""
-    facts = survey_evidence(body)
+    facts = _mock_application_evidence(body) or survey_evidence(body) or _krw_evidence(body)
     if facts:
         return {**facts, "truncatedExcerpt": truncated}
     qualifiers = event_qualifiers(body)
@@ -204,7 +367,7 @@ _KIND_LABEL = {
 }
 
 
-def grounded_summary(facts: dict) -> str | None:
+def grounded_summary(facts: dict, *, draft: str = "") -> str | None:
     """Deterministic factual rendering. No invented owner, issuer, period or qualifier."""
     if facts["kind"] == "FORM4_TRANSACTIONS":
         label = " · ".join(str(facts[k]) for k in ("issuer", "reportingPerson") if facts[k])
@@ -224,6 +387,15 @@ def grounded_summary(facts: dict) -> str | None:
         return f"{label + ': ' if label else ''}공시 거래 {len(rows)}건\n" + "\n".join(rows)
     if facts["kind"] == "FORM4_REVIEW_REQUIRED":
         return "공시의 거래 행을 확실히 확인할 수 없어 거래 유형과 건수 판단을 보류합니다."
+    if facts["kind"] == "MOCK_APPLICATION_EXCERPTS":
+        return "모의지원 수치 원문 발췌 (실제 지원·등록과 다름)\n" + "\n".join(
+            str(span["text"]) for span in facts["statements"]
+        )
+    if facts["kind"] == "KRW_EXCERPTS" and _unsupported_draft_krw(draft, facts):
+        by_offset = {span["start"]: span["text"] for span in facts["context"] + facts["statements"]}
+        return "금액과 관련 조건 원문 발췌\n" + "\n".join(
+            str(by_offset[offset]) for offset in sorted(by_offset)
+        )
     if facts["kind"] == "SURVEY_EXCERPTS":
         lines = [str(item["text"]) for item in facts["reportedSamples"]]
         quoted = set(lines)
