@@ -145,6 +145,9 @@ class ArticleParser(HTMLParser):
                 } or (attributes.get("id") or "").startswith("dablewidget_")
             )
         )
+        if (self.source == "asiaeconomy_all" and tag not in self.VOID_TAGS
+                and "article-aside__section" in (attributes.get("class") or "").split()):
+            excluded = True
         if excluded:
             self.ignored += 1
         region: int | None = None
@@ -152,7 +155,8 @@ class ArticleParser(HTMLParser):
             classes = set((attributes.get("class") or "").split())
             identifier = attributes.get("id") or ""
             role = attributes.get("role") or ""
-            if self.source == "edaily_all" and "articleBody" in (attributes.get("itemprop") or "").split():
+            if (self.source in {"edaily_all", "asiaeconomy_all"}
+                    and "articleBody" in (attributes.get("itemprop") or "").split()):
                 priority = 6
             elif self.source == "zdnet_kr" and identifier == "articleBody":
                 priority = 5
@@ -220,7 +224,7 @@ def extract_html(payload: bytes, page_url: str, *, source: str | None = None) ->
         (priority, re.sub(r"\s+", " ", " ".join(parts)).strip())
         for priority, parts in parser.regions
     ]
-    if source == "edaily_all":
+    if source in {"edaily_all", "asiaeconomy_all"}:
         # Fail closed rather than admitting surrounding page furniture.
         # The observed publisher semantic body must be present and usable.
         candidates = [item for item in candidates if item[0] == 6]

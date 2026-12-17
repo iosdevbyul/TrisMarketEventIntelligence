@@ -8,10 +8,11 @@ import re
 import sqlite3
 from collections import Counter
 from contextlib import closing
+from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
 
-POLICY = "content_quality_v1"
+POLICY = "content_quality_v2"
 _BLOCK = re.compile(
     r"^(?:close|loading|advertisement|subscribe|sign in|log in|"
     r"not enough text|summary only|only a title|read more|watch the video|"
@@ -23,6 +24,94 @@ _ACCESS = re.compile(
     r"subscribe to (?:read|continue)|sign in to (?:read|continue)|"
     r"access to this (?:page|article) is denied|로그인 후|구독 후)", re.IGNORECASE,
 )
+
+
+# ZDNet's flattened article view has a dedicated heading and four consecutive
+# headline + YYYY.MM.DD entries. A bare "related article" mention is not a rail.
+_ZDNET_RAIL = re.compile(r"(?<!\S)관련기사(?=\s)")
+_ZDNET_DATE = re.compile(r"(?<!\S)((?:19|20)[0-9]{2}\.[0-9]{2}\.[0-9]{2})(?=\s|$)")
+_PROSE_BREAK = re.compile(r"\n\s*\n|(?<!\.)\.(?!\.)\s+\S")
+
+
+def _zdnet_rail_end(body: str, start: int) -> int | None:
+    position = start
+    for _ in range(4):
+        stamp = _ZDNET_DATE.search(body, position, position + 180)
+        if stamp is None or (stamp.end() < len(body) and not body[stamp.end()].isspace()):
+            return None
+        headline = body[position:stamp.start()].strip()
+        if (not any(char.isalpha() for char in headline)
+                or _PROSE_BREAK.search(headline) or _ZDNET_RAIL.search(headline)):
+            return None
+        try:
+            date.fromisoformat(stamp[1].replace(".", "-"))
+        except ValueError:
+            return None
+        position = stamp.end()
+    return position
+
+
+# Hankyung's flattened footer is a numbered card rail, bounded by ad labels.
+# Each observed card has a clipped blurb and a separate publication timestamp.
+_HANKYUNG_ARTICLE = re.compile(r"/article/[0-9]+/?")
+_HANKYUNG_HEADING = re.compile(r"(?<!\S)ADVERTISEMENT 관련 뉴스(?=\s)")
+_HANKYUNG_CARD = re.compile(
+    r"\s+(?P<number>[123])\s+(?P<blurb>[^\n]{1,600}?)\.\.\.\s+"
+    r"(?P<stamp>(?:19|20)[0-9]{2}\.[0-9]{2}\.[0-9]{2}) "
+    r"(?:[01][0-9]|2[0-3]):[0-5][0-9](?=\s)"
+)
+
+
+def _without_hankyung_footer(body: str) -> str:
+    heading = list(_HANKYUNG_HEADING.finditer(body))
+    if len(heading) != 1:
+        return body
+    start, position = heading[0].span()
+    for number in ("1", "2", "3"):
+        card = _HANKYUNG_CARD.match(body, position)
+        if card is None or card["number"] != number or "ADVERTISEMENT" in card["blurb"]:
+            return body
+        try:
+            date.fromisoformat(card["stamp"].replace(".", "-"))
+        except ValueError:
+            return body
+        position = card.end()
+    # A complete footer ends the saved article. Never delete what could be a
+    # later substantive paragraph merely because it follows a related-news label.
+    end = re.fullmatch(r"\s+ADVERTISEMENT(?P<tail>\s*)", body[position:])
+    if end is None:
+        return body
+    stop = position + end.start("tail")
+    return body[:start] + "\n" * (stop - start) + body[stop:]
+
+
+def without_related_article_rails(body: str, *, url: str) -> str:
+    """Mask only an observed, dated widget, preserving all other source offsets."""
+    if "관련기사" not in body and "ADVERTISEMENT 관련 뉴스" not in body:
+        return body
+    page = urlsplit(url)
+    if (page.scheme == "https" and page.hostname in {"hankyung.com", "www.hankyung.com"}
+            and _HANKYUNG_ARTICLE.fullmatch(page.path)):
+        return _without_hankyung_footer(body)
+    if (page.scheme != "https" or page.hostname not in {"zdnet.co.kr", "www.zdnet.co.kr"}
+            or page.path.rstrip("/") != "/view"):
+        return body
+    parts = []
+    cursor = 0
+    for heading in _ZDNET_RAIL.finditer(body):
+        first = heading.start()
+        if first < cursor:
+            continue
+        # Require a section break. A mention in running prose or a quoted noun
+        # is not a heading even if the article later contains dotted dates.
+        prefix = body[:first].rstrip(" \t\"”’")
+        if prefix and not prefix.endswith((".", "!", "?", "。", "\n")):
+            continue
+        stop = _zdnet_rail_end(body, heading.end())
+        if stop is not None:
+            parts.extend((body[cursor:first], "\n" * (stop - first)))
+            cursor = stop
+    return "".join((*parts, body[cursor:])) if parts else body
 
 
 def media_page(url: str) -> bool:
@@ -40,11 +129,24 @@ def classify(body: object, *, url: str = "", title: str = "",
         return "DIGEST_MISMATCH"
     if sparse not in (None, "[]"):
         return "PARTIAL_CONTENT"
-    normalized = " ".join(body.split())
+    view = without_related_article_rails(body, url=url)
+    normalized = " ".join(view.split())
+    if not normalized and view != body:
+        return "RELATED_ARTICLES_ONLY"
     if not any(char.isalnum() for char in normalized):
         return "EMPTY_CONTENT"
     if _BLOCK.fullmatch(normalized) or _ACCESS.match(normalized):
         return "NO_INFORMATION"
+    # This publisher's recommendation rail was captured as an entire body.
+    # Require both shell markers and the known article page. Do not impose a
+    # minimum length, strip the original, or reject a story followed by a rail.
+    if (normalized.startswith("함께 보면 좋은 기사 ")
+            and normalized.endswith(" 새로보기")
+            and normalized.count("함께 보면 좋은 기사") == 1
+            and normalized.count("새로보기") == 1):
+        page = urlsplit(url)
+        if page.hostname == "view.asiae.co.kr" and page.path.startswith("/article/"):
+            return "RELATED_ARTICLES_ONLY"
     # Video descriptions are not transcripts. Do not infer completeness from
     # text volume; keep them for source review, including potential short alerts.
     if media_page(url):
