@@ -56,7 +56,7 @@ the application attaches the exact original text. Return JSON only."""
 
 
 def evidence_passages(body: str, *, max_items: int | None = None) -> list[dict[str, str]]:
-    """Bounded exact source spans. IDs are constructed by Python, not the LLM."""
+    """Exact source spans. IDs are constructed by Python, not the LLM."""
     pieces = [
         piece.strip() for piece in re.split(r"(?<=[.!?])\s+|\n+", body)
         if piece.strip()
@@ -67,7 +67,9 @@ def evidence_passages(body: str, *, max_items: int | None = None) -> list[dict[s
             fragment = piece[start:start + 280].strip()
             if fragment and fragment not in spans:
                 spans.append(fragment)
-    if max_items is not None and len(spans) > max_items:
+    if max_items == 1:
+        spans = spans[:1]
+    elif max_items is not None and len(spans) > max_items:
         indices = sorted({
             round(i * (len(spans) - 1) / (max_items - 1))
             for i in range(max_items)
@@ -295,7 +297,7 @@ def analyze(
                 continue
             body = article.pop("body")
             excerpt = body
-            truncated = len(body) > len(excerpt)
+            truncated = False
             request = {
                 "article": article,
                 "body": excerpt,
