@@ -186,11 +186,12 @@ Return only complete schema JSON, no markdown or reasoning transcript.
     settings = {
         "model": model, "stream": False,
         "format": dual_schema(list(evidence), [i["articleId"] for i in context]),
-        "options": {"temperature": 0, "seed": 20261123, "num_ctx": 8192, "num_predict": 2048},
+        "options": {"temperature": 0, "seed": 20261123, "num_ctx": max(8192, len(json.dumps([request, passages, context], ensure_ascii=False).encode("utf-8")) + 4096), "num_predict": 2048},
         "messages": [
             {"role": "system", "content": prompt},
             {"role": "user", "content": json.dumps({
                 "article": request["article"], "evidence": passages,
+                "body": request["body"],
                 "bodyTruncated": request["bodyTruncated"], "priorCandidates": context,
             }, ensure_ascii=False)},
         ],
@@ -286,7 +287,7 @@ def review_dual(
             "format": schema if attempt == 0 else "json",
             "options": {
                 "temperature": 0, "seed": 20261124 + attempt,
-                "num_ctx": 8192, "num_predict": 256,
+                "num_ctx": max(8192, len(messages[1]["content"].encode("utf-8")) + 4096), "num_predict": 256,
                 "repeat_penalty": 1.1,
             },
             "messages": messages,
