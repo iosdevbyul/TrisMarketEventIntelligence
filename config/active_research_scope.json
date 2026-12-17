@@ -4,7 +4,7 @@
   "mission": "Verify that the system understands original news before resuming economic-impact or market-direction work. This is a temporary active work scope, not an amendment to the project charter or a claim about forecast accuracy.",
   "decision": {
     "previous": "P2-prediction-error-correction",
-    "userApproval": "The repository owner explicitly authorized the news-understanding-only scope transition and the merge of this separate configuration-only change after successful required CI.",
+    "userApproval": "Owner explicitly requested removal of article character limits and correction of CI in the December 17 conversation.",
     "evidence": "The source-admission and factual interpretation changes are tracked in PR #342. Existing prediction, price and learning evidence remains unchanged.",
     "status": "News understanding is the only active task. Economic-impact and market-direction work is paused and is not accepted or completed by this transition."
   },
@@ -21,7 +21,8 @@
   ],
   "nonGoals": [
     "No economic-impact, future market-direction, price joins, training, model promotion, trading, broad collection redesign, or other project work.",
-    "No deployment or automatic merge of the implementation PR, changes to the verification workflow or scope checker, or edits to protected records or production databases."
+    "No deployment or automatic merge of the implementation PR, changes to the verification workflow or scope checker, or edits to protected records or production databases.",
+    "Changes to operational input paths are limited to preserving the full original article; no new economic or forecast functionality."
   ],
   "allowedPaths": [
     "src/tris_market_event_intelligence/gemma_original_article_batch_cli.py",
@@ -30,6 +31,8 @@
     "src/tris_market_event_intelligence/source_article_content.py",
     "tests/test_automatic_news_pipeline.py",
     "tests/test_news_content_quality.py",
-    "tests/test_news_understanding_evidence.py"
+    "tests/test_news_understanding_evidence.py",
+    "src/tris_market_event_intelligence/automatic_news_pipeline.py",
+    "src/tris_market_event_intelligence/event_aware_forecast.py"
   ]
 }
