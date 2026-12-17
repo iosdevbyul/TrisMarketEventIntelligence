@@ -47,12 +47,55 @@ NEUTRAL requires an explicit reason why effects are immaterial, and UNCERTAIN
 is appropriate when the evidence does not support a defensible direction.
 Include only material, distinct, source-supported targets, normally 0-3; do not
 fill a quota. When evidence is insufficient, use UNCERTAIN or impacts: [].
-For SEC filings, distinguish issuer disclosures from market direction. If contentScope
+For SEC filings, distinguish issuer disclosures from market direction.
+When form4SourceFacts is present, use its decoded transaction and ownership meanings.
+Do not confuse holdings with transactions, RSUs with common stock, or a signatory
+with the reporting owner. Read footnotes for withholding and vesting conditions. If contentScope
 is PRIMARY_WITH_PARTIAL_EXHIBITS, state that attachments are incomplete and never
 invent their contents. An administrative filing may have no material impact.
 No realized returns, ex-post information, price assumptions, or investing advice.
 Choose evidence_id only from the supplied E-numbers. NEVER invent quotations;
 the application attaches the exact original text. Return JSON only."""
+
+
+def form4_source_facts(body: str) -> list[dict[str, str]]:
+    """Decode explicit Form 4 fields without inferring missing transaction facts."""
+    if "/ownershipDocument/documentType: 4" not in body.splitlines():
+        return []
+    facts: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    previous = ""
+    codes = {"P": "purchase", "S": "sale", "A": "grant or other acquisition",
+             "F": "payment of exercise price or tax liability by withholding or delivery"}
+    for line in body.splitlines():
+        key, sep, value = line.partition(": ")
+        if not sep:
+            continue
+        parts = key.split("/")
+        if len(parts) < 5 or parts[3] not in {
+            "nonDerivativeTransaction", "derivativeTransaction",
+            "nonDerivativeHolding", "derivativeHolding",
+        }:
+            continue
+        group = "/".join(parts[:4])
+        field = "/".join(parts[4:])
+        if group != previous or field in current:
+            if current:
+                facts.append(current)
+            current = {"recordType": parts[3]}
+        previous = group
+        current[field] = value
+    if current:
+        facts.append(current)
+    for fact in facts:
+        code = fact.get("transactionCoding/transactionCode", "")
+        direction = fact.get("transactionAmounts/transactionAcquiredDisposedCode/value", "")
+        fact["transactionMeaning"] = codes.get(code, "not decoded")
+        fact["acquisitionOrDisposition"] = {"A": "acquisition", "D": "disposition"}.get(
+            direction, "not specified")
+        fact["ownershipMeaning"] = {"D": "direct", "I": "indirect"}.get(
+            fact.get("ownershipNature/directOrIndirectOwnership/value", ""), "not specified")
+    return facts
 
 
 def evidence_passages(body: str, *, max_items: int | None = None) -> list[dict[str, str]]:
@@ -138,6 +181,7 @@ def ask_gemma(client: httpx.Client, model: str, request: dict, *, recovery: bool
         "article": request["article"],
         "evidence": passages,
         "body": request["body"],
+        "form4SourceFacts": form4_source_facts(request["body"]),
         "bodyTruncated": request["bodyTruncated"],
         "warning": "Choose evidence_id only; exact quotes are attached by Python",
     }
