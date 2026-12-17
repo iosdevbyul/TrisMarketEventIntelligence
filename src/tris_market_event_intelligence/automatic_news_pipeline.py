@@ -289,8 +289,8 @@ def process(db_path: Path, *, model: str = "gemma4:e2b",
                             "detectedAt": row["detected_at"],
                             "bodySha256": row["body_sha256"],
                         },
-                        "body": body[:12000],
-                        "bodyTruncated": len(body) > 12000,
+                        "body": body,
+                        "bodyTruncated": False,
                     }
                     if row["source"].startswith(("sec_8k_", "sec_filing_")):
                         request["article"]["contentScope"] = (
