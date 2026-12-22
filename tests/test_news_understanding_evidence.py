@@ -36,6 +36,14 @@ def reply(identifier, quote, **slots):
     return {"done_reason": "stop", "message": {"content": json.dumps(obj)}}
 
 
+def choice(phrase, identifier="E1.1"):
+    return {"phrase": phrase, "evidence_id": identifier}
+
+
+def correction(**fields):
+    return {"done_reason": "stop", "message": {"content": json.dumps(fields)}}
+
+
 class NewsTest(unittest.TestCase):
     def bounded(self, settings):
         self.assertEqual(settings["options"]["num_ctx"], 8192)
@@ -57,7 +65,8 @@ class NewsTest(unittest.TestCase):
                 return reply(identifier, max(text.splitlines(), key=len)[:60])
 
             with patch(ADAPTER, chat):
-                result = news.understand_article(article(body))
+                result = news.understand_article(article(body), allow_partial=True)
+            self.assertFalse(result["validationSuccessful"])
             chunks = result["chunks"]
             self.assertGreater(len(chunks), 1)
             self.assertEqual(sent[::2], sent[1::2])
@@ -77,11 +86,11 @@ class NewsTest(unittest.TestCase):
         for bad in (reply("E2", "ONLY_FIRST"), reply("E1", "second")):
             def chat(client, settings, bad=bad):
                 if settings["messages"][1]["content"].startswith("E1\n"):
-                    return reply("E1", "ONLY_FIRST")
+                    return reply("E1", "Kim resigned.", actor="Kim")
                 return bad
 
             with patch(ADAPTER, chat), self.assertRaisesRegex(ValueError, "INVALID:E2"):
-                news.understand_article(article("ONLY_FIRST " + "second " * 1200))
+                news.understand_article(article("Kim resigned. " + "second " * 1200))
 
     def test_no_unvalidated_fallback(self):
         for raw in ('{"claims":[],"evidence_id":"E1"}',
@@ -96,7 +105,7 @@ class NewsTest(unittest.TestCase):
 
     def test_short_verbatim_and_source_admission(self):
         body = "  한빛이 3주를 기부했다.\r\n"
-        with patch(ADAPTER, return_value=reply("E1", body.strip())) as chat:
+        with patch(ADAPTER, return_value=reply("E1", body.strip(), actor="한빛")) as chat:
             result = news.understand_article(article(body))
             self.assertTrue(result["sourceCoverageComplete"])
             self.assertFalse(result["semanticCompletenessVerified"])
@@ -194,7 +203,8 @@ class NewsTest(unittest.TestCase):
         other = reply("E1", second, actor="guess", quantity="25", unit="shares")
         data["claims"].extend(json.loads(other["message"]["content"])["claims"])
         response["message"]["content"] = json.dumps(data)
-        fixes = {"E1.2.actor": [0, 3], "E1.2.quantity": [12, 15]}
+        fixes = {"E1.2.actor": choice("Kim", "E1.2"),
+                 "E1.2.quantity": choice("125", "E1.2")}
         correction = {"done_reason": "stop", "message": {"content": json.dumps(fixes)}}
         with patch(ADAPTER, side_effect=[response, correction]) as chat:
             result = news.understand_article(article(first + " " + second))
@@ -242,13 +252,13 @@ class NewsTest(unittest.TestCase):
                 self.assertEqual(claim["unresolvedFields"], ["quantity"])
 
     def test_invalid_quote_keeps_sibling_and_reads_remaining_chunks(self):
-        body = "First sentence. " + "More news. " * 800
+        body = "First sentence. " + "Kim resigned. " * 800
         seen = []
 
         def chat(client, settings):
             identifier, text = settings["messages"][1]["content"].split("\n", 1)
             seen.append(text)
-            response = reply(identifier, text[:20])
+            response = reply(identifier, "Kim resigned.", actor="Kim")
             if identifier == "E1":
                 data = json.loads(response["message"]["content"])
                 data["claims"].insert(0, dict(data["claims"][0], quote="invented"))
@@ -275,7 +285,8 @@ class NewsTest(unittest.TestCase):
         data = json.loads(response["message"]["content"])
         data["claims"].append(dict(data["claims"][0], actor="Kim"))
         response["message"]["content"] = json.dumps(data)
-        fixes = {"E1.1.actor": [0, 3], "E1.1.quantity": [], "E1.2.quantity": [9, 11]}
+        fixes = {"E1.1.actor": choice("Kim"), "E1.1.quantity": choice("unknown", "unknown"),
+                 "E1.2.quantity": choice("25", "E1.2")}
         correction = {"done_reason": "stop", "message": {"content": json.dumps(fixes)}}
         with patch(ADAPTER, side_effect=[response, correction]) as chat:
             result = news.understand_article(article(quote), allow_partial=True)
@@ -286,3 +297,93 @@ class NewsTest(unittest.TestCase):
         self.assertEqual(first["unresolvedFields"], ["quantity"])
         self.assertEqual(second["quantity"], "25")
         self.assertNotIn("unresolvedFields", second)
+
+    def test_fragment_is_not_an_actor_even_when_verbatim(self):
+        for fragment in ("이익(EP", "S) 추정", "체육센터와 연계한", "시설에 태양광 발전",
+                         "추가 조정을 배경으", "태양광"):
+            quote = "이익(EPS) 추정치와 추가 조정을 배경으로 체육센터와 연계한 시설에 태양광 발전 설비를 설치했다."
+            self.assertIn(fragment, quote)
+            initial = reply("E1", quote, actor=fragment)
+            fix = correction(**{"E1.1.actor": choice(fragment)})
+            with self.subTest(fragment=fragment), patch(ADAPTER, side_effect=[initial, fix]):
+                result = news.understand_article(article(quote), allow_partial=True)
+            self.assertFalse(result["validationSuccessful"])
+            claim = result["chunks"][0]["claims"][0]
+            self.assertNotIn("actor", claim)
+            self.assertIn("actor", claim["unresolvedFields"])
+
+    def test_omitted_subject_has_separate_source_evidence(self):
+        previous = "한빛은 사업 계획을 발표했다."
+        quote = "시설에 태양광 발전 설비를 설치했다."
+        body = "앞 문장이다. " + previous + " " + quote + " 미래는 무관하다."
+        fix = correction(**{"E1.1.actor": choice("한빛", "E1.1.previous")})
+        with patch(ADAPTER, side_effect=[reply("E1", quote), fix]) as chat:
+            result = news.understand_article(article(body))
+        settings = chat.call_args.args[1]
+        self.bounded(settings)
+        self.assertEqual(json.loads(settings["messages"][1]["content"])["quotes"],
+                         {"E1.1": quote, "E1.1.previous": previous})
+        claim = result["chunks"][0]["claims"][0]
+        self.assertEqual((claim["quote"], claim["actor"]), (quote, "한빛"))
+        evidence = claim["actorEvidence"]
+        self.assertEqual(body[slice(*evidence["spans"][0])], previous)
+        self.assertEqual(evidence["evidence_id"], claim["evidence_id"] + ".previous")
+        self.assertFalse(result["semanticCorrectnessVerified"])
+
+    def test_ambiguous_or_foreign_subject_remains_partial(self):
+        quote = "설비를 설치했다."
+        for body, selection in (
+            ("한빛과 새빛은 협의했다. " + quote, choice("한빛", "E1.1.previous")),
+            ("한빛은 발표했다. " + quote + " " + quote, choice("한빛", "E1.1.previous")),
+            (quote + " 한빛은 발표했다.", choice("한빛", "E1.2")),
+            (quote, choice("unknown", "unknown")),
+            (quote, [0, 2]),
+        ):
+            fix = correction(**{"E1.1.actor": selection})
+            with self.subTest(body=body), patch(ADAPTER, side_effect=[reply("E1", quote), fix]):
+                result = news.understand_article(article(body), allow_partial=True)
+            self.assertFalse(result["validationSuccessful"])
+            self.assertEqual(result["chunks"][0]["claims"][0]["unresolvedFields"], ["actor"])
+
+    def test_reported_prediction_retains_attribution(self):
+        quote = "한빛은 내년 매출이 10% 증가할 것으로 전망했다."
+        initial = reply("E1", quote, actor="한빛", quantity="10", unit="%", period="내년")
+        for kind in ("reported_action", "attributed"):
+            fix = correction(**{"E1.1.kind": kind})
+            with patch(ADAPTER, side_effect=[initial, fix]):
+                result = news.understand_article(article(quote), allow_partial=True)
+            self.assertEqual(result["validationSuccessful"], kind == "attributed")
+            claim = result["chunks"][0]["claims"][0]
+            self.assertEqual(claim["quote"], quote)
+            self.assertEqual(claim.get("kind"), "attributed" if kind == "attributed" else None)
+
+    def test_invalid_numbers_and_mismatched_units(self):
+        quote = "Kim sold -125 shares for 20 dollars and reported 1,2 errors."
+        for value in ("125", "25", "1,2", "sold", "20"):
+            initial = reply("E1", quote, actor="Kim", quantity=value, unit="shares")
+            fix = correction(**{"E1.1.quantity": choice(value)})
+            with self.subTest(value=value), patch(ADAPTER, side_effect=[initial, fix]):
+                result = news.understand_article(article(quote), allow_partial=True)
+            self.assertFalse(result["validationSuccessful"])
+            self.assertNotIn("quantity", result["chunks"][0]["claims"][0])
+
+    def test_clipped_prediction_cannot_become_a_realized_claim(self):
+        quote = "한빛은 내년 매출이 증가"
+        body = quote + "할 것으로 전망했다."
+        with patch(ADAPTER, return_value=reply("E1", quote, actor="한빛")) as chat:
+            result = news.understand_article(article(body), allow_partial=True)
+        chat.assert_called_once()
+        self.assertFalse(result["validationSuccessful"])
+        self.assertEqual(result["chunks"][0]["claims"], [])
+        self.assertEqual(result["chunks"][0]["diagnostics"][0]["reason"],
+                         "missing_forecast_context")
+
+    def test_bad_unit_repair_preserves_signed_quantity(self):
+        quote = "Kim reported -1,250.5 shares and 20 dollars."
+        initial = reply("E1", quote, actor="Kim", quantity="-1,250.5", unit="guess")
+        fix = correction(**{"E1.1.unit": choice("dollars")})
+        with patch(ADAPTER, side_effect=[initial, fix]):
+            result = news.understand_article(article(quote), allow_partial=True)
+        claim = result["chunks"][0]["claims"][0]
+        self.assertEqual(claim["quantity"], "-1,250.5")
+        self.assertEqual(claim["unresolvedFields"], ["unit"])
