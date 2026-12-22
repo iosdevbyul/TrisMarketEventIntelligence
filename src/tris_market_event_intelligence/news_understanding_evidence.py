@@ -590,8 +590,10 @@ def _read_facts(response: dict, sources: dict) -> list:
 
 def read_news_article(
     article: dict, model: str = "gemma4:e2b", client=None, allow_partial: bool = False,
+    *, section_mode: bool = False,
 ) -> dict:
     """Return ordered chunks with exact half-open character spans and cited Korean facts.
+    Research section mode subdivides each context group into at most five spans per call.
 
     Coverage measures submitted body text only. Invalid chunks raise unless partial
     results are requested. Classification flags require human review and retain labels.
@@ -609,6 +611,12 @@ def read_news_article(
 
     published = _publication_time(article.get("publishedAt"))
     chunks = _read_chunks(body, title, model, published)
+    if section_mode:
+        sections = []
+        for group in chunks:
+            spans = group["sources"]
+            sections.extend({"sources": spans[i:i + 5]} for i in range(0, len(spans), 5))
+        chunks = sections
     submitted = []
     errors = []
     for chunk in chunks:
@@ -632,6 +640,7 @@ def read_news_article(
     return {
         "articleId": article.get("articleId"), "bodySha256": digest, "model": model,
         "publishedAt": published,
+        **({"sectionMode": True} if section_mode else {}),
         "chunks": chunks, "sourceCoverageComplete": True, "validationSuccessful": not errors,
         "classificationReview": any(f["classificationReview"] for c in chunks for f in c["facts"]),
         "semanticCompletenessVerified": False, "semanticCorrectnessVerified": False,
@@ -697,12 +706,13 @@ def _classify_batch(client, settings: dict, batch: dict) -> None:
 
 def read_news_article_reclassified(
     article: dict, model: str = "gemma4:e2b", client=None, allow_partial: bool = False,
+    *, section_mode: bool = False,
 ) -> dict:
     """Keep reader status and flags intact. Only classifiedStatus holds a second opinion.
 
     A null second opinion always requires review. Neither pass verifies semantic truth.
     """
-    result = read_news_article(article, model, client, allow_partial)
+    result = read_news_article(article, model, client, allow_partial, section_mode=section_mode)
     title = article.get("title", "")
     facts = [fact for chunk in result["chunks"] for fact in chunk["facts"]]
     sources = {s["id"]: s["text"] for c in result["chunks"] for s in c["sources"]}

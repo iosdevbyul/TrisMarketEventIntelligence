@@ -608,3 +608,65 @@ class ArticleReaderTest(unittest.TestCase):
         self.assertTrue(result["reclassificationReview"])
         self.assertIsNone(result["chunks"][0]["facts"][0]["classifiedStatus"])
         self.assertEqual(result["chunks"][1]["facts"][0]["classifiedStatus"], "실제 사건·관측")
+
+    def test_section_mode_preserves_context_groups_and_classifier_sources(self):
+        body = "한빛이 공장을 열었다.\r\n" * 7 + "가" * 5000 + ". " + "공장이 가동됐다. " * 12
+        published = "2026-12-03T14:05:06+09:00"
+        source = dict(article(body), title="공장 소식", publishedAt=published)
+        model = "gemma4:e2b"
+        groups = news._read_chunks(body, source["title"], model, published)
+        self.assertEqual(len(groups[0]["sources"]), 7)
+        self.assertGreater(len(groups), 2)
+        reads = []
+        classified = []
+
+        def chat(client, settings):
+            self.assertTrue(news.fits_context(settings))
+            payload = json.loads(settings["messages"][1]["content"])
+            if "sources" in payload:
+                sources = payload["sources"]
+                self.assertEqual(settings, news._read_settings(
+                    model, source["title"], sources, published))
+                reads.append(list(sources.items()))
+                return correction(facts=[self.fact(*sources)])
+            items = payload["items"]
+            self.assertEqual(settings, news._classification_settings(
+                model, source["title"], items, published))
+            classified.extend(list(item["sources"].items()) for item in items.values())
+            return correction(**dict.fromkeys(items, "A"))
+
+        for options in ({}, {"section_mode": True}):
+            reads.clear()
+            classified.clear()
+            with patch(ADAPTER, side_effect=chat), patch.object(
+                news, "_read_chunks", wraps=news._read_chunks
+            ) as pack:
+                result = news.read_news_article_reclassified(source, **options)
+            pack.assert_called_once_with(body, source["title"], model, published)
+            actual = [chunk["sources"] for chunk in result["chunks"]]
+            if options:
+                self.assertIs(result["sectionMode"], True)
+                self.assertTrue(all(1 <= len(section) <= 5 for section in actual))
+                expected = []
+                for group in groups:
+                    spans = group["sources"]
+                    expected.extend(spans[i:i + 5] for i in range(0, len(spans), 5))
+                self.assertEqual(actual, expected)
+            else:
+                self.assertNotIn("sectionMode", result)
+                self.assertEqual(actual, [group["sources"] for group in groups])
+            spans = [span for section in actual for span in section]
+            self.assertEqual(spans, [s for group in groups for s in group["sources"]])
+            self.assertEqual("".join(s["text"] for s in spans), body)
+            self.assertTrue(result["sourceCoverageComplete"])
+            self.assertEqual(reads, [[(s["id"], s["text"]) for s in c] for c in actual])
+            self.assertEqual(classified, reads)
+
+    def test_section_mode_checks_context_before_submission(self):
+        with patch(ADAPTER) as chat:
+            with self.assertRaisesRegex(ValueError, "NEWS_CONTEXT_EXHAUSTED"):
+                news.read_news_article_reclassified(
+                    dict(article("한빛이 공장을 열었다."), title="가" * news.CONTEXT),
+                    section_mode=True,
+                )
+            chat.assert_not_called()
