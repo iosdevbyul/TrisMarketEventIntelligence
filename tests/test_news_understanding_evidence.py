@@ -185,3 +185,104 @@ class NewsTest(unittest.TestCase):
         ):
             news.understand_article(article(body))
         chat.assert_not_called()
+
+    def test_targeted_repair_preserves_accepted_claim_and_slots(self):
+        first = "Lee resigned."
+        second = "Kim donated 125 shares."
+        response = reply("E1", first, actor="Lee")
+        data = json.loads(response["message"]["content"])
+        other = reply("E1", second, actor="guess", quantity="25", unit="shares")
+        data["claims"].extend(json.loads(other["message"]["content"])["claims"])
+        response["message"]["content"] = json.dumps(data)
+        fixes = {"E1.2.actor": [0, 3], "E1.2.quantity": [12, 15]}
+        correction = {"done_reason": "stop", "message": {"content": json.dumps(fixes)}}
+        with patch(ADAPTER, side_effect=[response, correction]) as chat:
+            result = news.understand_article(article(first + " " + second))
+        self.assertEqual(chat.call_count, 2)
+        settings = chat.call_args.args[1]
+        self.bounded(settings)
+        payload = json.loads(settings["messages"][1]["content"])
+        self.assertEqual(payload["quotes"], {"E1.2": second})
+        self.assertEqual(set(payload["invalid_fields"]), set(fixes))
+        self.assertEqual(set(settings["format"]["properties"]), set(fixes))
+        self.assertNotIn("guess", json.dumps([settings, result]))
+        self.assertTrue(result["validationSuccessful"])
+        self.assertFalse(result["semanticCorrectnessVerified"])
+        chunk = result["chunks"][0]
+        accepted, repaired = chunk["claims"]
+        self.assertEqual(accepted["actor"], "Lee")
+        self.assertEqual(repaired["actor"], "Kim")
+        self.assertEqual(repaired["quantity"], "125")
+        self.assertEqual(repaired["unit"], "shares")
+        self.assertEqual(chunk["diagnostics"], [
+            {"id": "E1.2", "field": "actor", "reason": "unsupported_field",
+             "correction": "resolved"},
+            {"id": "E1.2", "field": "quantity", "reason": "partial_quantity",
+             "correction": "resolved"},
+        ])
+
+    def test_unresolved_slot_cannot_be_silently_cleared_or_overwritten(self):
+        quote = "Kim lost -125 shares and sold 25."
+        key = "E1.1.quantity"
+        for answer in ({key: []}, {key: [10, 13]}, {key: [11, 13]}, {key: [True, 3]},
+                       {key: [9, 99]}, {key: "invented"}, {"E1.2.quantity": [9, 13]},
+                       {key: [9, 13], "quote": "invented"}):
+            response = reply("E1", quote, actor="Kim", quantity="guess")
+            correction = {"done_reason": "stop", "message": {"content": json.dumps(answer)}}
+            with self.subTest(answer=answer), patch(ADAPTER, side_effect=[response, correction]):
+                result = news.understand_article(article(quote), allow_partial=True)
+                self.assertTrue(result["sourceCoverageComplete"])
+                self.assertFalse(result["validationSuccessful"])
+                self.assertFalse(result["semanticCompletenessVerified"])
+                self.assertNotIn("guess", json.dumps(result))
+                self.assertNotIn("invented", json.dumps(result))
+                claim = result["chunks"][0]["claims"][0]
+                self.assertEqual(claim["actor"], "Kim")
+                self.assertNotIn("quantity", claim)
+                self.assertEqual(claim["unresolvedFields"], ["quantity"])
+
+    def test_invalid_quote_keeps_sibling_and_reads_remaining_chunks(self):
+        body = "First sentence. " + "More news. " * 800
+        seen = []
+
+        def chat(client, settings):
+            identifier, text = settings["messages"][1]["content"].split("\n", 1)
+            seen.append(text)
+            response = reply(identifier, text[:20])
+            if identifier == "E1":
+                data = json.loads(response["message"]["content"])
+                data["claims"].insert(0, dict(data["claims"][0], quote="invented"))
+                response["message"]["content"] = json.dumps(data)
+            return response
+
+        with patch(ADAPTER, chat):
+            result = news.understand_article(article(body), allow_partial=True)
+        self.assertGreater(len(seen), 1)
+        self.assertEqual("".join(seen), body)
+        self.assertFalse(result["validationSuccessful"])
+        self.assertTrue(result["sourceCoverageComplete"])
+        self.assertNotIn("invented", json.dumps(result))
+        first = result["chunks"][0]
+        self.assertEqual(first["diagnostics"], [
+            {"id": "E1.1", "field": "quote", "reason": "invalid_quote"},
+        ])
+        self.assertTrue(first["claims"][0]["evidence_id"].endswith(":E1.2"))
+        self.assertTrue(result["chunks"][-1]["validationSuccessful"])
+
+    def test_independent_corrections_with_repeated_quote(self):
+        quote = "Kim sold 25 shares."
+        response = reply("E1", quote, actor="unknown", quantity="5")
+        data = json.loads(response["message"]["content"])
+        data["claims"].append(dict(data["claims"][0], actor="Kim"))
+        response["message"]["content"] = json.dumps(data)
+        fixes = {"E1.1.actor": [0, 3], "E1.1.quantity": [], "E1.2.quantity": [9, 11]}
+        correction = {"done_reason": "stop", "message": {"content": json.dumps(fixes)}}
+        with patch(ADAPTER, side_effect=[response, correction]) as chat:
+            result = news.understand_article(article(quote), allow_partial=True)
+        self.assertEqual(chat.call_count, 2)
+        self.assertFalse(result["validationSuccessful"])
+        first, second = result["chunks"][0]["claims"]
+        self.assertEqual(first["actor"], "Kim")
+        self.assertEqual(first["unresolvedFields"], ["quantity"])
+        self.assertEqual(second["quantity"], "25")
+        self.assertNotIn("unresolvedFields", second)
