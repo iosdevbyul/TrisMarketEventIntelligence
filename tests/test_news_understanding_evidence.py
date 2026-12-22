@@ -387,3 +387,89 @@ class NewsTest(unittest.TestCase):
         claim = result["chunks"][0]["claims"][0]
         self.assertEqual(claim["quantity"], "-1,250.5")
         self.assertEqual(claim["unresolvedFields"], ["unit"])
+
+
+class ArticleReaderTest(unittest.TestCase):
+    @staticmethod
+    def fact(*ids, statement="한빛이 공장을 열었다.", status="실제 사건·관측"):
+        return {"statement": statement, "status": status, "evidence": list(ids)}
+
+    def test_whole_article_and_classification_review(self):
+        body = "한빛이 공장을 열었다.\r\n증권사는 내년 증설을 전망했다.  "
+        mixed = "한빛이 공장을 열었고 내년에 증설할 전망이다."
+        facts = [self.fact("S1"), self.fact("S1", "S2", statement=mixed),
+                 self.fact("S2", statement="증권사는 증설을 주장했다."),
+                 self.fact("S2", statement="증권사는 증설을 전망했다.", status="예상·조건부")]
+        with patch(ADAPTER, return_value=correction(facts=facts)) as chat:
+            result = news.read_news_article(dict(article(body), title="공장 소식"))
+        chat.assert_called_once()
+        settings = chat.call_args.args[1]
+        payload = json.loads(settings["messages"][1]["content"])
+        self.assertEqual(payload, {"title": "공장 소식", "sources": {
+            "S1": "한빛이 공장을 열었다.\r\n", "S2": "증권사는 내년 증설을 전망했다.  "}})
+        returned = result["chunks"][0]["facts"]
+        self.assertEqual([f["classificationReview"] for f in returned], [False, True, True, False])
+        self.assertEqual(returned[1], dict(facts[1], classificationReview=True))
+        self.assertTrue(result["classificationReview"])
+        self.assertTrue(result["validationSuccessful"])
+        self.assertFalse(result["semanticCorrectnessVerified"])
+        self.assertFalse(result["semanticCompletenessVerified"])
+
+    def test_ordered_bounded_calls_and_local_ids(self):
+        body = ' \t가😀"\\' * 1900 + " 끝.\r\n" + "한빛이 공장을 열었다. " * 300
+        sent = {}
+
+        def chat(client, settings):
+            self.assertEqual(settings["options"]["num_ctx"], 8192)
+            self.assertEqual(settings["options"]["num_predict"], 1536)
+            self.assertLessEqual(len(json.dumps(settings, ensure_ascii=False).encode())
+                                 + 1536 + 512, 8192)
+            payload = json.loads(settings["messages"][1]["content"])
+            self.assertEqual(payload["title"], "뉴스")
+            sent.update(payload["sources"])
+            return correction(facts=[self.fact("S1")])
+
+        with patch(ADAPTER, side_effect=chat):
+            result = news.read_news_article(dict(article(body), title="뉴스"), allow_partial=True)
+        chunks = result["chunks"]
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(chunks[0]["facts"])
+        for chunk in chunks[1:]:
+            self.assertEqual(chunk["error"], "invalid_evidence")
+            self.assertEqual(chunk["facts"], [])
+        self.assertTrue(result["sourceCoverageComplete"])
+        self.assertFalse(result["validationSuccessful"])
+        self.assertEqual("".join(sent.values()).encode(), body.encode())
+        offset = 0
+        for i, span in enumerate((s for c in chunks for s in c["sources"]), 1):
+            self.assertEqual(span["id"], f"S{i}")
+            self.assertEqual(span["start"], offset)
+            offset = span["end"]
+            self.assertEqual(span["text"], body[span["start"]:offset])
+            self.assertEqual(span["text"], sent[span["id"]])
+        self.assertEqual(offset, len(body))
+
+    def test_fail_closed_and_partial_diagnostics(self):
+        source = article("한빛이 공장을 열었다.")
+        for ids in [(), ("title",), ("S01",), ("S2",), ("S1", "S1"), (1,), ("S1", "S9")]:
+            with self.subTest(ids=ids), patch(ADAPTER, return_value=correction(
+                facts=[self.fact(*ids)]
+            )), self.assertRaisesRegex(ValueError, "NEWS_FACTS_INVALID:S1:invalid_evidence"):
+                news.read_news_article(source)
+        for response in [{"done_reason": "length"}, correction(facts=[]),
+                         correction(facts=[self.fact("S1")] * 9), correction(facts=[{}])]:
+            with patch(ADAPTER, return_value=response):
+                result = news.read_news_article(source, allow_partial=True)
+            self.assertFalse(result["validationSuccessful"])
+            self.assertTrue(result["chunks"][0]["error"])
+            self.assertEqual(result["chunks"][0]["sources"][0]["text"], source["body"])
+
+    def test_source_review_and_oversized_title(self):
+        with patch(ADAPTER) as chat:
+            with self.assertRaisesRegex(ValueError, "PREFIX_REVIEW"):
+                news.read_news_article(article(" 함께 보면 좋은 기사\n다른 기사"))
+            with self.assertRaisesRegex(ValueError, "SOURCE_INVALID"):
+                news.read_news_article(dict(article("공장 개장"), bodyTruncated=True))
+            with self.assertRaisesRegex(ValueError, "CONTEXT_EXHAUSTED"):
+                news.read_news_article(dict(article("공장 개장"), title="가" * 8192))
+            chat.assert_not_called()
