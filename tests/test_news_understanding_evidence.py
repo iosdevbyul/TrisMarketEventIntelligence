@@ -405,7 +405,7 @@ class ArticleReaderTest(unittest.TestCase):
         chat.assert_called_once()
         settings = chat.call_args.args[1]
         payload = json.loads(settings["messages"][1]["content"])
-        self.assertEqual(payload, {"title": "공장 소식", "sources": {
+        self.assertEqual(payload, {"title": "공장 소식", "publishedAt": None, "sources": {
             "S1": "한빛이 공장을 열었다.\r\n", "S2": "증권사는 내년 증설을 전망했다.  "}})
         returned = result["chunks"][0]["facts"]
         self.assertEqual([f["classificationReview"] for f in returned], [False, True, True, False])
@@ -414,6 +414,31 @@ class ArticleReaderTest(unittest.TestCase):
         self.assertTrue(result["validationSuccessful"])
         self.assertFalse(result["semanticCorrectnessVerified"])
         self.assertFalse(result["semanticCompletenessVerified"])
+
+    def test_publication_context_in_both_passes(self):
+        body = "한빛은 3일 매각을 결정했다.  매각 예정일은 10일이다."
+        valid = ("2026-12-03T14:05:06Z", "2026-12-03T14:05:06.123456+09:00")
+        for value in (*valid, None, 123, "", "2026-12-03", "2026-12-03T14:05:06",
+                      "2026-02-30T14:05:06Z", "2026-12-03T14:05:06+09:75",
+                      "2026-12-03T14:05:06-00:00", "2026-12-03+09:00"):
+            source = dict(article(body), publishedAt=value, detectedAt="2026-12-12T10:00:00Z")
+            facts = [self.fact("S1", statement="한빛은 3일 매각을 결정했다."),
+                     self.fact("S2", statement="매각 예정일은 10일이다.")]
+            with self.subTest(value=value), patch(ADAPTER, side_effect=[
+                correction(facts=facts), correction(F1="A", F2="C")
+            ]) as chat:
+                result = news.read_news_article_reclassified(source)
+                expected = value if value in valid else None
+                self.assertEqual(result["publishedAt"], expected)
+                for call in chat.call_args_list:
+                    payload = json.loads(call.args[1]["messages"][1]["content"])
+                    self.assertEqual(payload["publishedAt"], expected)
+                    self.assertNotIn("detectedAt", payload)
+                self.assertEqual(payload["items"]["F2"]["sources"], {"S2": "매각 예정일은 10일이다."})
+                sale = result["chunks"][0]["facts"][1]
+                self.assertEqual(sale["initialStatus"], "실제 사건·관측")
+                self.assertTrue(sale["classificationReview"])
+                self.assertEqual(sale["classifiedStatus"], "예상·조건부")
 
     def test_ordered_bounded_calls_and_local_ids(self):
         body = ' \t가😀"\\' * 1900 + " 끝.\r\n" + "한빛이 공장을 열었다. " * 300
@@ -451,7 +476,7 @@ class ArticleReaderTest(unittest.TestCase):
 
     def test_fail_closed_and_partial_diagnostics(self):
         source = article("한빛이 공장을 열었다.")
-        for ids in [(), ("title",), ("S01",), ("S2",), ("S1", "S1"), (1,), ("S1", "S9")]:
+        for ids in [(), ("title",), ("publishedAt",), ("S01",), ("S2",), ("S1", "S1"), (1,), ("S1", "S9")]:
             with self.subTest(ids=ids), patch(ADAPTER, return_value=correction(
                 facts=[self.fact(*ids)]
             )), self.assertRaisesRegex(ValueError, "NEWS_FACTS_INVALID:S1:invalid_evidence"):
@@ -529,13 +554,16 @@ class ArticleReaderTest(unittest.TestCase):
                                            for i in range(start, start + size)}))
                 start += size
             with patch(ADAPTER, side_effect=calls) as chat:
-                result = news.read_news_article_reclassified(article(body))
+                result = news.read_news_article_reclassified(
+                    dict(article(body), publishedAt="2026-12-03T14:05:06Z"))
             self.assertEqual(chat.call_count, len(calls))
             for call, size in zip(chat.call_args_list[1:], sizes):
                 settings = call.args[1]
                 self.assertTrue(news.fits_context(settings))
                 self.assertEqual(settings["options"]["num_predict"], 512)
-                items = json.loads(settings["messages"][1]["content"])["items"]
+                payload = json.loads(settings["messages"][1]["content"])
+                self.assertEqual(payload["publishedAt"], "2026-12-03T14:05:06Z")
+                items = payload["items"]
                 self.assertEqual(len(items), size)
                 for item in items.values():
                     self.assertEqual(item["statement"], facts[0]["statement"])
@@ -564,8 +592,16 @@ class ArticleReaderTest(unittest.TestCase):
             batches.append(list(payload["items"]))
             return correction(**dict.fromkeys(payload["items"], "A")) if len(batches) > 1 else {}
 
-        with patch(ADAPTER, side_effect=chat):
-            result = news.read_news_article_reclassified(article(body))
+        published = "2026-12-03T14:05:06.123456+09:00"
+        fits = news.fits_context
+
+        def check_context(settings):
+            payload = json.loads(settings["messages"][1]["content"])
+            self.assertEqual(payload["publishedAt"], published)
+            return fits(settings)
+
+        with patch(ADAPTER, side_effect=chat), patch.object(news, "fits_context", check_context):
+            result = news.read_news_article_reclassified(dict(article(body), publishedAt=published))
         self.assertEqual("".join(submitted.values()), body)
         self.assertGreater(len(batches), 1)
         self.assertEqual(len(batches), len(result["chunks"]))
