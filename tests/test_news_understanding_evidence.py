@@ -473,3 +473,102 @@ class ArticleReaderTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "CONTEXT_EXHAUSTED"):
                 news.read_news_article(dict(article("공장 개장"), title="가" * 8192))
             chat.assert_not_called()
+
+    def test_reclassification_citations_and_blind_mapping(self):
+        body = "한빛이 공장을 열었다.\r\n김 대표는 증설해야 한다고 말했다.  "
+        facts = [self.fact("S1", status="예상·조건부"),
+                 self.fact("S2", statement="김 대표는 증설해야 한다고 말했다."),
+                 self.fact("S1", "S2", statement="증설할 수 있다.")]
+        with patch(ADAPTER, side_effect=[correction(facts=facts),
+                                         correction(F3="C", F1="A", F2="B")]) as chat:
+            result = news.read_news_article_reclassified(dict(article(body), title="공장 소식"))
+        settings = chat.call_args.args[1]
+        for label in news._READ_STATUSES:
+            self.assertNotIn(label, json.dumps(settings, ensure_ascii=False))
+        payload = json.loads(settings["messages"][1]["content"])
+        self.assertEqual(payload["title"], "공장 소식")
+        spans = {"S1": body.split("김")[0], "S2": "김 대표는 증설해야 한다고 말했다.  "}
+        for i, fact in enumerate(facts, 1):
+            self.assertEqual(payload["items"][f"F{i}"], {
+                "statement": fact["statement"],
+                "sources": {key: spans[key] for key in fact["evidence"]}})
+        returned = result["chunks"][0]["facts"]
+        self.assertEqual([f["classifiedStatus"] for f in returned], list(news._READ_STATUSES))
+        for before, after in zip(facts, returned):
+            self.assertEqual(after["initialStatus"], before["status"])
+            self.assertEqual({k: after[k] for k in before}, before)
+        self.assertFalse(result["reclassificationReview"])
+        self.assertFalse(result["semanticCorrectnessVerified"])
+
+    def test_reclassification_rejects_whole_invalid_batch(self):
+        read = correction(facts=[self.fact("S1")] * 2)
+        duplicate = {"done_reason": "stop", "message": {
+            "content": '{"F1":"A","F2":"B","F1":"C"}'}}
+        for bad in [duplicate, correction(F1="A"), correction(F1="A", F3="B"),
+                    correction(F1="A", F2="D"), correction(F1="A", F2="B", F3="C"),
+                    {"done_reason": "length"}, correction(F1="A", F2=[])]:
+            with self.subTest(bad=bad), patch(ADAPTER, side_effect=[read, bad]) as chat:
+                result = news.read_news_article_reclassified(article("한빛이 공장을 열었다."))
+            self.assertEqual(chat.call_count, 2)
+            self.assertTrue(result["validationSuccessful"])
+            self.assertTrue(result["reclassificationReview"])
+            for fact in result["chunks"][0]["facts"]:
+                self.assertIsNone(fact["classifiedStatus"])
+                self.assertTrue(fact["reclassificationReview"])
+                self.assertEqual(fact["reclassificationError"], "invalid_response")
+
+    def test_reclassification_budget_and_coverage(self):
+        for length, sizes in [(0, [5, 2]), (1100, [1] * 7), (9000, [])]:
+            body = "한빛이 공장을 열었다."
+            facts = [self.fact("S1", statement=body + "가" * length)] * (7 if sizes else 1)
+            raw = json.dumps({"facts": facts}, ensure_ascii=False)
+            calls = [{"done_reason": "stop", "message": {"content": raw}}]
+            start = 1
+            for size in sizes:
+                calls.append(correction(**{f"F{i}": "R" if i == 1 else "A"
+                                           for i in range(start, start + size)}))
+                start += size
+            with patch(ADAPTER, side_effect=calls) as chat:
+                result = news.read_news_article_reclassified(article(body))
+            self.assertEqual(chat.call_count, len(calls))
+            for call, size in zip(chat.call_args_list[1:], sizes):
+                settings = call.args[1]
+                self.assertTrue(news.fits_context(settings))
+                self.assertEqual(settings["options"]["num_predict"], 512)
+                items = json.loads(settings["messages"][1]["content"])["items"]
+                self.assertEqual(len(items), size)
+                for item in items.values():
+                    self.assertEqual(item["statement"], facts[0]["statement"])
+                    self.assertEqual(item["sources"], {"S1": body})
+            self.assertTrue(result["sourceCoverageComplete"])
+            self.assertTrue(result["reclassificationReview"])
+            returned = result["chunks"][0]["facts"]
+            self.assertEqual(len(returned), len(facts))
+            self.assertIsNone(returned[0]["classifiedStatus"])
+            if sizes:
+                self.assertEqual(returned[-1]["classifiedStatus"], "실제 사건·관측")
+            else:
+                self.assertTrue(all(f["reclassificationError"] == "context_exhausted"
+                                    for f in returned))
+
+    def test_reclassification_failure_preserves_later_chunks(self):
+        body = "한빛이 공장을 열었다.\r\n" * 400
+        submitted = {}
+        batches = []
+
+        def chat(client, settings):
+            payload = json.loads(settings["messages"][1]["content"])
+            if "sources" in payload:
+                submitted.update(payload["sources"])
+                return correction(facts=[self.fact(next(iter(payload["sources"])))] * 5)
+            batches.append(list(payload["items"]))
+            return correction(**dict.fromkeys(payload["items"], "A")) if len(batches) > 1 else {}
+
+        with patch(ADAPTER, side_effect=chat):
+            result = news.read_news_article_reclassified(article(body))
+        self.assertEqual("".join(submitted.values()), body)
+        self.assertGreater(len(batches), 1)
+        self.assertEqual(len(batches), len(result["chunks"]))
+        self.assertTrue(result["reclassificationReview"])
+        self.assertIsNone(result["chunks"][0]["facts"][0]["classifiedStatus"])
+        self.assertEqual(result["chunks"][1]["facts"][0]["classifiedStatus"], "실제 사건·관측")
