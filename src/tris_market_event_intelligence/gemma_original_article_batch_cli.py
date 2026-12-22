@@ -22,6 +22,7 @@ from tris_market_event_intelligence.news_impact_target_policy import (
     target_error,
     target_key,
 )
+from tris_market_event_intelligence.news_understanding_evidence import CODES, CONTEXT, fits_context
 
 MODEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$")
 SYSTEM = """You analyze original financial news using the complete original article and its numbered source excerpts.
@@ -65,8 +66,6 @@ def form4_source_facts(body: str) -> list[dict[str, str]]:
     facts: list[dict[str, str]] = []
     current: dict[str, str] = {}
     previous = ""
-    codes = {"P": "purchase", "S": "sale", "A": "grant or other acquisition",
-             "F": "payment of exercise price or tax liability by withholding or delivery"}
     for line in body.splitlines():
         key, sep, value = line.partition(": ")
         if not sep:
@@ -90,7 +89,7 @@ def form4_source_facts(body: str) -> list[dict[str, str]]:
     for fact in facts:
         code = fact.get("transactionCoding/transactionCode", "")
         direction = fact.get("transactionAmounts/transactionAcquiredDisposedCode/value", "")
-        fact["transactionMeaning"] = codes.get(code, "not decoded")
+        fact["transactionMeaning"] = CODES.get(code, "not decoded")
         fact["acquisitionOrDisposition"] = {"A": "acquisition", "D": "disposition"}.get(
             direction, "not specified")
         fact["ownershipMeaning"] = {"D": "direct", "I": "indirect"}.get(
@@ -173,17 +172,29 @@ def result_error(exc: Exception) -> str:
 
 
 def ask_gemma(client: httpx.Client, model: str, request: dict, *, recovery: bool = False) -> dict:
+    too_large = "CONTEXT_EXCEEDED_USE_NEWS_UNDERSTANDING_EVIDENCE_UNDERSTAND_ARTICLE"
+    if len(request["body"].encode()) > CONTEXT:
+        raise AnswerError(too_large)
     passages = evidence_passages(request["body"])
     evidence = {entry["id"]: entry["text"] for entry in passages}
     if not evidence:
         raise AnswerError("NO_USABLE_EVIDENCE")
+    # Retain the original once. Reference each legacy excerpt by character range.
+    ranges = {}
+    for identifier, text in evidence.items():
+        start = request["body"].index(text)
+        ranges[identifier] = [start, start + len(text)]
+    meanings = {"recordType", "transactionMeaning", "acquisitionOrDisposition", "ownershipMeaning"}
     payload = {
         "article": request["article"],
-        "evidence": passages,
+        "evidence": ranges,
         "body": request["body"],
-        "form4SourceFacts": form4_source_facts(request["body"]),
+        "form4SourceFacts": [
+            {key: value for key, value in row.items() if key in meanings}
+            for row in form4_source_facts(request["body"])
+        ],
         "bodyTruncated": request["bodyTruncated"],
-        "warning": "Choose evidence_id only; exact quotes are attached by Python",
+        "warning": "Evidence IDs map to body character ranges [start,end). Choose ID only.",
     }
     if recovery:
         payload["warning"] += "; return at most three material impacts, each with short reasoning"
@@ -210,7 +221,7 @@ def ask_gemma(client: httpx.Client, model: str, request: dict, *, recovery: bool
             "format": output_schema(list(evidence)),
             "options": {
                 "temperature": 0, "seed": 20261123 + attempt,
-                "num_ctx": max(8192, len(user_message.encode("utf-8")) + 4096), "num_predict": 2048,
+                "num_ctx": CONTEXT, "num_predict": 2048,
             },
             "messages": messages,
         }
@@ -225,6 +236,8 @@ def ask_gemma(client: httpx.Client, model: str, request: dict, *, recovery: bool
         if attempt and last_error in {"MODEL_CONTENT_EMPTY", "MODEL_GENERATION_TRUNCATED"}:
             settings["format"] = "json"
             settings["options"]["num_predict"] = 3072
+        if not fits_context(settings):
+            raise AnswerError(too_large)
         result = local_chat(client, settings)
         try:
             if result.get("done_reason") == "length":
