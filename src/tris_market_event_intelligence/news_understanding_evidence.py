@@ -645,10 +645,11 @@ def _read_facts(
 def read_news_article(
     article: dict, model: str = "gemma4:e2b", client=None, allow_partial: bool = False,
     *, section_mode: bool = False, salvage_mode: bool = False,
-    monetary_amount_check: bool = False,
+    monetary_amount_check: bool = False, isolate_section_title: bool = False,
 ) -> dict:
     """Return ordered chunks with exact half-open character spans and cited Korean facts.
     Research section mode subdivides each context group into at most five spans per call.
+    Title isolation keeps full-title packing and sends the title only on the first read.
 
     The optional monetary check enables salvage and compares simple numeric won amounts
     only within cited spans. A match proves neither the amount's role nor semantic truth.
@@ -678,9 +679,10 @@ def read_news_article(
         chunks = sections
     submitted = []
     errors = []
-    for chunk in chunks:
+    for index, chunk in enumerate(chunks):
         sources = {span["id"]: span["text"] for span in chunk["sources"]}
-        settings = _read_settings(model, title, sources, published)
+        reader_title = "" if isolate_section_title and index > 0 else title
+        settings = _read_settings(model, reader_title, sources, published)
         if not fits_context(settings):
             raise ValueError("NEWS_CONTEXT_EXHAUSTED")
         response = local_chat(client, settings)
@@ -774,7 +776,7 @@ def _classify_batch(client, settings: dict, batch: dict) -> None:
 def read_news_article_reclassified(
     article: dict, model: str = "gemma4:e2b", client=None, allow_partial: bool = False,
     *, section_mode: bool = False, salvage_mode: bool = False,
-    monetary_amount_check: bool = False,
+    monetary_amount_check: bool = False, isolate_section_title: bool = False,
 ) -> dict:
     """Keep reader status and flags intact. Only classifiedStatus holds a second opinion.
 
@@ -783,6 +785,7 @@ def read_news_article_reclassified(
     result = read_news_article(
         article, model, client, allow_partial, section_mode=section_mode, salvage_mode=salvage_mode,
         monetary_amount_check=monetary_amount_check,
+        isolate_section_title=isolate_section_title,
     )
     title = article.get("title", "")
     facts = [fact for chunk in result["chunks"] for fact in chunk["facts"]]

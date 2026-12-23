@@ -815,6 +815,51 @@ class ArticleReaderTest(unittest.TestCase):
             self.assertEqual(reads, [[(s["id"], s["text"]) for s in c] for c in actual])
             self.assertEqual(classified, reads)
 
+    def test_isolate_section_title_changes_only_later_reader_titles(self):
+        published = "2026-12-03T14:05:06+09:00"
+        body = "한빛이 공장을 열었다. " * 11
+        source = dict(article(body), title="공장 소식", publishedAt=published)
+        model = "gemma4:e2b"
+
+        def run(**options):
+            reads = []
+            classifications = []
+
+            def chat(client, settings):
+                payload = json.loads(settings["messages"][1]["content"])
+                if "sources" in payload:
+                    sources = payload["sources"]
+                    title = "" if options and reads else source["title"]
+                    self.assertEqual(settings, news._read_settings(
+                        model, title, sources, published))
+                    reads.append(list(sources.items()))
+                    return correction(facts=[self.fact(*sources)])
+                items = payload["items"]
+                self.assertEqual(settings, news._classification_settings(
+                    model, source["title"], items, published))
+                classifications.append(settings)
+                return correction(**dict.fromkeys(items, "A"))
+
+            with patch(ADAPTER, side_effect=chat), patch.object(
+                news, "_read_chunks", wraps=news._read_chunks
+            ) as pack:
+                result = news.read_news_article_reclassified(source, section_mode=True, **options)
+            pack.assert_called_once_with(body, source["title"], model, published)
+            self.assertEqual(len(reads), 3)
+            self.assertTrue(classifications)
+            self.assertTrue(result["sourceCoverageComplete"])
+            return reads, classifications, result
+
+        self.assertEqual(run(), run(isolate_section_title=True))
+
+    def test_isolate_section_title_rejects_citation_from_first_section(self):
+        source = dict(article("한빛이 공장을 열었다. " * 6), title="공장 소식")
+        response = correction(facts=[self.fact("S1")])
+        with patch(ADAPTER, return_value=response), self.assertRaisesRegex(
+            ValueError, "NEWS_FACTS_INVALID:S6:invalid_evidence"
+        ):
+            news.read_news_article(source, section_mode=True, isolate_section_title=True)
+
     def test_section_mode_checks_context_before_submission(self):
         with patch(ADAPTER) as chat:
             with self.assertRaisesRegex(ValueError, "NEWS_CONTEXT_EXHAUSTED"):
