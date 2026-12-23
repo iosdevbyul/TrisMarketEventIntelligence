@@ -99,13 +99,13 @@ def _unique_object(pairs: list) -> dict:
     return obj
 
 
-def _decode(response: dict):
+def _decode(response: dict, *, parse_constant=None):
     if not isinstance(response, dict) or response.get("done_reason") != "stop":
         raise ValueError("incomplete generation")
     raw = response["message"]["content"]
     if not isinstance(raw, str) or len(raw) > 30000:
         raise ValueError("invalid content")
-    return json.loads(raw, object_pairs_hook=_unique_object)
+    return json.loads(raw, object_pairs_hook=_unique_object, parse_constant=parse_constant)
 
 
 _FORECAST = re.compile(
@@ -563,38 +563,61 @@ def _read_chunks(body: str, title: str, model: str, published: str | None) -> li
     return chunks
 
 
-def _read_facts(response: dict, sources: dict) -> list:
-    obj = _decode(response)
+def _invalid_constant(value: str):
+    raise ValueError("invalid_response")
+
+
+def _read_fact_items(response: dict, *, salvage_mode: bool) -> list:
+    obj = _decode(response, parse_constant=_invalid_constant if salvage_mode else None)
     if not isinstance(obj, dict) or set(obj) != {"facts"}:
         raise ValueError("invalid_response")
     facts = obj["facts"]
     if not isinstance(facts, list) or not 1 <= len(facts) <= 8:
         raise ValueError("unresolved_facts")
-    for fact in facts:
-        if not isinstance(fact, dict) or set(fact) != {"statement", "status", "evidence"}:
-            raise ValueError("invalid_fact")
-        statement, evidence = fact["statement"], fact["evidence"]
-        if (not isinstance(statement, str) or not statement.strip()
-                or fact["status"] not in _READ_STATUSES):
-            raise ValueError("invalid_fact")
-        if (not isinstance(evidence, list) or not evidence
-                or any(not isinstance(key, str) or not sources.get(key, "").strip()
-                       for key in evidence)
-                or len(set(evidence)) != len(evidence)):
-            raise ValueError("invalid_evidence")
-        fact["classificationReview"] = fact["status"] == _READ_STATUSES[0] and bool(
-            _FORECAST.search(statement) or _REVIEW_ACTUAL.search(statement)
-        )
     return facts
+
+
+def _validate_fact(fact: dict, sources: dict) -> None:
+    if not isinstance(fact, dict) or set(fact) != {"statement", "status", "evidence"}:
+        raise ValueError("invalid_fact")
+    statement, evidence = fact["statement"], fact["evidence"]
+    if (not isinstance(statement, str) or not statement.strip()
+            or fact["status"] not in _READ_STATUSES):
+        raise ValueError("invalid_fact")
+    if (not isinstance(evidence, list) or not evidence
+            or any(not isinstance(key, str) or not sources.get(key, "").strip()
+                   for key in evidence)
+            or len(set(evidence)) != len(evidence)):
+        raise ValueError("invalid_evidence")
+    fact["classificationReview"] = fact["status"] == _READ_STATUSES[0] and bool(
+        _FORECAST.search(statement) or _REVIEW_ACTUAL.search(statement)
+    )
+
+
+def _read_facts(response: dict, sources: dict, *, salvage_mode: bool) -> tuple[list, list]:
+    facts, issues = [], []
+    for ordinal, fact in enumerate(_read_fact_items(response, salvage_mode=salvage_mode), 1):
+        try:
+            _validate_fact(fact, sources)
+        except ValueError as exc:
+            if not salvage_mode:
+                raise
+            issues.append({"ordinal": ordinal, "reason": str(exc)})
+            continue
+        if salvage_mode:
+            fact["ordinal"] = ordinal
+        facts.append(fact)
+    return facts, issues
 
 
 def read_news_article(
     article: dict, model: str = "gemma4:e2b", client=None, allow_partial: bool = False,
-    *, section_mode: bool = False,
+    *, section_mode: bool = False, salvage_mode: bool = False,
 ) -> dict:
     """Return ordered chunks with exact half-open character spans and cited Korean facts.
     Research section mode subdivides each context group into at most five spans per call.
 
+    Salvage mode records one-based fact ordinals and item diagnostics per chunk.
     Coverage measures submitted body text only. Invalid chunks raise unless partial
     results are requested. Classification flags require human review and retain labels.
     """
@@ -627,12 +650,17 @@ def read_news_article(
         response = local_chat(client, settings)
         submitted.extend(sources.values())
         try:
-            chunk["facts"] = _read_facts(response, sources)
+            facts, issues = _read_facts(response, sources, salvage_mode=salvage_mode)
+            chunk["facts"] = facts
+            if issues:
+                chunk["diagnostics"] = issues
+                chunk["error"] = issues[0]["reason"]
         except (KeyError, TypeError, ValueError, RecursionError) as exc:
             chunk["facts"] = []
             reason = str(exc) if type(exc) is ValueError else "invalid_response"
             chunk["error"] = reason
-            errors.append(f"{next(iter(sources))}:{reason}")
+        if "error" in chunk:
+            errors.append(f"{next(iter(sources))}:{chunk['error']}")
     if "".join(submitted).encode() != body.encode():
         raise ValueError("NEWS_COVERAGE_INVALID")
     if errors and not allow_partial:
@@ -706,13 +734,15 @@ def _classify_batch(client, settings: dict, batch: dict) -> None:
 
 def read_news_article_reclassified(
     article: dict, model: str = "gemma4:e2b", client=None, allow_partial: bool = False,
-    *, section_mode: bool = False,
+    *, section_mode: bool = False, salvage_mode: bool = False,
 ) -> dict:
     """Keep reader status and flags intact. Only classifiedStatus holds a second opinion.
 
     A null second opinion always requires review. Neither pass verifies semantic truth.
     """
-    result = read_news_article(article, model, client, allow_partial, section_mode=section_mode)
+    result = read_news_article(
+        article, model, client, allow_partial, section_mode=section_mode, salvage_mode=salvage_mode,
+    )
     title = article.get("title", "")
     facts = [fact for chunk in result["chunks"] for fact in chunk["facts"]]
     sources = {s["id"]: s["text"] for c in result["chunks"] for s in c["sources"]}

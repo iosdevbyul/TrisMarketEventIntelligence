@@ -474,6 +474,91 @@ class ArticleReaderTest(unittest.TestCase):
             self.assertEqual(span["text"], sent[span["id"]])
         self.assertEqual(offset, len(body))
 
+    def test_salvage_preserves_ordinals_and_review_without_retry(self):
+        source = article("한빛이 공장을 열었다.\r\n내년 증설을 전망했다.")
+        first = self.fact("S1")
+        last = self.fact("S2", statement="내년 증설을 전망했다.")
+        response = correction(facts=[first, self.fact("S999"), {}, last])
+        with patch(ADAPTER, return_value=response) as chat:
+            default = news.read_news_article(source, allow_partial=True)["chunks"][0]
+        chat.assert_called_once()
+        self.assertEqual(default["facts"], [])
+        self.assertEqual(default["error"], "invalid_evidence")
+        self.assertNotIn("diagnostics", default)
+        with patch(ADAPTER, return_value=response) as chat:
+            result = news.read_news_article(source, allow_partial=True, salvage_mode=True)
+        chat.assert_called_once()
+        chunk = result["chunks"][0]
+        self.assertEqual(chunk["sources"], default["sources"])
+        self.assertEqual(chunk["facts"], [dict(first, ordinal=1, classificationReview=False),
+                                          dict(last, ordinal=4, classificationReview=True)])
+        self.assertEqual(chunk["diagnostics"], [
+            {"ordinal": 2, "reason": "invalid_evidence"},
+            {"ordinal": 3, "reason": "invalid_fact"},
+        ])
+        self.assertEqual(chunk["error"], "invalid_evidence")
+        self.assertTrue(result["classificationReview"])
+        for key in ("validationSuccessful", "semanticCompletenessVerified",
+                    "semanticCorrectnessVerified"):
+            self.assertFalse(result[key])
+        with patch(ADAPTER, return_value=response) as chat, self.assertRaisesRegex(
+            ValueError, "NEWS_FACTS_INVALID:S1:invalid_evidence"
+        ):
+            news.read_news_article_reclassified(source, salvage_mode=True)
+        chat.assert_called_once()
+
+    def test_salvage_requires_complete_bounded_response(self):
+        source = article("한빛이 공장을 열었다.")
+        valid = self.fact("S1")
+        raw = json.dumps(valid)
+        for response in [
+            {}, dict(correction(facts=[valid]), done_reason="length"),
+            correction(facts=[valid], extra=True), correction(facts=valid),
+            correction(facts=[]), correction(facts=[valid] * 9),
+            correction(facts=[valid, float("nan")]),
+            *[{"done_reason": "stop", "message": {"content": content}} for content in (
+                '{"facts":[' + raw, '{"facts":[],"facts":[' + raw + ']}',
+                '{"facts":[' + raw + ',{"status":1,"status":2}]}',
+            )],
+        ]:
+            with self.subTest(response=response), patch(ADAPTER, return_value=response) as chat:
+                result = news.read_news_article(source, allow_partial=True, salvage_mode=True)
+                chat.assert_called_once()
+                self.assertFalse(result["validationSuccessful"])
+                chunk = result["chunks"][0]
+                self.assertEqual(chunk["facts"], [])
+                self.assertIn("error", chunk)
+                self.assertNotIn("diagnostics", chunk)
+        with patch(ADAPTER, side_effect=TimeoutError) as chat, self.assertRaises(TimeoutError):
+            news.read_news_article(source, allow_partial=True, salvage_mode=True)
+        chat.assert_called_once()
+
+    def test_salvage_is_local_to_each_section_before_reclassification(self):
+        body = "한빛이 공장을 열었다.\n" * 6
+        responses = [correction(facts=[self.fact("S1"), self.fact("S6")]),
+                     correction(facts=[self.fact("S1"), self.fact("S6")]),
+                     correction(F1="A", F2="A")]
+        with patch(ADAPTER, side_effect=responses) as chat:
+            result = news.read_news_article_reclassified(
+                article(body), section_mode=True, allow_partial=True, salvage_mode=True,
+            )
+        self.assertEqual(chat.call_count, 3)
+        items = json.loads(chat.call_args.args[1]["messages"][1]["content"])["items"]
+        self.assertEqual(list(items), ["F1", "F2"])
+        self.assertEqual(len(result["chunks"]), 2)
+        for i, chunk in enumerate(result["chunks"], 1):
+            fact, = chunk["facts"]
+            span = chunk["sources"][0]
+            self.assertEqual(span["text"], body[span["start"]:span["end"]])
+            self.assertEqual(items[f"F{i}"]["sources"], {span["id"]: span["text"]})
+            self.assertEqual(fact["ordinal"], i)
+            self.assertEqual(fact["evidence"], [span["id"]])
+            self.assertEqual(chunk["diagnostics"], [
+                {"ordinal": 3 - i, "reason": "invalid_evidence"},
+            ])
+        self.assertFalse(result["validationSuccessful"])
+        self.assertTrue(result["reclassificationReview"])
+
     def test_fail_closed_and_partial_diagnostics(self):
         source = article("한빛이 공장을 열었다.")
         for ids in [(), ("title",), ("publishedAt",), ("S01",), ("S2",), ("S1", "S1"), (1,), ("S1", "S9")]:
