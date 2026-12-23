@@ -507,6 +507,74 @@ class ArticleReaderTest(unittest.TestCase):
             news.read_news_article_reclassified(source, salvage_mode=True)
         chat.assert_called_once()
 
+    def test_monetary_check_cited_spans_only_and_default_compatibility(self):
+        body = ("기존 API 이용자에게는 최대 500억원의 거래대금에 적용할 수 있는 "
+                "수수료 무료 쿠폰을 제공한다.\n거래 합계는 1조원이라는 의견이다.\n"
+                "신규 고객에게는 1000억원 한도를 적용한다.")
+        source = dict(article(body), title="한도 1000억원")
+        conditional = "최대 1000억 원의 거래 수수료가 면제될 수 있다"
+        actual = "최대 1000억 원의 거래 수수료를 면제했다"
+        facts = [self.fact("S1", statement=conditional, status="예상·조건부"),
+                 self.fact("S2", statement=actual), self.fact("S1", "S2", statement=actual),
+                 self.fact("S1", "S3", statement=actual)]
+        with patch(ADAPTER, return_value=correction(facts=facts)):
+            default = news.read_news_article(source)
+            self.assertEqual(default, news.read_news_article(source, monetary_amount_check=False))
+            checked = news.read_news_article(source, monetary_amount_check=True, allow_partial=True)
+        original = default["chunks"][0]
+        self.assertTrue(default["validationSuccessful"])
+        self.assertEqual([f["statement"] for f in original["facts"]], [conditional] + [actual] * 3)
+        self.assertNotIn("ordinal", original["facts"][0])
+        chunk = checked["chunks"][0]
+        self.assertEqual(chunk["sources"], original["sources"])
+        self.assertTrue(checked["sourceCoverageComplete"])
+        self.assertFalse(checked["validationSuccessful"])
+        self.assertFalse(checked["semanticCorrectnessVerified"])
+        self.assertEqual(chunk["diagnostics"], [
+            {"ordinal": i, "reason": "unsupported_monetary_amount"} for i in (1, 2, 3)
+        ])
+        self.assertEqual(chunk["facts"], [dict(original["facts"][3], ordinal=4)])
+
+    def test_monetary_check_equivalence_and_abstention(self):
+        for statement, cited in [
+            ("1조원", "10,000억 원"), ("0.1 조 원", "1000억원"),
+            ("1.25만원", "12,500 원"), ("1000억원", "1000억원"),
+            ("1 000억 원", "1000억원인 한도"), ("1조 5천억원", "1조원"),
+            ("1조 500억원", "2조원"), ("10500억원", "1조500억원"),
+            ("1000억원", "천억 원"), ("일천억원", "500억원"),
+            ("1000달러, 3만 엔", "500달러"), ("2026년 12월 23일 100건, 5%", "거래 현황"),
+        ]:
+            with self.subTest(statement=statement):
+                fact = self.fact("S1", statement=statement)
+                news._validate_fact(fact, {"S1": cited}, monetary_amount_check=True)
+                self.assertEqual(fact["statement"], statement)
+
+    def test_monetary_check_strict_partial_and_reclassification(self):
+        source = article("매출은 1000억원이다.")
+        valid = self.fact("S1", statement="매출은 1000억원이다.")
+        bad = self.fact("S1", statement="매출은 1000억원, 이익은 500억원이다.")
+        response = correction(facts=[bad, valid])
+        with patch(ADAPTER, return_value=response), self.assertRaisesRegex(
+            ValueError, "NEWS_FACTS_INVALID:S1:unsupported_monetary_amount"
+        ):
+            news.read_news_article(source, monetary_amount_check=True)
+        with patch(ADAPTER, side_effect=[response, correction(F1="A")]) as chat:
+            result = news.read_news_article_reclassified(
+                source, allow_partial=True, salvage_mode=True, monetary_amount_check=True,
+            )
+        items = json.loads(chat.call_args.args[1]["messages"][1]["content"])["items"]
+        self.assertEqual(list(items), ["F1"])
+        self.assertEqual(items["F1"]["statement"], valid["statement"])
+        fact, = result["chunks"][0]["facts"]
+        self.assertEqual((fact["ordinal"], fact["statement"]), (2, valid["statement"]))
+        self.assertFalse(result["validationSuccessful"])
+        with patch(ADAPTER, return_value=dict(response, done_reason="length")):
+            partial = news.read_news_article(source, allow_partial=True, monetary_amount_check=True)
+            self.assertFalse(partial["validationSuccessful"])
+            self.assertEqual(partial["chunks"][0]["facts"], [])
+            with self.assertRaisesRegex(ValueError, "NEWS_FACTS_INVALID"):
+                news.read_news_article(source, monetary_amount_check=True)
+
     def test_salvage_requires_complete_bounded_response(self):
         source = article("한빛이 공장을 열었다.")
         valid = self.fact("S1")

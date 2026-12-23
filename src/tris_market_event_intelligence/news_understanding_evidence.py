@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
+from decimal import Decimal
 
 from .news_content_quality import classify
 
@@ -577,7 +578,30 @@ def _read_fact_items(response: dict, *, salvage_mode: bool) -> list:
     return facts
 
 
-def _validate_fact(fact: dict, sources: dict) -> None:
+_KRW_POWER = {"": 0, "만": 4, "억": 8, "조": 12}
+_SIMPLE_KRW = re.compile(
+    r"(?<![\d.,])([0-9]+(?:[, ][0-9]{3})*(?:\.[0-9]+)?)\s*([만억조]?)\s*원"
+    r"(?!칙|유|자재)"
+)
+# A trailing component (e.g. 500억원 in 1조 500억원) is not a separate amount.
+_UNCLEAR_KRW = re.compile(
+    r"[\d일이삼사오육칠팔구십백천]\s*[조억만천백십]\s*\d[\d., ]*\s*[만억조]?\s*원"
+    r"|[일이삼사오육칠팔구영공십백천수몇한두]\s*[십백천만억조]*\s*원"
+    r"|\d\s*[십백천만억조]\s*[십백천만억조]+\s*원"
+)
+
+
+def _krw_amounts(text: str) -> set[Decimal] | None:
+    """Abstain on compound or textual won amounts. Other currencies are out of scope."""
+    if _UNCLEAR_KRW.search(text):
+        return None
+    return {
+        Decimal(number.replace(",", "").replace(" ", "") + "e" + str(_KRW_POWER[unit]))
+        for number, unit in _SIMPLE_KRW.findall(text)
+    }
+
+
+def _validate_fact(fact: dict, sources: dict, *, monetary_amount_check: bool = False) -> None:
     if not isinstance(fact, dict) or set(fact) != {"statement", "status", "evidence"}:
         raise ValueError("invalid_fact")
     statement, evidence = fact["statement"], fact["evidence"]
@@ -589,16 +613,24 @@ def _validate_fact(fact: dict, sources: dict) -> None:
                    for key in evidence)
             or len(set(evidence)) != len(evidence)):
         raise ValueError("invalid_evidence")
+    if monetary_amount_check:
+        amounts = _krw_amounts(statement)
+        if amounts:
+            cited = [_krw_amounts(sources[key]) for key in evidence]
+            if None not in cited and not amounts.issubset(set().union(*cited)):
+                raise ValueError("unsupported_monetary_amount")
     fact["classificationReview"] = fact["status"] == _READ_STATUSES[0] and bool(
         _FORECAST.search(statement) or _REVIEW_ACTUAL.search(statement)
     )
 
 
-def _read_facts(response: dict, sources: dict, *, salvage_mode: bool) -> tuple[list, list]:
+def _read_facts(
+    response: dict, sources: dict, *, salvage_mode: bool, monetary_amount_check: bool = False,
+) -> tuple[list, list]:
     facts, issues = [], []
     for ordinal, fact in enumerate(_read_fact_items(response, salvage_mode=salvage_mode), 1):
         try:
-            _validate_fact(fact, sources)
+            _validate_fact(fact, sources, monetary_amount_check=monetary_amount_check)
         except ValueError as exc:
             if not salvage_mode:
                 raise
@@ -613,10 +645,14 @@ def _read_facts(response: dict, sources: dict, *, salvage_mode: bool) -> tuple[l
 def read_news_article(
     article: dict, model: str = "gemma4:e2b", client=None, allow_partial: bool = False,
     *, section_mode: bool = False, salvage_mode: bool = False,
+    monetary_amount_check: bool = False,
 ) -> dict:
     """Return ordered chunks with exact half-open character spans and cited Korean facts.
     Research section mode subdivides each context group into at most five spans per call.
 
+    The optional monetary check enables salvage and compares simple numeric won amounts
+    only within cited spans. A match proves neither the amount's role nor semantic truth.
+    Ambiguous compound or textual amounts are left unchecked.
     Salvage mode records one-based fact ordinals and item diagnostics per chunk.
     Coverage measures submitted body text only. Invalid chunks raise unless partial
     results are requested. Classification flags require human review and retain labels.
@@ -650,7 +686,10 @@ def read_news_article(
         response = local_chat(client, settings)
         submitted.extend(sources.values())
         try:
-            facts, issues = _read_facts(response, sources, salvage_mode=salvage_mode)
+            facts, issues = _read_facts(
+                response, sources, salvage_mode=salvage_mode or monetary_amount_check,
+                monetary_amount_check=monetary_amount_check,
+            )
             chunk["facts"] = facts
             if issues:
                 chunk["diagnostics"] = issues
@@ -735,6 +774,7 @@ def _classify_batch(client, settings: dict, batch: dict) -> None:
 def read_news_article_reclassified(
     article: dict, model: str = "gemma4:e2b", client=None, allow_partial: bool = False,
     *, section_mode: bool = False, salvage_mode: bool = False,
+    monetary_amount_check: bool = False,
 ) -> dict:
     """Keep reader status and flags intact. Only classifiedStatus holds a second opinion.
 
@@ -742,6 +782,7 @@ def read_news_article_reclassified(
     """
     result = read_news_article(
         article, model, client, allow_partial, section_mode=section_mode, salvage_mode=salvage_mode,
+        monetary_amount_check=monetary_amount_check,
     )
     title = article.get("title", "")
     facts = [fact for chunk in result["chunks"] for fact in chunk["facts"]]
