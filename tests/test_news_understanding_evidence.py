@@ -804,6 +804,93 @@ class ArticleReaderTest(unittest.TestCase):
         self.assertFalse(result["reclassificationReview"])
         self.assertFalse(result["semanticCorrectnessVerified"])
 
+    def test_future_conditional_matching(self):
+        propose = news._explicit_future_conditional_status
+        for statement, source in [
+            ("내년부터 증설하면 좌석이 18개로 늘어난다.",
+             "내년부터 ‘증설’하면 좌석이 18개로 늘어난다."),
+            ("새해에 투자해 규모를 키우면 지원을 받는다.",
+             "새해에 투자하여 규모를 키우면 지원을 받는다."),
+            ("오는 5월 검사를 통과하지 못하면 허가가 취소될 수 있다.",
+             "오는 5월 검사를 통과하지 못하면 허가가 취소까지 될 수 있다."),
+        ]:
+            with self.subTest(statement=statement):
+                self.assertEqual(propose(statement, [source]), "예상·조건부")
+
+    def test_future_conditional_with_source_prefix_and_attribution(self):
+        propose = news._explicit_future_conditional_status
+        cases = (
+            ("내년부터 아동을 양육하면 800만원의 지원을 받게 된다.",
+             "[기자] 내년부터 아동을 양육하면 800만원의 지원을 받게 된다."),
+            ("내년 2월까지 서류를 제출하지 못하면 지정이 취소될 수 있다고 목소리를 높이고 있다.",
+             ("조건을 논의했다. 내년 2월까지 서류를 제출하지 못하면 "
+              "지정이 취소까지 될수 있다고 목소리를 높이고 있다.")),
+        )
+        for claim, source in cases:
+            with self.subTest(claim=claim):
+                self.assertEqual(propose(claim, [source]), "예상·조건부")
+
+    def test_future_conditional_requires_one_intact_pair(self):
+        propose = news._explicit_future_conditional_status
+        claim = "내달 개통하면 노선이 8개로 늘어난다."
+        for sources in (
+            [], [claim, claim], ["내달 개통하면", "노선이 8개로 늘어난다."],
+            [claim.replace("8", "9")], [claim.replace("개통하면", "개통하지 못하면")],
+            [claim.replace("하면", "하면,")], [claim.replace("늘어난다", "줄어든다")],
+            [claim.replace("노선", "차량")],
+        ):
+            with self.subTest(sources=sources):
+                self.assertIsNone(propose(claim, sources))
+        for text in (
+            "신청서를 제출하면 지원금을 받는다.", "내년 지원 방안을 논의했다.",
+            "내년 개통하면 노선이 늘어난다고 설명했다.", "내년 노선이 늘어난다.",
+            "향후 개통하면.", "내년 개통하면 끝이다. 노선이 늘어난다.",
+            "2021년 개통하면 노선이 늘어난다.",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(propose(text, [text]))
+
+    def test_future_conditional_opt_in_preserves_reader(self):
+        statement = "내년 개장하면 매장이 12곳으로 늘어난다."
+        before = self.fact("S1", statement=statement, status="발언·주장·분석")
+        with patch(ADAPTER, side_effect=[correction(facts=[before]), correction(F1="A")]):
+            result = news.read_news_article_reclassified(
+                article(statement), explicit_future_conditional_check=True)
+        fact, = result["chunks"][0]["facts"]
+        self.assertEqual({k: fact[k] for k in before}, before)
+        self.assertEqual(fact["initialStatus"], before["status"])
+        self.assertEqual(fact["modelClassifiedStatus"], "실제 사건·관측")
+        self.assertEqual(fact["classifiedStatus"], "예상·조건부")
+        self.assertEqual(fact["reclassificationReason"], "matching_explicit_future_conditional")
+        self.assertTrue(fact["reclassificationReview"])
+        self.assertTrue(result["reclassificationReview"])
+        self.assertFalse(result["semanticCorrectnessVerified"])
+
+    def test_future_conditional_abstentions(self):
+        statement = "향후 가격이 오르면 수요가 줄어든다."
+        source = article(statement + " 가격을 논의했다.")
+        enabled = {"explicit_future_conditional_check": True}
+        for options, code, ids, expected in [
+            ({}, "A", ["S1"], "실제 사건·관측"),
+            ({"explicit_future_plan_check": True}, "A", ["S1"], "실제 사건·관측"),
+            (enabled, "A", ["S2"], "실제 사건·관측"),
+            (enabled, "A", ["S1", "S2"], "실제 사건·관측"),
+            (enabled, "B", ["S1"], "발언·주장·분석"),
+            (enabled, "C", ["S1"], "예상·조건부"),
+            (enabled, "R", ["S1"], None),
+            (enabled, "invalid", ["S1"], None),
+        ]:
+            read = correction(facts=[self.fact(*ids, statement=statement)])
+            with self.subTest(code=code, ids=ids, options=options), patch(
+                ADAPTER, side_effect=[read, correction(F1=code)]
+            ):
+                result = news.read_news_article_reclassified(source, **options)
+            fact, = result["chunks"][0]["facts"]
+            self.assertEqual(fact["classifiedStatus"], expected)
+            self.assertEqual(fact["reclassificationReview"], expected is None)
+            self.assertNotIn("modelClassifiedStatus", fact)
+            self.assertNotIn("reclassificationReason", fact)
+
     def test_direct_plan_lists_acronyms_and_coordinated_actions(self):
         plan = (
             "윤 신임 회장은 임기 3년간 학회의 학술적 위상 강화와 임상 전문성 고도화를 위해 "

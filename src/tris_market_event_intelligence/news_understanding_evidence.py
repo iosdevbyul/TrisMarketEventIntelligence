@@ -887,6 +887,33 @@ def _explicit_future_plan_status(statement: str, cited_sources: list[str]) -> st
     return None
 
 
+_FUTURE_CONDITIONAL_PAIR = re.compile(
+    r"(?P<condition>(?:새해|내년(?:부터)?|오는\d+(?:월|일)|향후|내달)"
+    r"[^.!?]{1,90}?(?:하면|되면|키우면|못하면|나면|오르면|이르면|할경우))"
+    r"(?P<separator>,?)(?P<consequence>[^.!?]{2,100}?"
+    r"(?:받게된다|받는다|이된다|가된다|늘어난다|줄어든다|커질수있다|작아질수있다|"
+    r"될수있다(?:고)?|지급된다|삭감된다))(?=$|[.!?]|고목소리)"
+)
+
+
+def _conditional_canonical(text: str) -> str:
+    text = re.sub(r"""[\s"'“”‘’]""", "", text).replace("하여", "해")
+    return re.sub(r"(취소|중단|폐지|철회)까지될수", r"\1될수", text)
+
+
+def _explicit_future_conditional_status(statement: str, cited_sources: list[str]) -> str | None:
+    """Suggest C for a directly matching future condition and outcome in one citation.
+
+    This only proposes a status, not semantic verification of the statement.
+    """
+    if len(cited_sources) != 1:
+        return None
+    match = _FUTURE_CONDITIONAL_PAIR.search(_conditional_canonical(statement))
+    if match and match.group(0) in _conditional_canonical(cited_sources[0]):
+        return _CLASS_CODES["C"]
+    return None
+
+
 def read_news_article_reclassified(
     article: dict, model: str = "gemma4:e2b", client=None, allow_partial: bool = False,
     *, section_mode: bool = False, salvage_mode: bool = False,
@@ -894,10 +921,11 @@ def read_news_article_reclassified(
     recipient_role_check: bool = False,
     publication_date_evidence_check: bool = False,
     explicit_future_plan_check: bool = False,
+    explicit_future_conditional_check: bool = False,
 ) -> dict:
     """Keep reader status and flags intact. Only classifiedStatus holds a second opinion.
 
-    A null second opinion always requires review. The optional plan check retains
+    A null second opinion always requires review. Optional future checks retain
     model disagreements for review. Neither pass verifies semantic truth.
     """
     result = read_news_article(
@@ -946,6 +974,14 @@ def read_news_article_reclassified(
                 if proposed:
                     fact.update(modelClassifiedStatus=status, classifiedStatus=proposed,
                                 reclassificationReason="matching_explicit_future_plan_predicate",
+                                reclassificationReview=True)
+            if explicit_future_conditional_check and status == _CLASS_CODES["A"]:
+                proposed = _explicit_future_conditional_status(
+                    fact["statement"], list(items[key]["sources"].values())
+                )
+                if proposed:
+                    fact.update(modelClassifiedStatus=status, classifiedStatus=proposed,
+                                reclassificationReason="matching_explicit_future_conditional",
                                 reclassificationReview=True)
             del pending[key]
 
