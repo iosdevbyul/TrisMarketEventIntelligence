@@ -22,6 +22,7 @@ from tris_market_event_intelligence.news_impact_target_policy import (
     target_error,
     target_key,
 )
+from tris_market_event_intelligence.news_understanding_evidence import CODES, CONTEXT, fits_context
 
 MODEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$")
 SYSTEM = """You analyze original financial news using the complete original article and its numbered source excerpts.
@@ -47,12 +48,53 @@ NEUTRAL requires an explicit reason why effects are immaterial, and UNCERTAIN
 is appropriate when the evidence does not support a defensible direction.
 Include only material, distinct, source-supported targets, normally 0-3; do not
 fill a quota. When evidence is insufficient, use UNCERTAIN or impacts: [].
-For SEC filings, distinguish issuer disclosures from market direction. If contentScope
+For SEC filings, distinguish issuer disclosures from market direction.
+When form4SourceFacts is present, use its decoded transaction and ownership meanings.
+Do not confuse holdings with transactions, RSUs with common stock, or a signatory
+with the reporting owner. Read footnotes for withholding and vesting conditions. If contentScope
 is PRIMARY_WITH_PARTIAL_EXHIBITS, state that attachments are incomplete and never
 invent their contents. An administrative filing may have no material impact.
 No realized returns, ex-post information, price assumptions, or investing advice.
 Choose evidence_id only from the supplied E-numbers. NEVER invent quotations;
 the application attaches the exact original text. Return JSON only."""
+
+
+def form4_source_facts(body: str) -> list[dict[str, str]]:
+    """Decode explicit Form 4 fields without inferring missing transaction facts."""
+    if "/ownershipDocument/documentType: 4" not in body.splitlines():
+        return []
+    facts: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    previous = ""
+    for line in body.splitlines():
+        key, sep, value = line.partition(": ")
+        if not sep:
+            continue
+        parts = key.split("/")
+        if len(parts) < 5 or parts[3] not in {
+            "nonDerivativeTransaction", "derivativeTransaction",
+            "nonDerivativeHolding", "derivativeHolding",
+        }:
+            continue
+        group = "/".join(parts[:4])
+        field = "/".join(parts[4:])
+        if group != previous or field in current:
+            if current:
+                facts.append(current)
+            current = {"recordType": parts[3]}
+        previous = group
+        current[field] = value
+    if current:
+        facts.append(current)
+    for fact in facts:
+        code = fact.get("transactionCoding/transactionCode", "")
+        direction = fact.get("transactionAmounts/transactionAcquiredDisposedCode/value", "")
+        fact["transactionMeaning"] = CODES.get(code, "not decoded")
+        fact["acquisitionOrDisposition"] = {"A": "acquisition", "D": "disposition"}.get(
+            direction, "not specified")
+        fact["ownershipMeaning"] = {"D": "direct", "I": "indirect"}.get(
+            fact.get("ownershipNature/directOrIndirectOwnership/value", ""), "not specified")
+    return facts
 
 
 def evidence_passages(body: str, *, max_items: int | None = None) -> list[dict[str, str]]:
@@ -130,16 +172,29 @@ def result_error(exc: Exception) -> str:
 
 
 def ask_gemma(client: httpx.Client, model: str, request: dict, *, recovery: bool = False) -> dict:
+    too_large = "CONTEXT_EXCEEDED_USE_NEWS_UNDERSTANDING_EVIDENCE_UNDERSTAND_ARTICLE"
+    if len(request["body"].encode()) > CONTEXT:
+        raise AnswerError(too_large)
     passages = evidence_passages(request["body"])
     evidence = {entry["id"]: entry["text"] for entry in passages}
     if not evidence:
         raise AnswerError("NO_USABLE_EVIDENCE")
+    # Retain the original once. Reference each legacy excerpt by character range.
+    ranges = {}
+    for identifier, text in evidence.items():
+        start = request["body"].index(text)
+        ranges[identifier] = [start, start + len(text)]
+    meanings = {"recordType", "transactionMeaning", "acquisitionOrDisposition", "ownershipMeaning"}
     payload = {
         "article": request["article"],
-        "evidence": passages,
+        "evidence": ranges,
         "body": request["body"],
+        "form4SourceFacts": [
+            {key: value for key, value in row.items() if key in meanings}
+            for row in form4_source_facts(request["body"])
+        ],
         "bodyTruncated": request["bodyTruncated"],
-        "warning": "Choose evidence_id only; exact quotes are attached by Python",
+        "warning": "Evidence IDs map to body character ranges [start,end). Choose ID only.",
     }
     if recovery:
         payload["warning"] += "; return at most three material impacts, each with short reasoning"
@@ -166,7 +221,7 @@ def ask_gemma(client: httpx.Client, model: str, request: dict, *, recovery: bool
             "format": output_schema(list(evidence)),
             "options": {
                 "temperature": 0, "seed": 20261123 + attempt,
-                "num_ctx": max(8192, len(user_message.encode("utf-8")) + 4096), "num_predict": 2048,
+                "num_ctx": CONTEXT, "num_predict": 2048,
             },
             "messages": messages,
         }
@@ -181,6 +236,8 @@ def ask_gemma(client: httpx.Client, model: str, request: dict, *, recovery: bool
         if attempt and last_error in {"MODEL_CONTENT_EMPTY", "MODEL_GENERATION_TRUNCATED"}:
             settings["format"] = "json"
             settings["options"]["num_predict"] = 3072
+        if not fits_context(settings):
+            raise AnswerError(too_large)
         result = local_chat(client, settings)
         try:
             if result.get("done_reason") == "length":
