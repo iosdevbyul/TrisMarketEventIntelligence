@@ -601,7 +601,30 @@ def _krw_amounts(text: str) -> set[Decimal] | None:
     }
 
 
-def _validate_fact(fact: dict, sources: dict, *, monetary_amount_check: bool = False) -> None:
+_LEADING_SUBJECT = re.compile(r"([가-힣A-Za-z0-9·]{2,20}?)[은는이가]\s+")
+_COMMUNICATION_END = re.compile(
+    r"(건의|요청|제안|전달|통보|제출)"
+    r"(?:할\s+(?:계획|방침|예정)이다|했다|한다|하기로\s+했다|할\s+것이다|하고\s+있다)[.!?。！？]?$"
+)
+
+
+def _recipient_as_subject(statement: str, source: str) -> bool:
+    subject = _LEADING_SUBJECT.match(statement.strip())
+    if not subject or re.search(r"""["'“”‘’「」『』«»]""", statement + source):
+        return False
+    claim_end = _COMMUNICATION_END.search(statement.rstrip())
+    source_end = _COMMUNICATION_END.search(source.rstrip())
+    if not claim_end or not source_end or claim_end[1] != source_end[1]:
+        return False
+    actor = subject[1]
+    remainder, count = re.subn(rf"(?<!\S){actor}(?:에|에게|측에)(?=\s)", "", source)
+    return count == 1 and actor not in remainder
+
+
+def _validate_fact(
+    fact: dict, sources: dict, *, monetary_amount_check: bool = False,
+    recipient_role_check: bool = False,
+) -> None:
     if not isinstance(fact, dict) or set(fact) != {"statement", "status", "evidence"}:
         raise ValueError("invalid_fact")
     statement, evidence = fact["statement"], fact["evidence"]
@@ -619,6 +642,9 @@ def _validate_fact(fact: dict, sources: dict, *, monetary_amount_check: bool = F
             cited = [_krw_amounts(sources[key]) for key in evidence]
             if None not in cited and not amounts.issubset(set().union(*cited)):
                 raise ValueError("unsupported_monetary_amount")
+    if (recipient_role_check and len(evidence) == 1
+            and _recipient_as_subject(statement, sources[evidence[0]])):
+        raise ValueError("recipient_as_subject")
     fact["classificationReview"] = fact["status"] == _READ_STATUSES[0] and bool(
         _FORECAST.search(statement) or _REVIEW_ACTUAL.search(statement)
     )
@@ -626,11 +652,13 @@ def _validate_fact(fact: dict, sources: dict, *, monetary_amount_check: bool = F
 
 def _read_facts(
     response: dict, sources: dict, *, salvage_mode: bool, monetary_amount_check: bool = False,
+    recipient_role_check: bool = False,
 ) -> tuple[list, list]:
     facts, issues = [], []
     for ordinal, fact in enumerate(_read_fact_items(response, salvage_mode=salvage_mode), 1):
         try:
-            _validate_fact(fact, sources, monetary_amount_check=monetary_amount_check)
+            _validate_fact(fact, sources, monetary_amount_check=monetary_amount_check,
+                           recipient_role_check=recipient_role_check)
         except ValueError as exc:
             if not salvage_mode:
                 raise
@@ -646,6 +674,7 @@ def read_news_article(
     article: dict, model: str = "gemma4:e2b", client=None, allow_partial: bool = False,
     *, section_mode: bool = False, salvage_mode: bool = False,
     monetary_amount_check: bool = False, isolate_section_title: bool = False,
+    recipient_role_check: bool = False,
 ) -> dict:
     """Return ordered chunks with exact half-open character spans and cited Korean facts.
     Research section mode subdivides each context group into at most five spans per call.
@@ -654,6 +683,7 @@ def read_news_article(
     The optional monetary check enables salvage and compares simple numeric won amounts
     only within cited spans. A match proves neither the amount's role nor semantic truth.
     Ambiguous compound or textual amounts are left unchecked.
+    The optional recipient check enables salvage for single-source role reversals.
     Salvage mode records one-based fact ordinals and item diagnostics per chunk.
     Coverage measures submitted body text only. Invalid chunks raise unless partial
     results are requested. Classification flags require human review and retain labels.
@@ -689,8 +719,10 @@ def read_news_article(
         submitted.extend(sources.values())
         try:
             facts, issues = _read_facts(
-                response, sources, salvage_mode=salvage_mode or monetary_amount_check,
+                response, sources,
+                salvage_mode=salvage_mode or monetary_amount_check or recipient_role_check,
                 monetary_amount_check=monetary_amount_check,
+                recipient_role_check=recipient_role_check,
             )
             chunk["facts"] = facts
             if issues:
@@ -810,6 +842,7 @@ def read_news_article_reclassified(
     article: dict, model: str = "gemma4:e2b", client=None, allow_partial: bool = False,
     *, section_mode: bool = False, salvage_mode: bool = False,
     monetary_amount_check: bool = False, isolate_section_title: bool = False,
+    recipient_role_check: bool = False,
     explicit_future_plan_check: bool = False,
 ) -> dict:
     """Keep reader status and flags intact. Only classifiedStatus holds a second opinion.
@@ -820,6 +853,7 @@ def read_news_article_reclassified(
     result = read_news_article(
         article, model, client, allow_partial, section_mode=section_mode, salvage_mode=salvage_mode,
         monetary_amount_check=monetary_amount_check,
+        recipient_role_check=recipient_role_check,
         isolate_section_title=isolate_section_title,
     )
     title = article.get("title", "")

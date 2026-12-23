@@ -507,6 +507,61 @@ class ArticleReaderTest(unittest.TestCase):
             news.read_news_article_reclassified(source, salvage_mode=True)
         chat.assert_called_once()
 
+    def test_recipient_role_check_salvages_correct_sibling_before_reclassification(self):
+        topic = "이전 기관 직원 대상 주택 특별공급 확대 등 제도 개선이 필요한 사항은"
+        body = f"특히 {topic} 정부에 적극 건의할 방침이다."
+        source = article(body)
+        bad = self.fact("S1", statement=f"정부는 {topic} 적극 건의할 방침이다.")
+        valid = self.fact("S1", statement=body)
+        response = correction(facts=[bad, valid])
+        with patch(ADAPTER, return_value=response):
+            default = news.read_news_article(source)
+            self.assertTrue(default["validationSuccessful"])
+            self.assertEqual(len(default["chunks"][0]["facts"]), 2)
+            with self.assertRaisesRegex(ValueError, "NEWS_FACTS_INVALID:S1:recipient_as_subject"):
+                news.read_news_article(source, recipient_role_check=True)
+        with patch(ADAPTER, side_effect=[response, correction(F1="A")]):
+            result = news.read_news_article_reclassified(
+                source, allow_partial=True, recipient_role_check=True,
+            )
+        self.assertFalse(result["validationSuccessful"])
+        chunk = result["chunks"][0]
+        self.assertEqual(chunk["diagnostics"], [{"ordinal": 1, "reason": "recipient_as_subject"}])
+        sibling, = chunk["facts"]
+        self.assertEqual((sibling["ordinal"], sibling["classificationId"]), (2, "F1"))
+        self.assertEqual((sibling["statement"], sibling["status"]), (body, valid["status"]))
+
+    def test_recipient_role_check_forms_and_abstentions(self):
+        for actor, recipient, action in [
+            ("위원장이", "위원장에게", "요청했다"),
+            ("AB·2가", "AB·2측에", "제안하기로 했다"),
+            ("기관은", "기관에", "전달하고 있다"),
+            ("정부는", "정부에", "통보할 것이다"),
+            ("정부는", "정부에", "제출할 예정이다"),
+        ]:
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "recipient_as_subject"):
+                news._validate_fact(self.fact("S1", statement=f"{actor} 자료를 {action}"),
+                                    {"S1": f"{recipient} 자료를 {action}."}, recipient_role_check=True)
+
+        claim = "정부는 확대를 건의한다."
+        cited = "정부에 확대를 건의한다."
+        for statement, spans in [
+            (claim, ["정부는 정부에 확대를 건의한다."]),
+            (claim, ["지방정부에 확대를 건의한다."]),
+            (claim, ["정부에는 확대를 건의한다."]),
+            (claim, ["정부에 ‘확대’를 건의한다."]),
+            ('정부는 "확대"를 건의한다.', [cited]),
+            (claim, [cited, "추가 근거다."]),
+            (claim, ["정부에 확대를 요청한다."]),
+            (claim, ["정부에 확대를 건의한다고 밝혔다."]),
+            ("정부에 확대를 건의한다.", [cited]),
+        ]:
+            with self.subTest(statement=statement, spans=spans):
+                sources = {f"S{i}": span for i, span in enumerate(spans, 1)}
+                fact = self.fact(*sources, statement=statement)
+                news._validate_fact(fact, sources, recipient_role_check=True)
+                self.assertEqual(fact["statement"], statement)
+
     def test_monetary_check_cited_spans_only_and_default_compatibility(self):
         body = ("기존 API 이용자에게는 최대 500억원의 거래대금에 적용할 수 있는 "
                 "수수료 무료 쿠폰을 제공한다.\n거래 합계는 1조원이라는 의견이다.\n"
