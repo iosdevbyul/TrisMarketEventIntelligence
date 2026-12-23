@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from .news_content_quality import classify
@@ -621,9 +621,45 @@ def _recipient_as_subject(statement: str, source: str) -> bool:
     return count == 1 and actor not in remainder
 
 
+_ETNEWS_CONTROLS = (
+    " 전자신문을 선호 매체로 추가 공유하기 페이스북 X(트위터) 메일 URL 복사 "
+    "글자크기 설정 가 작게 가 보통 가 크게 "
+)
+_TAIL_TIME = re.compile(
+    r"\d\s*(?:년|월|일|시|분)|\d{1,4}[./-]\d{1,2}|이날|오늘|당일|금일|같은 날|"
+    r"지난|오는|어제|내일|최근|올해|내년|지난해|당시"
+)
+
+
+def _unsupported_publication_date(statement: str, source: str, title: str, published: str) -> bool:
+    if re.search(r'기사|보도|발행일|게시|입력일|작성일|["“”‘’「」『』]', statement):
+        return False
+    dates = re.findall(r"(?<!\d)(\d{4})년\s*(\d{1,2})월\s*(\d{1,2})일(?!\d)", statement)
+    if len(dates) != 1:
+        return False
+    try:
+        stamp = datetime.fromisoformat(published)
+        if stamp.tzinfo is None:
+            return False
+        local = stamp.astimezone(timezone(timedelta(hours=9)))
+    except (ValueError, OverflowError):
+        return False
+    if tuple(map(int, dates[0])) != (local.year, local.month, local.day):
+        return False
+    category = re.match(r"경제 (?:경제|금융|중기·벤처) ", source)
+    if not category:
+        return False
+    header = f"{category.group()}{title} 발행일 : {local:%Y-%m-%d %H:%M}{_ETNEWS_CONTROLS}"
+    if not source.startswith(header):
+        return False
+    tail = source[len(header):]
+    return bool(tail.strip()) and not _TAIL_TIME.search(tail)
+
+
 def _validate_fact(
     fact: dict, sources: dict, *, monetary_amount_check: bool = False,
     recipient_role_check: bool = False,
+    publication_context: tuple[str, str] | None = None,
 ) -> None:
     if not isinstance(fact, dict) or set(fact) != {"statement", "status", "evidence"}:
         raise ValueError("invalid_fact")
@@ -645,6 +681,9 @@ def _validate_fact(
     if (recipient_role_check and len(evidence) == 1
             and _recipient_as_subject(statement, sources[evidence[0]])):
         raise ValueError("recipient_as_subject")
+    if (publication_context and evidence == ["S1"] and fact["status"] == _READ_STATUSES[0]
+            and _unsupported_publication_date(statement, sources["S1"], *publication_context)):
+        raise ValueError("unsupported_publication_date")
     fact["classificationReview"] = fact["status"] == _READ_STATUSES[0] and bool(
         _FORECAST.search(statement) or _REVIEW_ACTUAL.search(statement)
     )
@@ -653,12 +692,14 @@ def _validate_fact(
 def _read_facts(
     response: dict, sources: dict, *, salvage_mode: bool, monetary_amount_check: bool = False,
     recipient_role_check: bool = False,
+    publication_context: tuple[str, str] | None = None,
 ) -> tuple[list, list]:
     facts, issues = [], []
     for ordinal, fact in enumerate(_read_fact_items(response, salvage_mode=salvage_mode), 1):
         try:
             _validate_fact(fact, sources, monetary_amount_check=monetary_amount_check,
-                           recipient_role_check=recipient_role_check)
+                           recipient_role_check=recipient_role_check,
+                           publication_context=publication_context)
         except ValueError as exc:
             if not salvage_mode:
                 raise
@@ -675,6 +716,7 @@ def read_news_article(
     *, section_mode: bool = False, salvage_mode: bool = False,
     monetary_amount_check: bool = False, isolate_section_title: bool = False,
     recipient_role_check: bool = False,
+    publication_date_evidence_check: bool = False,
 ) -> dict:
     """Return ordered chunks with exact half-open character spans and cited Korean facts.
     Research section mode subdivides each context group into at most five spans per call.
@@ -684,6 +726,7 @@ def read_news_article(
     only within cited spans. A match proves neither the amount's role nor semantic truth.
     Ambiguous compound or textual amounts are left unchecked.
     The optional recipient check enables salvage for single-source role reversals.
+    The optional publication check enables salvage for dates cited only from ETNews headers.
     Salvage mode records one-based fact ordinals and item diagnostics per chunk.
     Coverage measures submitted body text only. Invalid chunks raise unless partial
     results are requested. Classification flags require human review and retain labels.
@@ -700,6 +743,10 @@ def read_news_article(
         raise ValueError("NEWS_RECOMMENDATION_PREFIX_REVIEW_REQUIRED")
 
     published = _publication_time(article.get("publishedAt"))
+    publication_context = None
+    if (publication_date_evidence_check and published and isinstance(title, str) and title.strip()
+            and isinstance(article.get("source"), str) and article["source"].startswith("etnews")):
+        publication_context = (title, published)
     chunks = _read_chunks(body, title, model, published)
     if section_mode:
         sections = []
@@ -720,7 +767,9 @@ def read_news_article(
         try:
             facts, issues = _read_facts(
                 response, sources,
-                salvage_mode=salvage_mode or monetary_amount_check or recipient_role_check,
+                salvage_mode=(salvage_mode or monetary_amount_check or recipient_role_check
+                              or publication_date_evidence_check),
+                publication_context=publication_context,
                 monetary_amount_check=monetary_amount_check,
                 recipient_role_check=recipient_role_check,
             )
@@ -843,6 +892,7 @@ def read_news_article_reclassified(
     *, section_mode: bool = False, salvage_mode: bool = False,
     monetary_amount_check: bool = False, isolate_section_title: bool = False,
     recipient_role_check: bool = False,
+    publication_date_evidence_check: bool = False,
     explicit_future_plan_check: bool = False,
 ) -> dict:
     """Keep reader status and flags intact. Only classifiedStatus holds a second opinion.
@@ -855,6 +905,7 @@ def read_news_article_reclassified(
         monetary_amount_check=monetary_amount_check,
         recipient_role_check=recipient_role_check,
         isolate_section_title=isolate_section_title,
+        publication_date_evidence_check=publication_date_evidence_check,
     )
     title = article.get("title", "")
     facts = [fact for chunk in result["chunks"] for fact in chunk["facts"]]

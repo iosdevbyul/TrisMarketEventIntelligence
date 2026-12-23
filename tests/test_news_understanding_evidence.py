@@ -507,6 +507,77 @@ class ArticleReaderTest(unittest.TestCase):
             news.read_news_article_reclassified(source, salvage_mode=True)
         chat.assert_called_once()
 
+    @staticmethod
+    def publication_article(tail="한빛이 표창을 받았다. 기념사진을 찍었다."):
+        body = (
+            "경제 중기·벤처 한빛 표창 수상 발행일 : 2026-12-23 00:05 "
+            "전자신문을 선호 매체로 추가 공유하기 페이스북 X(트위터) 메일 URL 복사 "
+            "글자크기 설정 가 작게 가 보통 가 크게 " + tail
+        )
+        return dict(article(body), title="한빛 표창 수상", source="etnews_economy",
+                    publishedAt="2026-12-22T15:05:59+00:00")
+
+    def test_publication_date_salvage_and_reclassification(self):
+        source = self.publication_article()
+        bad = self.fact("S1", statement="표창은 2026년 12월 23일에 발행되었다.")
+        valid = self.fact("S1", statement="한빛이 표창을 받았다.")
+        response = correction(facts=[bad, valid])
+        with patch(ADAPTER, return_value=response) as chat:
+            default = news.read_news_article(source)
+            self.assertTrue(default["validationSuccessful"])
+            self.assertEqual(len(default["chunks"][0]["facts"]), 2)
+            with self.assertRaisesRegex(ValueError, "NEWS_FACTS_INVALID:S1:unsupported_publication_date"):
+                news.read_news_article(source, publication_date_evidence_check=True)
+            self.assertEqual(chat.call_args_list[0], chat.call_args_list[1])
+        with patch(ADAPTER, side_effect=[response, correction(F1="A")]):
+            result = news.read_news_article_reclassified(
+                source, allow_partial=True, publication_date_evidence_check=True,
+            )
+        self.assertFalse(result["validationSuccessful"])
+        self.assertTrue(result["sourceCoverageComplete"])
+        chunk = result["chunks"][0]
+        self.assertEqual(chunk["sources"], default["chunks"][0]["sources"])
+        self.assertEqual(chunk["diagnostics"], [
+            {"ordinal": 1, "reason": "unsupported_publication_date"},
+        ])
+        sibling, = chunk["facts"]
+        self.assertEqual((sibling["ordinal"], sibling["statement"]), (2, valid["statement"]))
+
+    def test_publication_date_context_and_tail_abstentions(self):
+        fact = self.fact("S1", statement="표창은 2026년 12월 23일에 발행되었다.")
+        source = self.publication_article()
+        missing = source.copy()
+        del missing["publishedAt"]
+        cases = [missing, dict(source, source="other"), dict(source, title="다른 제목")]
+        cases.extend(dict(source, publishedAt=value) for value in (
+            "2026-12-23T00:06:00+09:00", "2026-12-23T00:05", "bad", None,
+        ))
+        cases.extend(self.publication_article(tail) for tail in (
+            "", "23일 표창을 받았다.", "이날 표창을 받았다.", "12/23 표창을 받았다.",
+        ))
+        for case in cases:
+            with self.subTest(case=case), patch(ADAPTER, return_value=correction(facts=[fact])):
+                result = news.read_news_article(case, publication_date_evidence_check=True)
+                self.assertTrue(result["validationSuccessful"])
+                self.assertEqual(result["chunks"][0]["facts"][0]["statement"], fact["statement"])
+
+    def test_publication_date_claim_abstentions(self):
+        claim = "표창은 2026년 12월 23일에 발행되었다."
+        facts = [
+            self.fact("S1", "S2", statement=claim),
+            self.fact("S1", statement=claim, status="발언·주장·분석"),
+            self.fact("S1", statement="기사 발행일은 2026년 12월 23일이다."),
+            self.fact("S1", statement=f"“{claim}”"),
+            self.fact("S1", statement=claim.replace("23일", "22일")),
+            self.fact("S1", statement=claim + " 2026년 12월 24일 전달됐다."),
+        ]
+        with patch(ADAPTER, return_value=correction(facts=facts)):
+            result = news.read_news_article(
+                self.publication_article(), publication_date_evidence_check=True,
+            )
+        self.assertEqual([f["statement"] for f in result["chunks"][0]["facts"]],
+                         [f["statement"] for f in facts])
+
     def test_recipient_role_check_salvages_correct_sibling_before_reclassification(self):
         topic = "이전 기관 직원 대상 주택 특별공급 확대 등 제도 개선이 필요한 사항은"
         body = f"특히 {topic} 정부에 적극 건의할 방침이다."
