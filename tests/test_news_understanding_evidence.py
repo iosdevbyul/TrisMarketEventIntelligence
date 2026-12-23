@@ -678,6 +678,116 @@ class ArticleReaderTest(unittest.TestCase):
         self.assertFalse(result["reclassificationReview"])
         self.assertFalse(result["semanticCorrectnessVerified"])
 
+    def test_direct_plan_lists_acronyms_and_coordinated_actions(self):
+        plan = (
+            "윤 신임 회장은 임기 3년간 학회의 학술적 위상 강화와 임상 전문성 고도화를 위해 "
+            "학회 학술지의 우수등재학술지 및 국제 학술지로의 도약, 중증 심장·호흡재활 전문인력 양성, "
+            "회원 간 소통 및 교류 활성화, 학술적 국제 교류 증진, 전문 교육 강사진의 역량과 자긍심 강화 "
+            "등을 적극 추진할 계획이다."
+        )
+        source = plan.replace("위해 ", "위해 ▲").replace(", ", ", ▲")
+        propose = news._explicit_future_plan_status
+        self.assertEqual(propose(plan, [source]), "예상·조건부")
+        for statement in (
+            "이번 인증을 계기로 유럽경제지역(EEA) 30개국에서 기존 공급 기반을 강화할 방침이다.",
+            ("시놀은 이번 투자 유치를 계기로 인공지능(AI) 기반 회원 추천 및 매칭 기술을 고도화하고 "
+             "오프라인 모임과 여행 서비스를 확대할 계획이다."),
+        ):
+            self.assertEqual(propose(statement, [statement]), "예상·조건부")
+
+    def test_direct_plan_predicate_requires_matching_unambiguous_citations(self):
+        propose = news._explicit_future_plan_status
+        plan = "한빛은 사업을 추진할 계획이다."
+        for ending in ("추진할 계획이다", "강화할 방침이다", "나설 예정이다", "나갈 방침이다"):
+            self.assertEqual(propose("한빛은 사업에 " + ending,
+                                     ["사업에 " + ending.replace(" ", "  ") + ".\n"]),
+                             "예상·조건부")
+        self.assertIsNone(propose(plan, []))
+        for mismatch in ("한빛은 사업을 확대할 계획이다.", "한빛은 사업을 추진할 예정이다."):
+            self.assertIsNone(propose(plan, [mismatch]))
+            self.assertIsNone(propose(mismatch, [plan]))
+            self.assertIsNone(propose(plan, [plan, mismatch]))
+        for other in (
+            "한빛은 준비를 완료했고, 사업을 추진할 계획이다.",
+            "한빛은 사업 계획을 발표했다.", "한빛은 사업을 추진할 계획이라고 말했다.",
+            "현행 규정에 따라 등록해야 한다.", "한빛은 사업을 추진하지 않을 계획이다.",
+            "한빛은 사업을 안 추진할 계획이다.", "한빛은 준비를 완료했고 사업을 추진할 계획이다.",
+            "준비를 마쳤다. " + plan, "“" + plan + "”", "한빛은 ‘사업’을 추진할 계획이다.",
+            "한빛은 현재 사업을 추진한다.", "한빛은 내년에 가능할 예정이다.",
+        ):
+            with self.subTest(other=other):
+                self.assertIsNone(propose(other, [other]))
+                self.assertIsNone(propose(plan, [other]))
+                self.assertIsNone(propose(other, [plan]))
+                self.assertIsNone(propose(plan, [plan, other]))
+
+    def test_explicit_future_plan_disagreements_preserve_reader_and_sources(self):
+        statements = [
+            "윤 신임 회장은 사업을 적극 추진할 계획이다.",
+            "EEA 30개국에서 기존 공급 기반을 강화할 방침이다.",
+            "국가별 제품 등록과 인허가 갱신을 추진할 계획이다.",
+            "시놀은 오프라인 모임과 여행 서비스를 확대할 계획이다.",
+        ]
+        body = "이날 " + " ".join(statements)
+        facts = [self.fact(f"S{i}", statement=s) for i, s in enumerate(statements, 1)]
+        responses = [correction(facts=facts), correction(F1="A", F2="B", F3="B", F4="B")]
+        with patch(ADAPTER, side_effect=responses) as chat:
+            result = news.read_news_article_reclassified(
+                article(body), explicit_future_plan_check=True)
+        self.assertEqual(chat.call_count, 2)
+        chunk, = result["chunks"]
+        self.assertEqual("".join(s["text"] for s in chunk["sources"]), body)
+        self.assertTrue(result["sourceCoverageComplete"])
+        self.assertTrue(result["validationSuccessful"])
+        self.assertTrue(result["reclassificationReview"])
+        self.assertFalse(result["semanticCorrectnessVerified"])
+        self.assertFalse(result["semanticCompletenessVerified"])
+        self.assertEqual(len(chunk["facts"]), 4)
+        for i, (before, after) in enumerate(zip(facts, chunk["facts"])):
+            self.assertEqual({k: after[k] for k in before}, before)
+            self.assertEqual(after["initialStatus"], before["status"])
+            model_status = "실제 사건·관측" if i == 0 else "발언·주장·분석"
+            self.assertEqual(after["modelClassifiedStatus"], model_status)
+            self.assertEqual(after["classifiedStatus"], "예상·조건부")
+            self.assertEqual(after["reclassificationReason"],
+                             "matching_explicit_future_plan_predicate")
+            self.assertTrue(after["reclassificationReview"])
+            self.assertIsNone(after["reclassificationError"])
+
+    def test_plan_check_preserves_default_errors_and_uncited_matches(self):
+        plan = "한빛은 사업을 추진할 계획이다."
+        source = article(plan + " 한빛은 사업을 확대할 계획이다.")
+        for options, code, sid, expected in [
+            ({}, "A", "S1", "실제 사건·관측"),
+            ({"explicit_future_plan_check": True}, "A", "S2", "실제 사건·관측"),
+            ({"explicit_future_plan_check": True}, "C", "S1", "예상·조건부"),
+            ({"explicit_future_plan_check": True}, "R", "S1", None),
+            ({"explicit_future_plan_check": True}, "invalid", "S1", None),
+        ]:
+            read = correction(facts=[self.fact(sid, statement=plan)])
+            with self.subTest(code=code, sid=sid), patch(
+                ADAPTER, side_effect=[read, correction(F1=code)]
+            ):
+                result = news.read_news_article_reclassified(source, **options)
+            fact, = result["chunks"][0]["facts"]
+            self.assertEqual(fact["classifiedStatus"], expected)
+            self.assertEqual(fact["reclassificationReview"], expected is None)
+            self.assertNotIn("modelClassifiedStatus", fact)
+            self.assertNotIn("reclassificationReason", fact)
+
+    def test_plan_check_respects_amount_validation(self):
+        source = article("한빛은 100억원 투자를 추진할 계획이다.")
+        bad = self.fact("S1", statement="한빛은 200억원 투자를 추진할 계획이다.")
+        with patch(ADAPTER, return_value=correction(facts=[bad])) as chat:
+            result = news.read_news_article_reclassified(
+                source, allow_partial=True, monetary_amount_check=True,
+                explicit_future_plan_check=True)
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(result["chunks"][0]["facts"], [])
+        self.assertEqual(result["chunks"][0]["error"], "unsupported_monetary_amount")
+        self.assertFalse(result["validationSuccessful"])
+        self.assertTrue(result["sourceCoverageComplete"])
+
     def test_reclassification_rejects_whole_invalid_batch(self):
         read = correction(facts=[self.fact("S1")] * 2)
         duplicate = {"done_reason": "stop", "message": {

@@ -773,14 +773,49 @@ def _classify_batch(client, settings: dict, batch: dict) -> None:
         fact["reclassificationError"] = error
 
 
+_DIRECT_PLAN = re.compile(
+    r"(?P<prefix>(?:[가-힣A-Za-z0-9 ,▲·]|\([A-Z]{2,}\))+ )"
+    r"(?P<action>추진할|강화할|확대할|나설|나갈) *(?P<form>계획|방침|예정)이다[.。]?"
+)
+_UNCLEAR_PLAN_PREFIX = re.compile(
+    r"계획|방침|예정|않|못|없|아니|아닌|(?:^| )안 |취소|철회|중단|보류|부인|"
+    r"았|었|였|했|됐|(?:라고|다고|하며|지만|면|거나|마친|마치고|끝내고|밝히고|발표한)[ ,]|완료"
+)
+
+
+def _direct_plan_predicate(text: str) -> tuple[str, str] | None:
+    text = text.strip()
+    if "\n" in text or "\r" in text:
+        return None
+    match = _DIRECT_PLAN.fullmatch(re.sub(r"\s+", " ", text))
+    if not match or _UNCLEAR_PLAN_PREFIX.search(match["prefix"]):
+        return None
+    return match["action"], match["form"]
+
+
+def _explicit_future_plan_status(statement: str, cited_sources: list[str]) -> str | None:
+    """Require a direct match and abstain if any additional citation is unclear.
+
+    This limited Korean pattern check cannot verify actors, objects or semantic truth.
+    """
+    predicate = _direct_plan_predicate(statement)
+    if predicate and cited_sources and all(
+        _direct_plan_predicate(source) == predicate for source in cited_sources
+    ):
+        return _CLASS_CODES["C"]
+    return None
+
+
 def read_news_article_reclassified(
     article: dict, model: str = "gemma4:e2b", client=None, allow_partial: bool = False,
     *, section_mode: bool = False, salvage_mode: bool = False,
     monetary_amount_check: bool = False, isolate_section_title: bool = False,
+    explicit_future_plan_check: bool = False,
 ) -> dict:
     """Keep reader status and flags intact. Only classifiedStatus holds a second opinion.
 
-    A null second opinion always requires review. Neither pass verifies semantic truth.
+    A null second opinion always requires review. The optional plan check retains
+    model disagreements for review. Neither pass verifies semantic truth.
     """
     result = read_news_article(
         article, model, client, allow_partial, section_mode=section_mode, salvage_mode=salvage_mode,
@@ -817,7 +852,16 @@ def read_news_article_reclassified(
             del pending[next(iter(pending))]  # Keep oversized evidence intact for review.
             continue
         _classify_batch(client, settings, batch)
-        for key in batch:
+        for key, fact in batch.items():
+            status = fact["classifiedStatus"]
+            if explicit_future_plan_check and status in (_CLASS_CODES["A"], _CLASS_CODES["B"]):
+                proposed = _explicit_future_plan_status(
+                    fact["statement"], list(items[key]["sources"].values())
+                )
+                if proposed:
+                    fact.update(modelClassifiedStatus=status, classifiedStatus=proposed,
+                                reclassificationReason="matching_explicit_future_plan_predicate",
+                                reclassificationReview=True)
             del pending[key]
 
     result["reclassificationReview"] = (
