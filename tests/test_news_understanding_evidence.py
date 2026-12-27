@@ -141,3 +141,27 @@ def test_oversized_followup_defers_full_source_and_no_gaps_returns_none():
         {"statement": body, "status": "reported", "evidence_id": "E1"},
     ]}), body)
     assert build_omission_request(body, first) is None
+
+def test_date_mentions_are_source_exact_not_inferred_event_dates():
+    from tris_market_event_intelligence.news_understanding_evidence import omission_plan
+
+    body = "5일 기관에 따르면 전날 회담했다."
+    first = review_response(json.dumps({"facts": [
+        {"statement": "전날 회담했다.", "status": "reported", "evidence_id": "E1"},
+    ]}), body)
+    risk = omission_plan(body, first)["selected"][0]
+    assert risk["missing_date_mentions"] == ["5일"]
+    assert risk["source"] == body
+    assert "4일" not in json.dumps(risk, ensure_ascii=False)
+
+
+def test_ongoing_action_not_merely_planned_and_mixed_clause_held():
+    body = "기관은 안정 대책을 지속 추진하고 있다."
+    response = json.dumps({"facts": [
+        {"statement": body, "status": "planned", "evidence_id": "E1"},
+    ]})
+    result = review_response(response, body)
+    assert result["retained"][0]["status"] == "reported"
+    assert result["retained"][0]["model_status"] == "planned"
+    mixed = "기관은 안정 대책을 지속 추진하고 있다면서 지원을 확대할 계획이라고 밝혔다."
+    assert guard_fact(body, "reported", mixed) == "FUTURE_STATUS_REQUIRES_REVIEW"
