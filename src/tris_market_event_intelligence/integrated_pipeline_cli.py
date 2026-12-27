@@ -31,6 +31,11 @@ def main() -> None:
     parser.add_argument("--status", type=Path, default=base / "integrated-last-run.json")
     parser.add_argument("--sources", default=",".join(OPERATIONAL_SOURCES))
     parser.add_argument("--dry-run", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--analysis-only", dest="collect", action="store_false",
+                      help="Use only locally stored news, even if the collector is unavailable")
+    mode.add_argument("--collect", action="store_true",
+                      help="Run the legacy RSS and full-text cycle (default)")
     parser.add_argument("--enable-local-analysis", action="store_true")
     parser.add_argument(
         "--enable-v3-for-new-articles", action="store_true",
@@ -54,6 +59,8 @@ def main() -> None:
     parser.add_argument("--markets", default="XKRX,XNYS,XNAS",
                         help="Target exchanges with --sessions")
     args = parser.parse_args()
+    if args.enable_v3_for_new_articles and not args.collect:
+        parser.error("--enable-v3-for-new-articles requires same-pass collection")
     if args.enable_v3_for_new_articles and (
         not args.enable_ticker_review or args.enable_local_analysis
     ):
@@ -99,6 +106,7 @@ def main() -> None:
             "network_requests": 0, "filesystem_writes": 0,
             "model_invoked": False,
             "local_model_requested": args.enable_local_analysis,
+            "collection_requested": args.collect,
             "background_service_installed": False,
             "ticker_review_requested": args.enable_ticker_review,
             "v3_fresh_only_requested": args.enable_v3_for_new_articles,
@@ -138,7 +146,7 @@ def main() -> None:
         args.db.expanduser(), status_path=args.status.expanduser(),
         selected_sources=sources, model=provider,
         enable_local_analysis=args.enable_local_analysis,
-        enable_fulltext=True,
+        enable_fulltext=args.collect, collect=args.collect,
         live_freshness_seconds=args.live_freshness_minutes * 60,
         source_success_seconds=args.source_success_minutes * 60,
         max_event_extraction=args.max_extraction,

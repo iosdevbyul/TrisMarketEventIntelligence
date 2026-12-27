@@ -16,6 +16,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Protocol
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -61,6 +62,12 @@ class PublisherBodyError(ContentError):
         self.review_required = review_required
         self.payload = payload
         self.url = url
+
+
+class ArticleFetcher(Protocol):
+    def __call__(
+        self, client: httpx.Client, url: str, limit: int, *, source: str | None = None,
+    ) -> tuple[bytes, str, str]: ...
 
 
 # Observed inner publisher body regions, not outer page/article wrappers.
@@ -122,6 +129,26 @@ def fetch(client: httpx.Client, url: str, limit: int, *, source: str | None = No
                     raise ContentError("SOURCE_TOO_LARGE")
             return bytes(payload), response.headers.get("content-type", "").lower(), url
     raise ContentError("REDIRECT_LIMIT")
+
+
+def _fetch_adapted(
+    adapter: ArticleFetcher, client: httpx.Client, url: str, limit: int, *, source: str | None,
+) -> tuple[bytes, str, str]:
+    if not allowed(url) or (source is not None and not accepts(source, url)):
+        raise ContentError("UNTRUSTED_URL")
+    original = adapter(client, url, limit, source=source)
+    if not isinstance(original, tuple) or len(original) != 3:
+        raise ContentError("INVALID_ORIGINAL_RESPONSE")
+    payload, media_type, final_url = original
+    if not isinstance(payload, bytes) or len(payload) > limit:
+        raise ContentError("INVALID_ORIGINAL_PAYLOAD")
+    if not isinstance(final_url, str) or not allowed(final_url) or (
+        source is not None and not accepts(source, final_url)
+    ):
+        raise ContentError("UNTRUSTED_URL")
+    if not isinstance(media_type, str):
+        raise ContentError("UNSUPPORTED_MEDIA_TYPE")
+    return payload, media_type, final_url
 
 
 class ArticleParser(HTMLParser):
@@ -480,15 +507,25 @@ def publisher_html_capture(payload: bytes, url: str, source: str) -> dict[str, o
         "source_url": url, "format": "HTML", "sparse_pages": "[]",
     }
 
-def capture(client: httpx.Client, url: str, *, source: str | None = None) -> dict[str, object]:
+def capture(
+    client: httpx.Client, url: str, *, source: str | None = None,
+    fetch_original: ArticleFetcher | None = None,
+) -> dict[str, object]:
     # RSS can link to programmes, galleries and index pages rather than a
     # written article. Do not mislabel their template text as article content.
     if index_identity(url) is not None:
+        if fetch_original is not None:
+            raise ContentError("SEC_CAPTURE_REQUIRES_SEC_JOB")
         return capture_sec(client, url)
     if media_page(url):
         raise ContentError("NON_ARTICLE_MEDIA_PAGE")
-    payload, media_type, final_url = (fetch(client, url, MAX_PDF_BYTES, source=source)
-                                      if source is not None else fetch(client, url, MAX_PDF_BYTES))
+    if fetch_original is not None:
+        payload, media_type, final_url = _fetch_adapted(
+            fetch_original, client, url, MAX_PDF_BYTES, source=source,
+        )
+    else:
+        payload, media_type, final_url = (fetch(client, url, MAX_PDF_BYTES, source=source)
+                                          if source is not None else fetch(client, url, MAX_PDF_BYTES))
     if media_page(final_url):
         raise ContentError("NON_ARTICLE_MEDIA_PAGE")
     if payload.startswith(b"%PDF-"):
@@ -510,7 +547,10 @@ def capture(client: httpx.Client, url: str, *, source: str | None = None) -> dic
         # is substantial; do not mistake a teaser for the full report.
         for pdf_url in (() if source in PUBLISHERS else pdf_links):
             try:
-                candidate, _, resolved = fetch(client, pdf_url, MAX_PDF_BYTES)
+                candidate, _, resolved = (
+                    _fetch_adapted(fetch_original, client, pdf_url, MAX_PDF_BYTES, source=source)
+                    if fetch_original is not None else fetch(client, pdf_url, MAX_PDF_BYTES)
+                )
                 extracted, candidate_sparse = extract_pdf(candidate)
                 if classify(extracted) == "TEXT_CANDIDATE" and len(extracted) > len(body):
                     body, sparse = extracted, candidate_sparse
@@ -586,12 +626,16 @@ def collect_full_text(
     repair_ids: tuple[int, ...] | None = None,
     media_only: bool = False,
     official_sources: tuple[str, ...] | None = None,
+    news_only: bool = False,
+    fetch_original: ArticleFetcher | None = None,
 ) -> dict[str, object]:
     """Catch up on previously discovered RSS rows without mutating them."""
     if not 1 <= limit <= MAX_PER_CYCLE:
         raise ValueError("limit must be 1..12")
     if repair_ids is not None and (not (sec_only or media_only) or not 1 <= len(repair_ids) <= limit):
         raise ValueError("Explicit repair requires a bounded source-scoped ID list")
+    if fetch_original is not None and not (media_only or news_only):
+        raise ValueError("An original fetch adapter requires publisher and/or official-news scope")
     store = NewsStore(db_path)
     initialize(store)
     now = datetime.now(UTC).isoformat()
@@ -600,7 +644,7 @@ def collect_full_text(
     newest_slots = (limit + 2) // 3
     oldest_slots = (limit + 1) // 3
     retry_slots = limit - newest_slots - oldest_slots
-    if sum((sec_only, media_only, official_sources is not None)) > 1:
+    if sum((sec_only, media_only, news_only, official_sources is not None)) > 1:
         raise ValueError("Collection scopes are mutually exclusive")
     if official_sources is not None and (not official_sources or not set(official_sources) <= {
         "fed_monetary", "fed_all", "bok_all", "bok_statistics", "bok_corrections",
@@ -612,8 +656,19 @@ def collect_full_text(
     if official_sources is not None:
         # Values are validated against the fixed allowlist above.
         scope = "a.source IN (" + ",".join("'" + s + "'" for s in official_sources) + ")"
-    if media_only:
-        scope += (" AND a.url NOT LIKE '%/iplayer/%' AND a.url NOT LIKE '%/sounds/%'\n             AND a.url NOT LIKE '%/news/videos/%' AND a.url NOT LIKE '%/news/av/%'\n             AND a.url NOT LIKE '%/video/%' AND a.url NOT LIKE '%/videos/%'\n             AND a.url NOT LIKE '%/audio/%' AND a.url NOT LIKE '%/podcasts/%'")
+    if news_only:
+        scope = ("NOT (a.source GLOB 'sec_8k_[0-9]*' OR "
+                 "a.source GLOB 'sec_filing_[0-9]*')")
+    if media_only or news_only:
+        text_page_scope = (
+            "a.url NOT LIKE '%/iplayer/%' AND a.url NOT LIKE '%/sounds/%'"
+            " AND a.url NOT LIKE '%/news/videos/%' AND a.url NOT LIKE '%/news/av/%'"
+            " AND a.url NOT LIKE '%/video/%' AND a.url NOT LIKE '%/videos/%'"
+            " AND a.url NOT LIKE '%/audio/%' AND a.url NOT LIKE '%/podcasts/%'"
+        )
+        if news_only:
+            text_page_scope = f"(NOT ({MEDIA_SQL}) OR ({text_page_scope}))"
+        scope += f" AND {text_page_scope}"
     with store.connect() as db:
         base = """
             SELECT a.id, a.url, a.source FROM articles a
@@ -668,8 +723,8 @@ def collect_full_text(
                        OR f.format='SEC_BUNDLE_PARTIAL')
                 ORDER BY a.id
             """, repair_ids).fetchall()
-    if media_only:
-        rows = [row for row in rows if not media_page(row[1])]
+    if media_only or news_only:
+        rows = [row for row in rows if row[2] not in PUBLISHERS or not media_page(row[1])]
     owned = client is None
     client = client or httpx.Client(
         trust_env=False, follow_redirects=False,
@@ -711,6 +766,8 @@ def collect_full_text(
                                     "format","sparse_pages"), existing))
                     counts["reused"] += 1
                 else:
+                    if news_only and index_identity(url) is not None:
+                        raise ContentError("SEC_CAPTURE_REQUIRES_SEC_JOB")
                     if source.startswith(("sec_8k_", "sec_filing_")) and owned and not os.environ.get(
                         "MARKET_EVENT_SEC_USER_AGENT", ""
                     ).strip():
@@ -732,6 +789,8 @@ def collect_full_text(
                                 primary_name = primary_from_submissions(captured[0], captured[2])
                         row = capture_sec(client, index_url, store=store,
                                           primary_name=primary_name)
+                    elif fetch_original is not None:
+                        row = capture(client, url, source=source, fetch_original=fetch_original)
                     else:
                         row = (capture(client, url, source=source)
                                if source in PUBLISHERS else capture(client, url))
@@ -769,7 +828,7 @@ def collect_full_text(
                         FROM article_full_text WHERE article_id=? AND body_sha256 IS NOT NULL
                         AND raw_sha256 IS NOT NULL AND raw_payload IS NOT NULL AND body IS NOT NULL
                         AND format IS NOT NULL""", (article_id,))
-                if media_only:
+                if media_only or (news_only and source in PUBLISHERS):
                     db.execute("""INSERT OR IGNORE INTO media_body_versions
                         SELECT article_id,body_sha256,raw_sha256,raw_payload,body,observed_at,format
                         FROM article_full_text WHERE article_id=? AND body_sha256 IS NOT NULL

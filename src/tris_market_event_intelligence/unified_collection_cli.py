@@ -16,32 +16,44 @@ from pathlib import Path
 
 import httpx
 
-from tris_market_event_intelligence.collector import NewsStore, OfficialNewsCollector, utc_now
+from tris_market_event_intelligence.collector import NewsStore, utc_now
+from tris_market_event_intelligence.news_collection_module import (
+    NewsAcquisitionAdapter,
+    collect_news,
+    collection_lock,
+)
 from tris_market_event_intelligence.news_source_provider import PUBLISHERS
-from tris_market_event_intelligence.operations import _write_status
-from tris_market_event_intelligence.sec_operational_discovery_cli import DEFAULT_CIKS, discover
+from tris_market_event_intelligence.operations import OPERATIONAL_SOURCES, _write_status
 from tris_market_event_intelligence.source_article_content import collect_full_text
+from tris_market_event_intelligence.source_catalog import DEFAULT_FEEDS
 
 
-def news_job(path, batches):
-    discovery = OfficialNewsCollector(
-        NewsStore(path), feeds={key: item.feed for key, item in PUBLISHERS.items()},
-    ).collect_once()
-    captures = []
-    for _ in range(batches):
-        capture = collect_full_text(path, media_only=True, limit=12)
-        captures.append(capture)
-        if not capture["attempted"]:
-            break
+def news_job(
+    path: Path, batches: int, *, adapter: NewsAcquisitionAdapter | None = None,
+    include_official_news: bool = False,
+):
+    with collection_lock(path) as locked:
+        if not locked:
+            return {"status": "ALREADY_RUNNING", "discovery": {}, "captures": []}
+        feeds = {key: item.feed for key, item in PUBLISHERS.items()}
+        if include_official_news:
+            feeds.update({key: DEFAULT_FEEDS[key] for key in OPERATIONAL_SOURCES})
+        discovery, captures = collect_news(
+            NewsStore(path), feeds=feeds, batches=batches, adapter=adapter,
+            media_only=not include_official_news, news_only=include_official_news,
+        )
     healthy = all(row["status"] in {"ok", "not_modified"} for row in discovery.values())
     return {"status": "OK" if healthy and not any(c["incomplete"] for c in captures)
             else "PARTIAL", "discovery": discovery, "captures": captures}
 
 
 def sec_job(path, ciks, days, batches):
+    from tris_market_event_intelligence.sec_operational_discovery_cli import DEFAULT_CIKS, discover
+
     agent = os.environ.get("MARKET_EVENT_SEC_USER_AGENT", "")
     if "@" not in agent:
         return {"status": "BLOCKED", "error": "SEC_CONTACT_USER_AGENT_REQUIRED"}
+    ciks = ciks or DEFAULT_CIKS
     end = datetime.now(UTC).date()
     store = NewsStore(path)
     results = []
@@ -92,9 +104,13 @@ def run_job(args, job):
     })
     try:
         if job == "news":
-            report = news_job(args.news_db, args.batches)
+            report = (
+                news_job(args.news_db, args.batches, include_official_news=True)
+                if getattr(args, "include_official_news", False)
+                else news_job(args.news_db, args.batches)
+            )
         elif job == "sec":
-            report = sec_job(args.news_db, args.cik or DEFAULT_CIKS, args.sec_days, args.batches)
+            report = sec_job(args.news_db, args.cik, args.sec_days, args.batches)
         else:
             report = economic_job(args)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error,
@@ -114,6 +130,8 @@ def main():
     parser.add_argument("--macro-db", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--job", action="append", choices=("news", "sec", "economic"))
+    parser.add_argument("--include-official-news", action="store_true",
+                        help="The news job also covers the legacy Fed and BOK RSS sources")
     parser.add_argument("--cik", type=int, action="append")
     parser.add_argument("--sec-days", type=int, default=7)
     parser.add_argument("--batches", type=int, default=2)
