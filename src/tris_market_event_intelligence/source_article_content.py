@@ -52,6 +52,45 @@ class ContentError(ValueError):
     pass
 
 
+class PublisherBodyError(ContentError):
+    """An acquired original is retained even when its article body is unverified."""
+
+    def __init__(self, payload: bytes, url: str, *, review_required: bool) -> None:
+        super().__init__("INSUFFICIENT_ARTICLE_TEXT: PUBLISHER_BODY_REVIEW_REQUIRED"
+                         if review_required else "INSUFFICIENT_ARTICLE_TEXT")
+        self.review_required = review_required
+        self.payload = payload
+        self.url = url
+
+
+# Observed inner publisher body regions, not outer page/article wrappers.
+# A missing/ambiguous region may never fall back to main/content page furniture.
+PUBLISHER_BODY_IDS = {"etnews_economy": "articleBody", "sedaily_all": "article-body"}
+PUBLISHER_BODY_CLASSES = {
+    "hankyung_all": "article-body", "yna_economy": "story-news",
+    "techcrunch_all": "entry-content", "cnbc_top": "ArticleBody-articleBody",
+}
+PUBLISHER_UI_CLASSES = {
+    "asiaeconomy_all": {"mainnews_add", "article_ad", "btn-otherLang__bx", "ad-area"},
+    "cnbc_top": {"ArticleBody-googlePreferredSourceContainer", "MobileAdhesion-container"},
+    "techcrunch_all": {"ad-unit"},
+    "yna_economy": {"related-zone"},
+}
+# An unambiguous, structurally plain semantic article is valid without a
+# publisher-specific class. Nested generic containers are not such evidence.
+PLAIN_ARTICLE_TAGS = frozenset({
+    "p", "br", "span", "b", "strong", "em", "i", "u", "sup", "sub", "a", "h1",
+    "h2", "h3", "h4", "h5", "h6", "blockquote", "ol", "ul", "li", "dl", "dt", "dd",
+    "figure", "figcaption", "img", "time", "table", "thead", "tbody", "tr", "th", "td",
+    "caption", "small", "mark", "code", "pre", "hr", "abbr", "cite", "q",
+})
+PUBLISHER_MENU = re.compile(
+    r"전자신문을\s*선호\s*매체로\s*추가\s*공유하기|글자크기\s*설정\s*가\s*작게|"
+    r"꼭\s*봐야\s*할\s*주요\s*뉴스|오늘의\s*주요\s*뉴스,\s*모닝콜|"
+    r"Choose CNBC as your preferred source on Google", re.IGNORECASE,
+)
+
+
 def allowed(url: str) -> bool:
     try:
         parsed = urlsplit(url)
@@ -120,9 +159,30 @@ class ArticleParser(HTMLParser):
         self.links: list[tuple[str, str]] = []
         self.anchors: list[tuple[str | None, list[str]]] = []
         self.ignored = 0
+        self.plain_articles: set[int] = set()
+        self.bbc_rich_regions: set[int] = set()
+        self.bbc_topic_regions: set[int] = set()
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = dict(attrs)
+        classes = set((attributes.get("class") or "").split())
+        identifier = attributes.get("id") or ""
+        is_publisher = self.source in PUBLISHERS
+        bbc = bool(self.source and self.source.startswith("bbc_"))
+        test_id = attributes.get("data-testid") or ""
+        active = {region for _, region, _ in self.frames if region is not None}
+        if bbc and test_id == "rich-text" and not self.ignored:
+            self.bbc_rich_regions.update(active)
+        if bbc and test_id == "topic-list":
+            self.bbc_topic_regions.update(active)
+        # Preserve attributed quotations: a blockquote footer can be its speaker.
+        quote_footer = tag == "footer" and any(frame[0] == "blockquote" for frame in self.frames)
+        if is_publisher and tag not in PLAIN_ARTICLE_TAGS:
+            # A generic semantic article is only a fallback when it contains
+            # prose markup, not anonymous layout containers or navigation.
+            self.plain_articles.difference_update(
+                region for _, region, _ in self.frames if region is not None
+            )
         if tag == "a":
             href = (attributes.get("href") or attributes.get("data-url")
                     or attributes.get("data-href")
@@ -134,7 +194,26 @@ class ArticleParser(HTMLParser):
                 )
                 href = matches[0] if matches else None
             self.anchors.append((href, []))
-        excluded = tag in self.IGNORED_TAGS or (
+        excluded = (tag in self.IGNORED_TAGS and not quote_footer) or (
+            bbc and tag not in self.VOID_TAGS and (
+                test_id in {"headline", "metadata", "topic-list", "promo"}
+                or any(c.endswith("-LinkItem") for c in classes)
+                or "ssrcss-gcpv13-MessageWrapper" in classes
+                or (tag == "h2" and bool(active & self.bbc_topic_regions)
+                    and "ssrcss-89o2pv-Heading" in classes)
+            )
+        ) or (
+            is_publisher and tag not in self.VOID_TAGS and (
+                (tag in {"nav", "footer", "aside", "button", "form"} and not quote_footer)
+                or (attributes.get("role") or "") in {"navigation", "complementary"}
+                or "hidden" in attributes
+                or bool(classes & PUBLISHER_UI_CLASSES.get(self.source or "", set()))
+                or (self.source == "zdnet_kr" and {"news_box", "connect"} <= classes)
+                or (self.source == "yna_economy" and {"label-box03", "display-none"} <= classes)
+                or (self.source == "asiaeconomy_all" and tag == "span"
+                    and "blind" in classes)
+            )
+        ) or (
             self.source == "edaily_all" and tag not in self.VOID_TAGS and (
                 bool(set((attributes.get("class") or "").split()) & {
                     "gg_textshow", "view_ad02", "news_domino", "copyright_s",
@@ -152,14 +231,32 @@ class ArticleParser(HTMLParser):
             classes = set((attributes.get("class") or "").split())
             identifier = attributes.get("id") or ""
             role = attributes.get("role") or ""
-            if self.source == "edaily_all" and "articleBody" in (attributes.get("itemprop") or "").split():
-                priority = 6
-            elif self.source == "zdnet_kr" and identifier == "articleBody":
-                priority = 5
-            elif self.source == "zdnet_kr" and re.fullmatch(r"content-[0-9]+", identifier) and (
-                "no=" + identifier.removeprefix("content-") in self.page_url.split("?")[-1].split("&")
-            ):
-                priority = 6
+            if is_publisher:
+                explicit = (
+                    identifier == PUBLISHER_BODY_IDS.get(self.source or "")
+                    and bool(identifier)
+                ) or (
+                    PUBLISHER_BODY_CLASSES.get(self.source or "") in classes
+                ) or (
+                    bbc and tag == "article" and any(c.endswith("-ArticleWrapper") for c in classes)
+                ) or (
+                    self.source == "cnbc_top" and any(
+                        c.startswith("ArticleBody-styles-makeit-articleBody--") for c in classes
+                    )
+                )
+                if self.source == "zdnet_kr" and re.fullmatch(r"content-[0-9]+", identifier) and (
+                    "no=" + identifier.removeprefix("content-")
+                    in self.page_url.split("?")[-1].split("&")
+                ):
+                    priority = 8
+                elif explicit or (self.source == "zdnet_kr" and identifier == "articleBody"):
+                    priority = 7
+                elif "articleBody" in (attributes.get("itemprop") or "").split():
+                    priority = 6
+                elif tag == "article" and not classes and not identifier:
+                    priority = 4
+                else:
+                    priority = 0
             elif tag == "article":
                 priority = 4
             elif identifier in self.BODY_IDS or bool(classes & self.BODY_CLASSES):
@@ -171,6 +268,8 @@ class ArticleParser(HTMLParser):
             if priority:
                 region = len(self.regions)
                 self.regions.append((priority, []))
+                if is_publisher and priority == 4:
+                    self.plain_articles.add(region)
         if tag not in self.VOID_TAGS:
             self.frames.append((tag, region, excluded))
 
@@ -206,6 +305,11 @@ class ArticleParser(HTMLParser):
             self.anchors[-1][1].append(data)
         if self.ignored or not data.strip():
             return
+        # Exact publisher heading for an inline recommendations module. Never
+        # truncate subsequent siblings; only the standalone heading is UI.
+        if (self.source == "zdnet_kr" and data.strip() == "관련기사"
+                and any(tag == "h2" for tag, _, _ in self.frames)):
+            return
         active = {region for _, region, _ in self.frames if region is not None}
         for region in active:
             self.regions[region][1].append(data.strip())
@@ -220,17 +324,31 @@ def extract_html(payload: bytes, page_url: str, *, source: str | None = None) ->
         (priority, re.sub(r"\s+", " ", " ".join(parts)).strip())
         for priority, parts in parser.regions
     ]
-    if source == "edaily_all":
-        # Fail closed rather than admitting surrounding page furniture.
-        # The observed publisher semantic body must be present and usable.
-        candidates = [item for item in candidates if item[0] == 6]
-    candidates.sort(key=lambda item: (item[0], len(item[1])), reverse=True)
-    # Prefer a specific article region, but allow the general main container
-    # when the publisher does not mark its body explicitly.
-    body = next(
-        (text for _, text in candidates if classify(text) == "TEXT_CANDIDATE"),
-        candidates[0][1] if candidates else "",
-    )
+    if source in PUBLISHERS:
+        # Highest publisher-specific level must be unique. Explicit body tags
+        # may be an alternate template, but ambiguous or empty bodies fail closed.
+        explicit = [
+            (priority, text if not (source and source.startswith("bbc_") and priority == 7
+                                   and index not in parser.bbc_rich_regions) else "")
+            for index, (priority, text) in enumerate(candidates) if priority >= 6
+        ]
+        if explicit:
+            highest = max(priority for priority, _ in explicit)
+            selected = [text for priority, text in explicit if priority == highest]
+        elif source != "edaily_all":
+            selected = [text for index, (_, text) in enumerate(candidates)
+                        if index in parser.plain_articles]
+        else:
+            selected = []
+        body = selected[0] if len(selected) == 1 else ""
+        if classify(body) != "TEXT_CANDIDATE" or PUBLISHER_MENU.search(body):
+            body = ""
+    else:
+        candidates.sort(key=lambda item: (item[0], len(item[1])), reverse=True)
+        body = next(
+            (text for _, text in candidates if classify(text) == "TEXT_CANDIDATE"),
+            candidates[0][1] if candidates else "",
+        )
     links = tuple(dict.fromkeys(
         target for href, _ in parser.links
         if allowed(target := urljoin(page_url, href))
@@ -346,6 +464,22 @@ def capture_sec(client: httpx.Client, url: str, *, store: NewsStore | None = Non
     }
 
 
+
+def publisher_html_capture(payload: bytes, url: str, source: str) -> dict[str, object]:
+    body, _ = extract_html(payload, url, source=source)
+    if classify(body, url=url) != "TEXT_CANDIDATE":
+        # The generic candidate is diagnostic only, never admitted as text.
+        diagnostic, _ = extract_html(payload, url)
+        raise PublisherBodyError(
+            payload, url, review_required=classify(diagnostic, url=url) == "TEXT_CANDIDATE",
+        )
+    return {
+        "status": "COMPLETE", "body": body,
+        "body_sha256": hashlib.sha256(body.encode()).hexdigest(),
+        "raw_sha256": hashlib.sha256(payload).hexdigest(), "raw_payload": payload,
+        "source_url": url, "format": "HTML", "sparse_pages": "[]",
+    }
+
 def capture(client: httpx.Client, url: str, *, source: str | None = None) -> dict[str, object]:
     # RSS can link to programmes, galleries and index pages rather than a
     # written article. Do not mislabel their template text as article content.
@@ -365,8 +499,10 @@ def capture(client: httpx.Client, url: str, *, source: str | None = None) -> dic
     elif ("html" in media_type or payload.lstrip().lower().startswith(
         (b"<html", b"<!doctype html")
     )):
-        body, pdf_links = (extract_html(payload, final_url, source=source)
-                           if source in {"zdnet_kr", "edaily_all"} else extract_html(payload, final_url))
+        if source in PUBLISHERS:
+            assert source is not None
+            return publisher_html_capture(payload, final_url, source)
+        body, pdf_links = extract_html(payload, final_url)
         source_data, source_url, kind, sparse = payload, final_url, "HTML", ()
         # Publisher release pages may contain only a short introduction. The
         # complete economic release or FOMC minutes can be in an official PDF.
@@ -555,7 +691,16 @@ def collect_full_text(
                           AND article_id IN (SELECT id FROM articles WHERE url=?)
                         LIMIT 1
                     """, (url,)).fetchone()
-                if (existing
+                if (existing and source in PUBLISHERS and existing[6] == "HTML"
+                        and accepts(source, url) and accepts(source, existing[1] or url)
+                        and isinstance(existing[4], bytes)
+                        and hashlib.sha256(existing[4]).hexdigest() == existing[3]):
+                    # Old text may have been captured before the strict policy.
+                    # Re-derive from immutable verified original, not old text.
+                    row = publisher_html_capture(existing[4], existing[1] or url, source)
+                    counts["reused"] += 1
+                elif (existing
+                        and (source not in PUBLISHERS or existing[6] != "HTML")
                         and (not source.startswith(("sec_8k_", "sec_filing_")) or (
                             existing[6] == "SEC_BUNDLE" and existing[0] == "COMPLETE"
                         ))
@@ -590,6 +735,17 @@ def collect_full_text(
                     else:
                         row = (capture(client, url, source=source)
                                if source in PUBLISHERS else capture(client, url))
+            except PublisherBodyError as exc:
+                error = str(exc)
+                # The original is acquired but its article region is not verified.
+                # Keep it for later structural recovery, do not publish it as body.
+                row = {
+                    "status": "REVIEW_REQUIRED" if exc.review_required else "INCOMPLETE",
+                    "source_url": exc.url,
+                    "body_sha256": None, "body": None,
+                    "raw_sha256": hashlib.sha256(exc.payload).hexdigest(),
+                    "raw_payload": exc.payload, "format": "HTML", "sparse_pages": "[]",
+                }
             except (ContentError, httpx.HTTPError, OSError) as exc:
                 error = str(exc) if isinstance(exc, ContentError) else type(exc).__name__
                 state = ("NON_ARTICLE" if error == "NON_ARTICLE_MEDIA_PAGE"
