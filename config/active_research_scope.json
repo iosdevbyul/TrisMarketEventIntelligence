@@ -6,7 +6,11 @@
     "previous": "P2-prediction-error-correction",
     "userApproval": "Owner explicitly requested removal of article character limits and correction of CI in the December 17 conversation.",
     "evidence": "The source-admission and factual interpretation changes are tracked in PR #342. Existing prediction, price and learning evidence remains unchanged.",
-    "status": "News understanding is the only active task. Economic-impact and market-direction work is paused and is not accepted or completed by this transition."
+    "status": "News understanding is the only active task. Economic-impact and market-direction work is paused and is not accepted or completed by this transition.",
+    "collectorModuleException": {
+      "userApproval": "2026-12-27 13:40 KST: user explicitly requested an independent replaceable collector after the current collection repair.",
+      "evidence": "PR #348 body-extraction repair; two operational media-writer paths wrote the same DB with differing parser versions. Post-cutover 25/25 actual complete body/hash replays matched; 11 incomplete kept separate. Structural scope only, no model change."
+    }
   },
   "orderedProblems": [
     "Understand the news first",
@@ -17,12 +21,14 @@
     "Reject recommendation-only shells before model analysis without rejecting real, short factual alerts or articles next to recommendations. Preserve raw captures and use only verified source content.",
     "Distinguish reported actions, states and observations from proposed, attributed and conditional claims. Keep figures tied to their actor, unit, time period and evidence.",
     "Distinguish Form 4 sales, purchases, grants, tax withholding, actual transaction rows and holdings using supported source fields. Do not guess absent or conflicting fields.",
-    "Preserve prior Test A evidence as regression only. For new comparison cases, freeze source hashes and factual labels before inference, use matching inputs across arms, report unsupported or wrong factual assertions and exclusions, and do not claim independence without evidence."
+    "Preserve prior Test A evidence as regression only. For new comparison cases, freeze source hashes and factual labels before inference, use matching inputs across arms, report unsupported or wrong factual assertions and exclusions, and do not claim independence without evidence.",
+    "News collection is independently executable with no LLM or analysis. A versioned article input contract preserves identity, source, URL, title, published/detected/observed clocks, verified complete body and raw/body hashes. Existing verified records are preserved.",
+    "A single canonical collection module owns news acquisition and its retry/provenance behavior; analysis-only paths make no implicit network acquisition calls. Two interchangeable adapters delivering identical verified inputs produce identical consumer inputs and deterministic outputs; failed captures remain separate and do not block other articles."
   ],
   "nonGoals": [
-    "No economic-impact, future market-direction, price joins, training, model promotion, trading, broad collection redesign, or other project work.",
+    "No economic-impact, future market-direction, price joins, training, model promotion, trading, broad collection redesign beyond the narrowly authorized replaceable news collector boundary, or other project work.",
     "No deployment or automatic merge of the implementation PR, changes to the verification workflow or scope checker, or edits to protected records or production databases.",
-    "Changes to operational input paths are limited to preserving the full original article; no new economic or forecast functionality."
+    "Operational input changes are limited to preserving the full original article and independently replaceable collection/analysis boundaries; no new economic or forecast functionality. No production schema migration or data rewrite."
   ],
   "allowedPaths": [
     "src/tris_market_event_intelligence/gemma_original_article_batch_cli.py",
@@ -33,6 +39,17 @@
     "tests/test_news_content_quality.py",
     "tests/test_news_understanding_evidence.py",
     "src/tris_market_event_intelligence/automatic_news_pipeline.py",
-    "src/tris_market_event_intelligence/event_aware_forecast.py"
+    "src/tris_market_event_intelligence/event_aware_forecast.py",
+    "src/tris_market_event_intelligence/news_collection_module.py",
+    "src/tris_market_event_intelligence/article_input.py",
+    "src/tris_market_event_intelligence/operations.py",
+    "src/tris_market_event_intelligence/unified_collection_cli.py",
+    "src/tris_market_event_intelligence/integrated_pipeline.py",
+    "src/tris_market_event_intelligence/integrated_pipeline_cli.py",
+    "tests/test_news_collection_module.py",
+    "tests/test_article_input.py",
+    "tests/test_unified_collection.py",
+    "tests/test_integrated_pipeline.py",
+    "tests/test_macos_operations.py"
   ]
 }
