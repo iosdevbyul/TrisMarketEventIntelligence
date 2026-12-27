@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
+import sqlite3
 import sys
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
@@ -12,9 +14,13 @@ from unittest.mock import patch
 import httpx
 import pytest
 
+from tris_market_event_intelligence.collector import NewsStore
 from tris_market_event_intelligence.impact import ImpactResult
 from tris_market_event_intelligence.integrated_pipeline import run_integrated_pass
 from tris_market_event_intelligence.integrated_pipeline_cli import main
+from tris_market_event_intelligence.news_collection_module import collection_lock
+from tris_market_event_intelligence.operations import run_cycle
+from tris_market_event_intelligence.source_article_content import initialize
 
 
 def news_rss(*, age_seconds: int = 10) -> bytes:
@@ -181,3 +187,60 @@ def test_cli_refuses_unknown_sources_before_network_and_model(tmp_path: Path) ->
     ]), pytest.raises(SystemExit):
         main()
     assert list(tmp_path.iterdir()) == []
+
+
+def test_cli_analysis_only_handles_precollected_news_while_collector_locked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / "news.sqlite3"
+    status = tmp_path / "integrated.json"
+    with fake_client() as client:
+        run_cycle(path, selected_sources=("fed_monetary",), client=client)
+    with (
+        collection_lock(path) as locked,
+        patch.object(sys, "argv", [
+            "market-event-integrated", "--db", str(path), "--status", str(status),
+            "--sources", "fed_monetary", "--analysis-only",
+        ]),
+        patch("tris_market_event_intelligence.integrated_pipeline.run_cycle",
+              side_effect=AssertionError("No collection in analysis-only mode")),
+        patch.object(httpx.HTTPTransport, "handle_request",
+                     side_effect=AssertionError("No network in extraction-only pass")),
+    ):
+        assert locked
+        main()
+    report = json.loads(capsys.readouterr().out)
+    assert report == json.loads(status.read_text())
+    assert report["status"] == "healthy"
+    assert report["collection"] is None and report["collection_mode"] == "analysis_only"
+    assert report["event_extraction"]["events"] >= 1
+    assert not report["model_invoked"]
+
+
+def test_integrated_analysis_only_gates_precollected_model_input(tmp_path: Path) -> None:
+    path = tmp_path / "news.sqlite3"
+    with fake_client() as client:
+        run_cycle(path, selected_sources=("fed_monetary",), client=client)
+    initialize(NewsStore(path))
+    body = "The Committee raised the interest rate by 25 basis points."
+    with sqlite3.connect(path) as db:
+        db.execute("""
+            INSERT INTO article_full_text (article_id,status,observed_at,body,body_sha256)
+            VALUES (1,'COMPLETE',?,?,'invalid')
+        """, (datetime.now(UTC).isoformat(), body))
+    model = EmptyLocalModel()
+    options = {
+        "selected_sources": ("fed_monetary",), "collect": False,
+        "enable_local_analysis": True, "model": model,
+    }
+    with patch("tris_market_event_intelligence.integrated_pipeline.run_cycle",
+               side_effect=AssertionError("No collection in analysis-only mode")):
+        invalid = run_integrated_pass(path, **options)
+        assert not invalid["model_invoked"]
+        with sqlite3.connect(path) as db:
+            db.execute("UPDATE article_full_text SET body_sha256=? WHERE article_id=1",
+                       (hashlib.sha256(body.encode()).hexdigest(),))
+        valid = run_integrated_pass(path, **options)
+        repeated = run_integrated_pass(path, **options)
+    assert valid["model_invoked"] and model.calls == 1
+    assert repeated["analysis"]["selected_event_ids"] == []

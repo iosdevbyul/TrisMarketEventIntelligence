@@ -4,7 +4,6 @@ No service activation, portal HTML crawling, API credentials, trading, or AI cal
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import tempfile
@@ -14,6 +13,11 @@ import httpx
 
 from tris_market_event_intelligence.claim_store import ClaimProcessor
 from tris_market_event_intelligence.collector import NewsStore, OfficialNewsCollector, utc_now
+from tris_market_event_intelligence.news_collection_module import (
+    NewsAcquisitionAdapter,
+    collect_news,
+    collection_lock,
+)
 from tris_market_event_intelligence.operational_history import history_path_for, record_cycle
 from tris_market_event_intelligence.source_article_content import collect_full_text
 from tris_market_event_intelligence.source_catalog import DEFAULT_FEEDS
@@ -44,11 +48,30 @@ def _write_status(path: Path, content: dict[str, object]) -> None:
             os.unlink(filename)
 
 
+def process_collected_news(db_path: Path) -> tuple[int, int]:
+    """Run the existing claims and story indexing on locally stored articles."""
+    claims = ClaimProcessor(db_path)
+    stories = StoryIndex(db_path)
+    claim_total = grouped_total = 0
+    while True:
+        batch = claims.process_pending()
+        claim_total += batch.claims
+        if batch.processed < 1000:
+            break
+    while True:
+        batch = stories.index_pending()
+        grouped_total += batch.indexed
+        if batch.indexed < 1000:
+            break
+    return claim_total, grouped_total
+
+
 def run_cycle(
     db_path: Path, *, status_path: Path | None = None,
     selected_sources: tuple[str, ...] = OPERATIONAL_SOURCES,
     client: httpx.Client | None = None,
     enable_fulltext: bool = False,
+    adapter: NewsAcquisitionAdapter | None = None,
 ) -> dict[str, object]:
     """One finite cycle. Reject overlapping invocations before any network calls.
 
@@ -60,13 +83,8 @@ def run_cycle(
     unknown = set(selected_sources).difference(DEFAULT_FEEDS)
     if unknown:
         raise ValueError(f"Unknown sources: {', '.join(sorted(unknown))}")
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = db_path.with_name(db_path.name + ".cycle.lock")
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    with os.fdopen(fd, "w") as lock:
-        try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with collection_lock(db_path) as locked:
+        if not locked:
             return {
                 "status": "already_running", "source_results": {},
                 "new_articles": 0, "new_claims": 0,
@@ -78,27 +96,13 @@ def run_cycle(
             store.initialize()
             before = store.stats()["articles"]
             # Network failures on one source must not abort claim processing.
-            results = OfficialNewsCollector(
-                store, client=client,
+            results, captures = collect_news(
+                store, client=client, batches=int(enable_fulltext), adapter=adapter,
                 feeds={name: DEFAULT_FEEDS[name] for name in selected_sources},
-            ).collect_once()
-            fulltext = (
-                collect_full_text(db_path, client=client)
-                if enable_fulltext else None
+                rss_factory=OfficialNewsCollector, fulltext_collector=collect_full_text,
             )
-            claims = ClaimProcessor(db_path)
-            stories = StoryIndex(db_path)
-            claim_total = grouped_total = 0
-            while True:
-                batch = claims.process_pending()
-                claim_total += batch.claims
-                if batch.processed < 1000:
-                    break
-            while True:
-                batch = stories.index_pending()
-                grouped_total += batch.indexed
-                if batch.indexed < 1000:
-                    break
+            fulltext = captures[0] if captures else None
+            claim_total, grouped_total = process_collected_news(db_path)
             ok = sum(x["status"] in {"ok", "not_modified"} for x in results.values())
             status = "failed" if ok == 0 else "healthy" if ok == len(results) else "degraded"
             # An existing backlog or review-only PDF is not a failed cycle.
@@ -124,7 +128,7 @@ def run_cycle(
                 "scraping_used": False,
                 "fulltext_acquisition_enabled": enable_fulltext,
             }
-    
+
         except Exception as exc:  # noqa: BLE001 - record uncaught cycle failures safely
             # Do not leave a stale healthy checkpoint after an unexpected failure.
             # Exception messages can contain URLs, secrets or article contents:

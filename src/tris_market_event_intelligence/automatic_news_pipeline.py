@@ -1,4 +1,4 @@
-"""Automatic news collection -> verified original article -> Gemma reasoning.
+"""Analyze verified original articles, with optional legacy collection.
 
 Opt-in foreground worker. A single nonblocking process lock prevents duplicate
 AI jobs; a durable SQLite ledger enables crash recovery and visibility.
@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 import fcntl
-import hashlib
 import json
 import os
 import sqlite3
@@ -18,6 +17,11 @@ from pathlib import Path
 
 import httpx
 
+from tris_market_event_intelligence.article_input import (
+    ArticleInput,
+    ArticleInputError,
+    article_input_sql,
+)
 from tris_market_event_intelligence.automatic_forecast_precommitment import (
     initialize as initialize_forecasts,
 )
@@ -33,7 +37,6 @@ from tris_market_event_intelligence.gemma_original_article_batch_cli import (
 )
 from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure, capture_inference
 from tris_market_event_intelligence.market_outcome_validation_cli import _mappings
-from tris_market_event_intelligence.news_content_quality import classify
 from tris_market_event_intelligence.news_semantic_consistency import compare_analyses
 from tris_market_event_intelligence.news_source_provider import MEDIA_SQL
 from tris_market_event_intelligence.operations import OPERATIONAL_SOURCES, run_cycle
@@ -66,6 +69,19 @@ def pending(db: sqlite3.Connection, model: str, limit: int,
             observed_now: datetime | None = None, sec_only: bool = False,
             media_only: bool = False,
             retry_failed_ids: tuple[int, ...] = ()) -> tuple[list[sqlite3.Row], dict[str, int]]:
+    selected, coverage = _pending_inputs(
+        db, model, limit, retry_minutes, fresh_only_minutes=fresh_only_minutes,
+        observed_now=observed_now, sec_only=sec_only, media_only=media_only,
+        retry_failed_ids=retry_failed_ids,
+    )
+    return [row for row, _ in selected], coverage
+
+
+def _pending_inputs(
+    db: sqlite3.Connection, model: str, limit: int, retry_minutes: int,
+    *, fresh_only_minutes: int | None, observed_now: datetime | None,
+    sec_only: bool, media_only: bool, retry_failed_ids: tuple[int, ...],
+) -> tuple[list[tuple[sqlite3.Row, ArticleInput]], dict[str, int]]:
     db.row_factory = sqlite3.Row
     tables = {r[0] for r in db.execute(
         "SELECT name FROM sqlite_master WHERE type='table'"
@@ -86,13 +102,6 @@ def pending(db: sqlite3.Connection, model: str, limit: int,
     fulltext_columns = {
         column[1] for column in db.execute("PRAGMA table_info(article_full_text)")
     }
-    body_observed_expr = (
-        "f.observed_at AS body_observed_at"
-        if "observed_at" in fulltext_columns
-        else "NULL AS body_observed_at"
-    )
-    format_expr = "f.format" if "format" in fulltext_columns else "NULL"
-    error_expr = "f.error_code" if "error_code" in fulltext_columns else "NULL"
     sec_guard = (
         "AND f.format IN ('SEC_BUNDLE','SEC_BUNDLE_PARTIAL')"
         if sec_only and "format" in fulltext_columns else ""
@@ -104,10 +113,7 @@ def pending(db: sqlite3.Connection, model: str, limit: int,
         if fresh_only_minutes is not None else "a.id"
     )
     candidates = db.execute(
-        f"""SELECT a.id, a.source, a.title, a.url, a.published_at,
-                  a.detected_at, f.body, f.body_sha256, f.sparse_pages,
-                  {body_observed_expr}, {format_expr} AS content_format,
-                  {error_expr} AS content_error,
+        f"""SELECT {article_input_sql(db, include_raw=False)},
                   l.status AS prior_status, l.processed_at AS prior_at,
                   l.attempts AS prior_attempts
            FROM articles a JOIN article_full_text f ON f.article_id=a.id
@@ -116,7 +122,7 @@ def pending(db: sqlite3.Connection, model: str, limit: int,
            WHERE f.status='COMPLETE' AND f.body IS NOT NULL AND {scope} {sec_guard}
              AND (l.status IS NULL OR l.status='FAILED')
            ORDER BY {order} LIMIT 2000""", (model,)
-    ).fetchall()
+    )
     current = observed_now or datetime.now(UTC)
     cutoff = current - timedelta(minutes=retry_minutes)
     fresh_cutoff = (
@@ -125,9 +131,11 @@ def pending(db: sqlite3.Connection, model: str, limit: int,
     )
     blocked_fresh = 0
     blocked_quality = 0
+    candidate_count = 0
     ready_new = []
     ready_retry = []
     for row in candidates:
+        candidate_count += 1
         if fresh_cutoff is not None:
             try:
                 published = datetime.fromisoformat(row["published_at"])
@@ -146,19 +154,21 @@ def pending(db: sqlite3.Connection, model: str, limit: int,
             if not fresh:
                 blocked_fresh += 1
                 continue
-        body = row["body"]
-        digest = row["body_sha256"]
-        if not isinstance(body, str) or not isinstance(digest, str):
-            continue
-        if hashlib.sha256(body.encode()).hexdigest() != digest:
-            continue
-        if classify(body, url=row["url"], title=row["title"],
-                    sparse=row["sparse_pages"]) != "TEXT_CANDIDATE":
+        try:
+            # Read originals within the candidate cursor's SQLite snapshot,
+            # without retaining their bytes across the bounded queue.
+            raw = db.execute(
+                "SELECT raw_payload FROM article_full_text WHERE article_id=?",
+                (row["id"],),
+            ).fetchone()[0] if "raw_payload" in fulltext_columns else None
+            article = ArticleInput.from_row(row, raw_payload=raw)
+        except ArticleInputError:
             blocked_quality += 1
             continue
+        item = (row, article)
         if row["prior_status"] == "FAILED":
             if row["id"] in retry_failed_ids:
-                ready_retry.append(row)
+                ready_retry.append(item)
                 continue
             if row["prior_attempts"] >= 3:
                 continue
@@ -167,12 +177,12 @@ def pending(db: sqlite3.Connection, model: str, limit: int,
                     continue
             except (TypeError, ValueError):
                 continue
-            ready_retry.append(row)
+            ready_retry.append(item)
         else:
-            ready_new.append(row)
+            ready_new.append(item)
     if retry_failed_ids:
-        return [row for row in ready_retry if row["id"] in retry_failed_ids][:limit], {
-            "eligible": len(candidates), "missingFullText": missing,
+        return [item for item in ready_retry if item[1].article_id in retry_failed_ids][:limit], {
+            "eligible": candidate_count, "missingFullText": missing,
             "readyNew": len(ready_new), "readyRetry": len(ready_retry),
             "contentQualityRejected": blocked_quality,
         }
@@ -180,14 +190,14 @@ def pending(db: sqlite3.Connection, model: str, limit: int,
         # Fresh-only mode does not borrow spare slots from past article IDs.
         chosen = (ready_new + ready_retry)[:limit]
         return chosen, {
-            "eligible": len(candidates), "missingFullText": missing,
+            "eligible": candidate_count, "missingFullText": missing,
             "readyNew": len(ready_new), "readyRetry": len(ready_retry),
             "contentQualityRejected": blocked_quality,
             "freshOnlyMinutes": fresh_only_minutes,
             "freshClockRejected": blocked_fresh,
             "freshAdmissible": len(ready_new) + len(ready_retry),
             "noHistoricalBackfill": True,
-            "freshQueryLimitReached": len(candidates) == 2000,
+            "freshQueryLimitReached": candidate_count == 2000,
         }
     # A large historical backlog must not prevent newly collected news from
     # receiving timely analysis. Reserve capacity for old news and due retries.
@@ -200,13 +210,13 @@ def pending(db: sqlite3.Connection, model: str, limit: int,
         + ready_retry[:retry_slots]
     )
     # For small backlogs the two new-news queues may overlap.
-    unique = {row["id"]: row for row in selected}
-    for row in list(reversed(ready_new)) + ready_retry:
+    unique = {item[1].article_id: item for item in selected}
+    for item in list(reversed(ready_new)) + ready_retry:
         if len(unique) >= limit:
             break
-        unique.setdefault(row["id"], row)
+        unique.setdefault(item[1].article_id, item)
     return list(unique.values())[:limit], {
-        "eligible": len(candidates), "missingFullText": missing,
+        "eligible": candidate_count, "missingFullText": missing,
         "readyNew": len(ready_new), "readyRetry": len(ready_retry),
         "contentQualityRejected": blocked_quality,
     }
@@ -214,7 +224,7 @@ def pending(db: sqlite3.Connection, model: str, limit: int,
 
 def process(db_path: Path, *, model: str = "gemma4:e2b",
             limit: int = 10, retry_minutes: int = 30,
-            collect: bool = True, client: httpx.Client | None = None,
+            collect: bool = False, client: httpx.Client | None = None,
             verification_runs: int = 1, seal_forecasts: bool = False,
             mappings_path: Path | None = None,
             fresh_only_minutes: int | None = None,
@@ -265,7 +275,7 @@ def process(db_path: Path, *, model: str = "gemma4:e2b",
             if seal_forecasts:
                 initialize_forecasts(db)
             db.commit()
-            rows, coverage = pending(
+            rows, coverage = _pending_inputs(
                 db, model, limit, retry_minutes,
                 fresh_only_minutes=fresh_only_minutes,
                 observed_now=datetime.now(UTC), sec_only=sec_only, media_only=media_only,
@@ -279,17 +289,10 @@ def process(db_path: Path, *, model: str = "gemma4:e2b",
             commitment_counts: dict[str, int] = {}
             results = []
             try:
-                for row in rows:
-                    body = row["body"]
+                for row, article in rows:
                     request = {
-                        "article": {
-                            "articleId": row["id"], "source": row["source"],
-                            "title": row["title"], "url": row["url"],
-                            "publishedAt": row["published_at"],
-                            "detectedAt": row["detected_at"],
-                            "bodySha256": row["body_sha256"],
-                        },
-                        "body": body,
+                        "article": article.model_article(),
+                        "body": article.body,
                         "bodyTruncated": False,
                     }
                     if row["source"].startswith(("sec_8k_", "sec_filing_")):
@@ -408,7 +411,11 @@ def main() -> None:
     parser.add_argument("--watch", action="store_true")
     parser.add_argument("--verification-runs", type=int, choices=(1, 2), default=1,
                         help="1=unverified single analysis; 2=compare independent model calls")
-    parser.add_argument("--skip-collection", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--analysis-only", "--skip-collection", action="store_true",
+                      help="Analyze stored article inputs (default)")
+    mode.add_argument("--collect", action="store_true",
+                      help="Run the legacy collection cycle before analysis")
     parser.add_argument("--sec-only", action="store_true")
     parser.add_argument(
         "--fresh-only-minutes", type=int,
@@ -430,7 +437,7 @@ def main() -> None:
         try:
             result = process(args.db.expanduser(), model=args.model,
                              limit=args.limit, retry_minutes=args.retry_minutes,
-                             collect=not args.skip_collection,
+                             collect=args.collect,
                              verification_runs=args.verification_runs,
                              seal_forecasts=args.seal_forecasts,
                              mappings_path=args.mappings,

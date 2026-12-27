@@ -1,7 +1,6 @@
 """Opt-in Stage 2 dual forecasts using source-only, point-in-time context."""
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import sqlite3
@@ -9,6 +8,11 @@ from datetime import datetime
 
 import httpx
 
+from tris_market_event_intelligence.article_input import (
+    ArticleInputError,
+    body_provenance_sql,
+    verify_body,
+)
 from tris_market_event_intelligence.gemma_original_article_batch_cli import (
     AnswerError,
     evidence_passages,
@@ -17,7 +21,6 @@ from tris_market_event_intelligence.gemma_original_article_batch_cli import (
     validate_answer,
 )
 from tris_market_event_intelligence.local_ai_adapter import local_chat
-from tris_market_event_intelligence.news_content_quality import classify
 
 VERSION = "event_aware_dual_v1"
 DIRECTIONS = ["UP", "DOWN", "NEUTRAL", "UNCERTAIN"]
@@ -46,18 +49,25 @@ def prior_context(db: sqlite3.Connection, article: dict) -> list[dict]:
         return []
     columns = {row[1] for row in db.execute("PRAGMA table_info(articles)")}
     url_expr = "a.url" if "url" in columns else "NULL"
-    rows = db.execute(
+    source_expr = "a.source" if "source" in columns else "NULL"
+    cursor = db.cursor()
+    cursor.row_factory = sqlite3.Row
+    rows = cursor.execute(
         f"""SELECT a.id, a.title, a.published_at, a.detected_at,
-                  f.observed_at, f.body, f.body_sha256, {url_expr}
+                  f.body, f.body_sha256, {url_expr} AS url, {source_expr} AS source,
+                  {body_provenance_sql(db)}
            FROM articles a JOIN article_full_text f ON a.id=f.article_id
            WHERE a.id != ? AND f.status='COMPLETE'
              AND f.body IS NOT NULL AND a.published_at < ?
            ORDER BY a.published_at DESC LIMIT 500""",
         (article["articleId"], article["publishedAt"]),
-    ).fetchall()
+    )
     current = _tokens(article["title"])
     candidates = []
-    for article_id, title, published, detected, observed, body, digest, url in rows:
+    for row in rows:
+        if not isinstance(row["title"], str) or not row["title"].strip():
+            continue
+        published, detected, observed = row["published_at"], row["detected_at"], row["body_observed_at"]
         clocks = [_clock(t) for t in (published, detected, observed)]
         if any(t is None for t in clocks):
             continue
@@ -66,17 +76,22 @@ def prior_context(db: sqlite3.Connection, article: dict) -> list[dict]:
             continue
         if not pub <= det <= obs <= cutoff or pub >= cutoff:
             continue
-        if not isinstance(body, str) or hashlib.sha256(body.encode()).hexdigest() != digest:
+        try:
+            verify_body(
+                body=row["body"], digest=row["body_sha256"], url=row["url"] or "",
+                title=row["title"], sparse=row["sparse_pages"], source=row["source"],
+                content_url=row["content_url"], content_format=row["content_format"],
+                raw_payload=row["raw_payload"], raw_digest=row["raw_sha256"],
+            )
+        except ArticleInputError:
             continue
-        if classify(body, title=title, url=url or "") != "TEXT_CANDIDATE":
-            continue
-        overlap = len(current & _tokens(title))
+        overlap = len(current & _tokens(row["title"]))
         if overlap < 2:
             continue
         candidates.append((overlap, {
-            "articleId": article_id, "title": title, "publishedAt": published,
-            "detectedAt": detected, "bodyObservedAt": observed, "bodySha256": digest,
-            "excerpt": body[:600],
+            "articleId": row["id"], "title": row["title"], "publishedAt": published,
+            "detectedAt": detected, "bodyObservedAt": observed, "bodySha256": row["body_sha256"],
+            "excerpt": row["body"][:600],
         }))
     # Prefer the earliest observed copy of identical content, then rank.
     candidates.sort(key=lambda item: (_clock(item[1]["bodyObservedAt"]), item[1]["articleId"]))

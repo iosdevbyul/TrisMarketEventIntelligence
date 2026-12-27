@@ -6,18 +6,22 @@ This deliberately does not checkpoint impact_runs or alter the existing launchd 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
 
+from tris_market_event_intelligence.article_input import (
+    ArticleInput,
+    ArticleInputError,
+    article_input_sql,
+)
 from tris_market_event_intelligence.local_ai_adapter import capture_inference, local_chat
-from tris_market_event_intelligence.news_content_quality import classify
 from tris_market_event_intelligence.news_impact_target_policy import (
     target_error,
     target_key,
@@ -195,40 +199,33 @@ def ask_gemma(client: httpx.Client, model: str, request: dict, *, recovery: bool
 
 
 def verified_articles(db_path: Path, limit: int | None) -> tuple[list[dict], dict]:
+    inputs, coverage = _verified_article_inputs(db_path, limit)
+    return [{**item.model_article(), "body": item.body} for item in inputs], coverage
+
+
+def _verified_article_inputs(db_path: Path, limit: int | None) -> tuple[list[ArticleInput], dict]:
     if not db_path.is_file() or db_path.is_symlink():
         raise ValueError("Existing non-symlink source DB required")
     uri = db_path.resolve().as_uri() + "?mode=ro"
-    with sqlite3.connect(uri, uri=True) as db:
+    articles: list[ArticleInput] = []
+    invalid = 0
+    with closing(sqlite3.connect(uri, uri=True)) as db:
         db.execute("PRAGMA query_only=ON")
+        db.row_factory = sqlite3.Row
         rows = db.execute(
-            """SELECT a.id, a.source, a.title, a.url, a.published_at,
-                      a.detected_at, f.body, f.body_sha256, f.sparse_pages
+            f"""SELECT {article_input_sql(db)}
                FROM article_full_text f JOIN articles a ON a.id=f.article_id
                WHERE f.status='COMPLETE' AND f.body IS NOT NULL
                ORDER BY a.id ASC"""
-        ).fetchall()
-    articles: list[dict] = []
-    invalid = 0
-    for row in rows:
-        article_id, source, title, url, published, detected, body, digest, sparse = row
-        if (not isinstance(body, str) or not isinstance(digest, str)
-                or hashlib.sha256(body.encode()).hexdigest() != digest
-                or classify(body, url=url, title=title, sparse=sparse) != "TEXT_CANDIDATE"):
-            invalid += 1
-            continue
-        articles.append({
-            "articleId": article_id,
-            "source": source,
-            "title": title,
-            "url": url,
-            "publishedAt": published,
-            "detectedAt": detected,
-            "body": body,
-            "bodySha256": digest,
-        })
+        )
+        for row in rows:
+            try:
+                articles.append(ArticleInput.from_row(row))
+            except ArticleInputError:
+                invalid += 1
     selected = articles if limit is None else articles[:limit]
     return selected, {
-        "completeRows": len(rows), "validCompleteRows": len(articles),
+        "completeRows": len(articles) + invalid, "validCompleteRows": len(articles),
         "invalidRowsExcluded": invalid, "selected": len(selected),
     }
 
@@ -280,7 +277,7 @@ def analyze(
         raise ValueError("Invalid model identifier")
     if output_dir.is_symlink() or output_dir.resolve() == db_path.resolve().parent:
         raise ValueError("Output must be a distinct non-symlink directory")
-    articles, coverage = verified_articles(db_path, limit)
+    articles, coverage = _verified_article_inputs(db_path, limit)
     output_dir.mkdir(parents=True, exist_ok=True)
     owned = client is None
     client = client or httpx.Client(
@@ -289,14 +286,14 @@ def analyze(
     completed = skipped = failed = 0
     failure_codes: dict[str, int] = {}
     try:
-        for article in articles:
+        for item in articles:
+            article = item.model_article()
             identity = f"{article['articleId']}-{article['bodySha256'][:16]}-{model.replace(':', '_')}"
             destination = output_dir / (identity + ".json")
             if destination.is_file():
                 skipped += 1
                 continue
-            body = article.pop("body")
-            excerpt = body
+            excerpt = item.body
             truncated = False
             request = {
                 "article": article,

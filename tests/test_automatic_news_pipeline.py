@@ -4,11 +4,12 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import sys
 from unittest.mock import patch
 
 import pytest
 
-from tris_market_event_intelligence.automatic_news_pipeline import process
+from tris_market_event_intelligence.automatic_news_pipeline import main, process
 from tris_market_event_intelligence.dashboard_server import snapshot
 from tris_market_event_intelligence.local_ai_adapter import LocalInferenceFailure
 
@@ -128,6 +129,27 @@ def test_degraded_collector_is_not_reported_as_healthy(tmp_path):
     assert result["collectionStatus"] == "degraded"
     assert result["completed"] == 0
     assert result["failed"] == 0
+
+
+def test_cli_collection_is_opt_in_and_skip_collection_remains_an_alias(tmp_path, capsys):
+    path = tmp_path / "news.sqlite3"
+    path.touch()
+    with patch(
+        "tris_market_event_intelligence.automatic_news_pipeline.run_cycle",
+        return_value={"status": "healthy"},
+    ) as run:
+        for flags in ([], ["--skip-collection"], ["--analysis-only"], ["--collect"]):
+            with patch.object(sys, "argv", ["automatic_news_pipeline", "--db", str(path), *flags]):
+                main()
+            report = json.loads(capsys.readouterr().out)
+            assert report["status"] == "COMPLETED"
+            assert report["collectionStatus"] == ("healthy" if flags == ["--collect"] else None)
+        run.assert_called_once()
+        with (
+            patch.object(sys, "argv", ["automatic_news_pipeline", "--analysis-only", "--collect"]),
+            pytest.raises(SystemExit),
+        ):
+            main()
 
 
 def test_newest_news_not_starved_by_existing_historical_backlog(tmp_path):
