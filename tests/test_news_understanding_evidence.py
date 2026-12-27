@@ -59,3 +59,19 @@ def test_future_status_and_individual_hold():
     ]
     assert not result["semantic_accuracy_verified"]
     assert not result["market_prediction_performed"]
+
+
+
+def test_explicit_status_reclassification_and_coverage():
+    body = "내년 반등할 것이란 전망이 나왔다. 지원책 추진 방안을 논의했다고 밝혔다. 비가 내리겠다. 구체 정책은 발표하지 않았다."
+    response = {"facts": [
+        {"statement": "내년 반등할 것이란 전망이 나왔다.", "status": "reported", "evidence_id": "E1"},
+        {"statement": "지원책 추진 방안을 논의했다고 밝혔다.", "status": "reported", "evidence_id": "E2"},
+        {"statement": "비가 내리겠다.", "status": "forecast", "evidence_id": "E3"},
+        {"statement": "비가 내렸다.", "status": "reported", "evidence_id": "E3"},
+    ]}
+    result = review_response(json.dumps(response), body)
+    assert [x["status"] for x in result["retained"]] == ["forecast", "attributed", "forecast"]
+    assert result["retained"][0]["model_status"] == "reported"
+    assert result["held"][0]["reason"] == "FUTURE_STATUS_REQUIRES_REVIEW"
+    assert result["unreviewed_source_ids"] == ["E4"]
