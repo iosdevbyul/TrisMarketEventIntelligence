@@ -31,6 +31,7 @@ from tris_market_event_intelligence.source_catalog import DEFAULT_FEEDS
 def news_job(
     path: Path, batches: int, *, adapter: NewsAcquisitionAdapter | None = None,
     include_official_news: bool = False,
+    hourly_claim_dir: Path | None = None,
 ):
     with collection_lock(path) as locked:
         if not locked:
@@ -41,10 +42,12 @@ def news_job(
         discovery, captures = collect_news(
             NewsStore(path), feeds=feeds, batches=batches, adapter=adapter,
             media_only=not include_official_news, news_only=include_official_news,
+            hourly_claim_dir=hourly_claim_dir,
         )
     healthy = all(row["status"] in {"ok", "not_modified"} for row in discovery.values())
-    return {"status": "OK" if healthy and not any(c["incomplete"] for c in captures)
-            else "PARTIAL", "discovery": discovery, "captures": captures}
+    return {"status": "OK" if healthy and not any(
+                c["incomplete"] or c.get("status") in {"PARTIAL", "FAILED"} for c in captures
+            ) else "PARTIAL", "discovery": discovery, "captures": captures}
 
 
 def sec_job(path, ciks, days, batches):
@@ -104,11 +107,12 @@ def run_job(args, job):
     })
     try:
         if job == "news":
-            report = (
-                news_job(args.news_db, args.batches, include_official_news=True)
-                if getattr(args, "include_official_news", False)
-                else news_job(args.news_db, args.batches)
-            )
+            options = {}
+            if getattr(args, "include_official_news", False):
+                options["include_official_news"] = True
+            if getattr(args, "hourly_top10", False):
+                options["hourly_claim_dir"] = args.output_dir / "hourly-news-claims"
+            report = news_job(args.news_db, args.batches, **options)
         elif job == "sec":
             report = sec_job(args.news_db, args.cik, args.sec_days, args.batches)
         else:
@@ -135,6 +139,8 @@ def main():
     parser.add_argument("--cik", type=int, action="append")
     parser.add_argument("--sec-days", type=int, default=7)
     parser.add_argument("--batches", type=int, default=2)
+    parser.add_argument("--hourly-top10", action="store_true",
+                        help="Opt-in priority body capture: at most ten unattempted media stories per completed KST hour")
     parser.add_argument("--watch", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.batches <= 10 or not 1 <= args.sec_days <= 30:

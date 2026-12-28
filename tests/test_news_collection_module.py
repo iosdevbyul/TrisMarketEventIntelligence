@@ -256,3 +256,135 @@ def test_publisher_http_failures_keep_exact_reason_and_retry_boundary(
         assert second["attempted"] == int(retryable)
         assert seen.count(failed) == 1 + int(retryable)
         assert seen.count(good) == 1
+
+
+def test_hourly_capture_cap_dedup_and_restart(tmp_path):
+    from tris_market_event_intelligence.news_collection_module import (
+        collect_hourly_news,
+        hourly_candidates,
+    )
+
+    store = collector.NewsStore(tmp_path / "news.sqlite3")
+    store.initialize()
+    source_article_content.initialize(store)
+    now = datetime.fromisoformat("2026-09-08T14:15:00+00:00")
+    with store.connect() as db:
+        capture_id = db.execute(
+            "INSERT INTO captures(source,feed_url,fetched_at,sha256,payload) VALUES(?,?,?,?,?)",
+            ("bbc_business", PUBLISHERS["bbc_business"].feed, OBSERVED, "fixture", b"<rss/>"),
+        ).lastrowid
+        def insert(i, date, title=None, url=None, source="bbc_business"):
+            return db.execute(
+                """INSERT INTO articles(source,external_id,url,title,published_at,detected_at,capture_id)
+                   VALUES(?,?,?,?,?,?,?)""",
+                (source, str(i), url or f"https://www.bbc.com/news/articles/{i}",
+                 title or f"Business article {i}", date, date, capture_id),
+            ).lastrowid
+
+        known = insert(100, "2026-09-08T12:00:00+00:00", "Saved headline")
+        db.execute("INSERT INTO article_full_text(article_id,status,observed_at) VALUES(?,?,?)",
+                   (known, "COMPLETE", OBSERVED))
+        insert(101, "2026-09-08T13:59:00+00:00", "Saved headline")
+        insert(102, "2026-09-08T14:00:00+00:00")
+        insert(103, "2026-09-08T12:59:00+00:00")
+        insert(104, "2026-09-08T13:59:00+00:00", source="bbc_world")
+        for i in range(13):
+            insert(i, f"2026-09-08T13:{i+10:02d}:00+00:00")
+        insert(105, "2026-09-08T13:58:00+00:00",
+               url="https://www.bbc.com/news/articles/12?utm_source=example")
+        insert(106, "2026-09-08T13:57:00+00:00", "Business article 11")
+
+    calls = []
+
+    def capture(path, **kwargs):
+        calls.append(kwargs)
+        return {"status": "COMPLETE", "attempted": len(kwargs["repair_ids"]),
+                "complete": len(kwargs["repair_ids"]), "incomplete": 0}
+
+    ids = hourly_candidates(store, now)
+    assert len(ids) == 10 and len(set(ids)) == 10
+    first = collect_hourly_news(store, tmp_path / "claims", now=now,
+                                fulltext_collector=capture)
+    repeat = collect_hourly_news(store, tmp_path / "claims", now=now,
+                                 fulltext_collector=capture)
+    assert first["attempted"] == first["selected"] == 10
+    assert repeat["status"] == "ALREADY_CLAIMED"
+    assert len(calls) == 1 and calls[0]["repair_ids"] == ids
+    assert calls[0]["media_only"] is True
+    assert calls[0]["limit"] == 10
+
+
+def test_hourly_capture_fewer_and_failure_no_retry(tmp_path):
+    from tris_market_event_intelligence.news_collection_module import collect_hourly_news
+
+    store = collector.NewsStore(tmp_path / "news.sqlite3")
+    store.initialize()
+    now = datetime.fromisoformat("2026-09-08T14:15:00+00:00")
+    calls = []
+
+    def failed(*args, **kwargs):
+        calls.append(kwargs)
+        raise OSError("synthetic transport error")
+
+    empty = collect_hourly_news(store, tmp_path / "empty", now=now, fulltext_collector=failed)
+    assert empty["status"] == "NO_NEW_ARTICLES" and not calls
+    with store.connect() as db:
+        capture_id = db.execute(
+            "INSERT INTO captures(source,feed_url,fetched_at,sha256,payload) VALUES(?,?,?,?,?)",
+            ("bbc_business", PUBLISHERS["bbc_business"].feed, OBSERVED, "fixture", b"<rss/>"),
+        ).lastrowid
+        db.execute("""INSERT INTO articles(source,external_id,url,title,published_at,detected_at,capture_id)
+                      VALUES(?,?,?,?,?,?,?)""",
+                   ("bbc_business", "one", ARTICLE, "Business article",
+                    "2026-09-08T13:13:00+00:00", OBSERVED, capture_id))
+    x = collect_hourly_news(store, tmp_path / "failed", now=now, fulltext_collector=failed)
+    y = collect_hourly_news(store, tmp_path / "failed", now=now, fulltext_collector=failed)
+    assert x["selected"] == 1 and x["status"] == "PARTIAL"
+    assert y["status"] == "ALREADY_CLAIMED" and len(calls) == 1
+
+
+def test_hourly_real_pipeline_fixture_preserves_original(tmp_path):
+    from tris_market_event_intelligence.news_collection_module import collect_hourly_news
+    store = collector.NewsStore(tmp_path / "news.sqlite3")
+    store.initialize()
+    with store.connect() as db:
+        capture_id = db.execute(
+            "INSERT INTO captures(source,feed_url,fetched_at,sha256,payload) VALUES(?,?,?,?,?)",
+            ("bbc_business", PUBLISHERS["bbc_business"].feed, OBSERVED, "fixture", b"<rss/>"),
+        ).lastrowid
+        db.execute("""INSERT INTO articles(source,external_id,url,title,published_at,detected_at,capture_id)
+                      VALUES(?,?,?,?,?,?,?)""",
+                   ("bbc_business", "one", ARTICLE, "Business article",
+                    "2026-09-08T13:13:00+00:00", OBSERVED, capture_id))
+    report = collect_hourly_news(
+        store, tmp_path / "claims", now=datetime.fromisoformat("2026-09-08T14:15:00+00:00"),
+        adapter=MemoryAdapter(),
+    )
+    assert report["attempted"] == report["complete"] == 1
+    with store.connect() as db:
+        row = db.execute("SELECT status,body,raw_payload FROM article_full_text").fetchone()
+    assert row == ("COMPLETE", BODY, ORIGINAL)
+
+
+def test_hourly_optional_failure_preserves_regular_lane(tmp_path, monkeypatch):
+    from tris_market_event_intelligence import news_collection_module
+
+    store = collector.NewsStore(tmp_path / "news.sqlite3")
+    store.initialize()
+    calls = []
+
+    def failed(*args, **kwargs):
+        raise OSError("fixture claim directory inaccessible")
+
+    def regular(*args, **kwargs):
+        calls.append(kwargs)
+        return {"attempted": 0, "complete": 0, "incomplete": 0}
+
+    monkeypatch.setattr(news_collection_module, "collect_hourly_news", failed)
+    _, captures = news_collection_module.collect_news(
+        store, feeds={"bbc_business": PUBLISHERS["bbc_business"].feed},
+        batches=1, adapter=MemoryAdapter(), fulltext_collector=regular,
+        hourly_claim_dir=tmp_path / "claims",
+    )
+    assert len(captures) == 2 and captures[0]["status"] == "PARTIAL"
+    assert len(calls) == 1 and "repair_ids" not in calls[0]
