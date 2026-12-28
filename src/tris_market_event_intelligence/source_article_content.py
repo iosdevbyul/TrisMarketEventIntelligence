@@ -48,6 +48,29 @@ MAX_PER_CYCLE = 12
 RETRY_HOURS = 6
 USER_AGENT = "TrisMarketEventIntelligence/0.1 (+local research)"
 
+# Permanent or policy-blocked publisher failures remain visible as incomplete,
+# but are not consumed repeatedly by the automatic retry lane.
+PUBLISHER_NONRETRYABLE = frozenset({
+    "ACCESS_RESTRICTED_HTTP_401", "ACCESS_RESTRICTED_HTTP_403",
+    "ACCESS_RESTRICTED_HTTP_451", "HTTP_NOT_FOUND_404", "HTTP_GONE_410",
+    "UNTRUSTED_URL",
+})
+
+
+def _capture_error(exc: Exception, source: str) -> str:
+    if isinstance(exc, ContentError):
+        return str(exc)
+    if source in PUBLISHERS and isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        if status in (401, 403, 451):
+            return f"ACCESS_RESTRICTED_HTTP_{status}"
+        if status == 404:
+            return "HTTP_NOT_FOUND_404"
+        if status == 410:
+            return "HTTP_GONE_410"
+        return f"HTTP_STATUS_{status}"
+    return type(exc).__name__
+
 
 class ContentError(ValueError):
     pass
@@ -687,6 +710,8 @@ def collect_full_text(
             WHERE (f.status='INCOMPLETE' OR f.format='SEC_BUNDLE_PARTIAL') AND {scope}
               AND COALESCE(f.error_code, '') NOT IN (
                   'ACCESS_RESTRICTED_HTTP_401','ACCESS_RESTRICTED_HTTP_403','ACCESS_RESTRICTED_HTTP_451')
+              AND NOT ({MEDIA_SQL} AND COALESCE(f.error_code, '') IN (
+                  'HTTP_NOT_FOUND_404','HTTP_GONE_410','UNTRUSTED_URL'))
               AND (f.retry_after <= ? OR ((a.source GLOB 'sec_8k_[0-9]*' OR a.source GLOB 'sec_filing_[0-9]*')
                    AND f.error_code IN ('INSUFFICIENT_ARTICLE_TEXT','SEC_DOCUMENT_TEXT_INVALID'))
                    OR ((a.source GLOB 'sec_8k_[0-9]*' OR a.source GLOB 'sec_filing_[0-9]*') AND f.error_code='HTTPStatusError'))
@@ -806,7 +831,7 @@ def collect_full_text(
                     "raw_payload": exc.payload, "format": "HTML", "sparse_pages": "[]",
                 }
             except (ContentError, httpx.HTTPError, OSError) as exc:
-                error = str(exc) if isinstance(exc, ContentError) else type(exc).__name__
+                error = _capture_error(exc, source)
                 state = ("NON_ARTICLE" if error == "NON_ARTICLE_MEDIA_PAGE"
                          else "INCOMPLETE")
                 row = {
@@ -820,7 +845,10 @@ def collect_full_text(
                 error = str(row["error_code"])
             counts[str(row["status"]).lower()] += 1
             retry = ((datetime.now(UTC) + timedelta(hours=RETRY_HOURS)).isoformat()
-                     if row["status"] == "INCOMPLETE" or row["format"] == "SEC_BUNDLE_PARTIAL" else None)
+                     if (row["status"] == "INCOMPLETE"
+                         or row["format"] == "SEC_BUNDLE_PARTIAL")
+                     and not (source in PUBLISHERS and error in PUBLISHER_NONRETRYABLE)
+                     else None)
             with store.connect() as db:
                 if source.startswith(("sec_8k_", "sec_filing_")):
                     db.execute("""INSERT OR IGNORE INTO sec_body_versions

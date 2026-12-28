@@ -206,3 +206,53 @@ def test_collection_cli_can_preserve_official_rss_scope_without_sec(
         ).fetchall()
     assert rows[:2] == [("sec_filing_789019", None, None), ("fed_monetary", "COMPLETE", None)]
     assert rows[2][:2] == ("fed_monetary", "INCOMPLETE") and rows[2][2] is not None
+
+
+@pytest.mark.parametrize(("status", "expected", "retryable"), [
+    (404, "HTTP_NOT_FOUND_404", False), (410, "HTTP_GONE_410", False),
+    (401, "ACCESS_RESTRICTED_HTTP_401", False),
+    (403, "ACCESS_RESTRICTED_HTTP_403", False),
+    (451, "ACCESS_RESTRICTED_HTTP_451", False),
+    (429, "HTTP_STATUS_429", True), (503, "HTTP_STATUS_503", True),
+])
+def test_publisher_http_failures_keep_exact_reason_and_retry_boundary(
+    tmp_path, status, expected, retryable,
+):
+    store = collector.NewsStore(tmp_path / "transport.sqlite3")
+    store.initialize()
+    source = "edaily_all"
+    failed = "https://www.edaily.co.kr/News/Read?newsId=missing"
+    good = "https://www.edaily.co.kr/News/Read?newsId=real"
+    for url in (failed, good):
+        article = collector.Article(
+            source=source, external_id=url, url=url, title="Example",
+            summary="Discovery only", published_at=None, detected_at=OBSERVED,
+        )
+        store.save(source, PUBLISHERS[source].feed, b"<rss/>", [article],
+                   OBSERVED, None, None)
+    seen = []
+
+    def transport(request):
+        seen.append(str(request.url))
+        if str(request.url) == failed:
+            return httpx.Response(status)
+        return httpx.Response(200, headers={"content-type": "text/html"},
+                              text=f"<div itemprop=articleBody><p>{BODY}</p></div>")
+
+    with httpx.Client(transport=httpx.MockTransport(transport)) as client:
+        first = source_article_content.collect_full_text(store.path, client=client, media_only=True)
+        assert first["incomplete"] == 1 and first["complete"] == 1
+        with store.connect() as db:
+            row = db.execute(
+                "SELECT f.status, f.error_code, f.retry_after, f.body, f.raw_payload "
+                "FROM article_full_text f JOIN articles a ON a.id=f.article_id WHERE a.url=?",
+                (failed,),
+            ).fetchone()
+            assert row[:2] == ("INCOMPLETE", expected)
+            assert bool(row[2]) == retryable and row[3:] == (None, None)
+            db.execute("UPDATE article_full_text SET retry_after=? WHERE error_code=?",
+                       (OBSERVED, expected))
+        second = source_article_content.collect_full_text(store.path, client=client, media_only=True)
+        assert second["attempted"] == int(retryable)
+        assert seen.count(failed) == 1 + int(retryable)
+        assert seen.count(good) == 1
