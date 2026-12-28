@@ -651,12 +651,15 @@ def collect_full_text(
     official_sources: tuple[str, ...] | None = None,
     news_only: bool = False,
     fetch_original: ArticleFetcher | None = None,
+    targeted_report: bool = False,
 ) -> dict[str, object]:
     """Catch up on previously discovered RSS rows without mutating them."""
     if not 1 <= limit <= MAX_PER_CYCLE:
         raise ValueError("limit must be 1..12")
     if repair_ids is not None and (not (sec_only or media_only) or not 1 <= len(repair_ids) <= limit):
         raise ValueError("Explicit repair requires a bounded source-scoped ID list")
+    if targeted_report and (repair_ids is None or not media_only):
+        raise ValueError("Targeted report requires bounded media IDs")
     if fetch_original is not None and not (media_only or news_only):
         raise ValueError("An original fetch adapter requires publisher and/or official-news scope")
     store = NewsStore(db_path)
@@ -693,49 +696,50 @@ def collect_full_text(
             text_page_scope = f"(NOT ({MEDIA_SQL}) OR ({text_page_scope}))"
         scope += f" AND {text_page_scope}"
     with store.connect() as db:
-        base = """
-            SELECT a.id, a.url, a.source FROM articles a
-            LEFT JOIN article_full_text f ON f.article_id=a.id
-            WHERE f.article_id IS NULL AND {scope}
-              AND ((a.source GLOB 'sec_8k_[0-9]*' OR a.source GLOB 'sec_filing_[0-9]*') OR (a.source IN ('fed_monetary','fed_all','bok_all','bok_statistics',
-                'bok_corrections') OR {media_scope}
-              ))
-            ORDER BY a.id {order} LIMIT ?
-        """
-        newest = db.execute(base.format(order="DESC", scope=scope, media_scope=MEDIA_SQL), (newest_slots,)).fetchall()
-        oldest = db.execute(base.format(order="ASC", scope=scope, media_scope=MEDIA_SQL), (oldest_slots,)).fetchall()
-        retry_query = f"""
-            SELECT a.id, a.url, a.source FROM articles a
-            JOIN article_full_text f ON f.article_id=a.id
-            WHERE (f.status='INCOMPLETE' OR f.format='SEC_BUNDLE_PARTIAL') AND {scope}
-              AND COALESCE(f.error_code, '') NOT IN (
-                  'ACCESS_RESTRICTED_HTTP_401','ACCESS_RESTRICTED_HTTP_403','ACCESS_RESTRICTED_HTTP_451')
-              AND NOT ({MEDIA_SQL} AND COALESCE(f.error_code, '') IN (
-                  'HTTP_NOT_FOUND_404','HTTP_GONE_410','UNTRUSTED_URL'))
-              AND (f.retry_after <= ? OR ((a.source GLOB 'sec_8k_[0-9]*' OR a.source GLOB 'sec_filing_[0-9]*')
-                   AND f.error_code IN ('INSUFFICIENT_ARTICLE_TEXT','SEC_DOCUMENT_TEXT_INVALID'))
-                   OR ((a.source GLOB 'sec_8k_[0-9]*' OR a.source GLOB 'sec_filing_[0-9]*') AND f.error_code='HTTPStatusError'))
-              AND ((a.source GLOB 'sec_8k_[0-9]*' OR a.source GLOB 'sec_filing_[0-9]*') OR (a.source IN ('fed_monetary','fed_all','bok_all','bok_statistics',
-                'bok_corrections') OR {MEDIA_SQL}
-              ))
-            ORDER BY f.retry_after ASC, a.id ASC LIMIT ?
-        """
-        retries = db.execute(retry_query, (now, retry_slots)).fetchall()
-        chosen = {row[0]: row for row in (*newest, *oldest, *retries)}
-        if len(chosen) < limit:
-            # Refill unused retries or overlapping newest/oldest slots.
-            for query, args in (
-                (base.format(order="DESC", scope=scope, media_scope=MEDIA_SQL), (limit,)),
-                (base.format(order="ASC", scope=scope, media_scope=MEDIA_SQL), (limit,)),
-                (retry_query, (now, limit)),
-            ):
-                for row in db.execute(query, args).fetchall():
+        if repair_ids is None:
+            base = """
+                SELECT a.id, a.url, a.source FROM articles a
+                LEFT JOIN article_full_text f ON f.article_id=a.id
+                WHERE f.article_id IS NULL AND {scope}
+                  AND ((a.source GLOB 'sec_8k_[0-9]*' OR a.source GLOB 'sec_filing_[0-9]*') OR (a.source IN ('fed_monetary','fed_all','bok_all','bok_statistics',
+                    'bok_corrections') OR {media_scope}
+                  ))
+                ORDER BY a.id {order} LIMIT ?
+            """
+            newest = db.execute(base.format(order="DESC", scope=scope, media_scope=MEDIA_SQL), (newest_slots,)).fetchall()
+            oldest = db.execute(base.format(order="ASC", scope=scope, media_scope=MEDIA_SQL), (oldest_slots,)).fetchall()
+            retry_query = f"""
+                SELECT a.id, a.url, a.source FROM articles a
+                JOIN article_full_text f ON f.article_id=a.id
+                WHERE (f.status='INCOMPLETE' OR f.format='SEC_BUNDLE_PARTIAL') AND {scope}
+                  AND COALESCE(f.error_code, '') NOT IN (
+                      'ACCESS_RESTRICTED_HTTP_401','ACCESS_RESTRICTED_HTTP_403','ACCESS_RESTRICTED_HTTP_451')
+                  AND NOT ({MEDIA_SQL} AND COALESCE(f.error_code, '') IN (
+                      'HTTP_NOT_FOUND_404','HTTP_GONE_410','UNTRUSTED_URL'))
+                  AND (f.retry_after <= ? OR ((a.source GLOB 'sec_8k_[0-9]*' OR a.source GLOB 'sec_filing_[0-9]*')
+                       AND f.error_code IN ('INSUFFICIENT_ARTICLE_TEXT','SEC_DOCUMENT_TEXT_INVALID'))
+                       OR ((a.source GLOB 'sec_8k_[0-9]*' OR a.source GLOB 'sec_filing_[0-9]*') AND f.error_code='HTTPStatusError'))
+                  AND ((a.source GLOB 'sec_8k_[0-9]*' OR a.source GLOB 'sec_filing_[0-9]*') OR (a.source IN ('fed_monetary','fed_all','bok_all','bok_statistics',
+                    'bok_corrections') OR {MEDIA_SQL}
+                  ))
+                ORDER BY f.retry_after ASC, a.id ASC LIMIT ?
+            """
+            retries = db.execute(retry_query, (now, retry_slots)).fetchall()
+            chosen = {row[0]: row for row in (*newest, *oldest, *retries)}
+            if len(chosen) < limit:
+                # Refill unused retries or overlapping newest/oldest slots.
+                for query, args in (
+                    (base.format(order="DESC", scope=scope, media_scope=MEDIA_SQL), (limit,)),
+                    (base.format(order="ASC", scope=scope, media_scope=MEDIA_SQL), (limit,)),
+                    (retry_query, (now, limit)),
+                ):
+                    for row in db.execute(query, args).fetchall():
+                        if len(chosen) >= limit:
+                            break
+                        chosen[row[0]] = row
                     if len(chosen) >= limit:
                         break
-                    chosen[row[0]] = row
-                if len(chosen) >= limit:
-                    break
-        rows = list(chosen.values())
+            rows = list(chosen.values())
         if repair_ids is not None:
             placeholders = ",".join("?" for _ in repair_ids)
             rows = db.execute(f"""
@@ -882,24 +886,31 @@ def collect_full_text(
     finally:
         if owned:
             client.close()
+    # Hourly claims are scoped to exact IDs; reporting unrelated backlog
+    # needlessly scans the corpus and mislabels a successful hourly batch.
+    report_scope = scope
+    report_params: tuple[int, ...] = ()
+    if targeted_report and repair_ids is not None:
+        report_scope += " AND a.id IN (" + ",".join("?" for _ in repair_ids) + ")"
+        report_params = repair_ids
     with store.connect() as db:
         pending = db.execute(f"""
             SELECT COUNT(*) FROM articles a
             LEFT JOIN article_full_text f ON f.article_id=a.id
-            WHERE {scope} AND ((a.source GLOB 'sec_8k_[0-9]*' OR a.source GLOB 'sec_filing_[0-9]*') OR (a.source IN ('fed_monetary','fed_all','bok_all','bok_statistics',
+            WHERE {report_scope} AND ((a.source GLOB 'sec_8k_[0-9]*' OR a.source GLOB 'sec_filing_[0-9]*') OR (a.source IN ('fed_monetary','fed_all','bok_all','bok_statistics',
                 'bok_corrections') OR {MEDIA_SQL}))
               AND (f.article_id IS NULL OR f.status IN ('INCOMPLETE','REVIEW_REQUIRED')
                    OR f.format='SEC_BUNDLE_PARTIAL')
-        """).fetchone()[0]
+        """, report_params).fetchone()[0]
     with store.connect() as db:
         review_pending = db.execute(f"""
             SELECT COUNT(*) FROM articles a JOIN article_full_text f
             ON f.article_id=a.id WHERE (f.status='REVIEW_REQUIRED'
-                  OR f.format='SEC_BUNDLE_PARTIAL') AND {scope}
+                  OR f.format='SEC_BUNDLE_PARTIAL') AND {report_scope}
               AND ((a.source GLOB 'sec_8k_[0-9]*' OR a.source GLOB 'sec_filing_[0-9]*') OR (a.source IN ('fed_monetary','fed_all','bok_all','bok_statistics',
                 'bok_corrections') OR {MEDIA_SQL}
               ))
-        """).fetchone()[0]
+        """, report_params).fetchone()[0]
         missing_or_failed = pending - review_pending
     return {
         "status": ("INCOMPLETE" if missing_or_failed else

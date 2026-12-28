@@ -164,7 +164,7 @@ def collect_hourly_news(
     try:
         capture = fulltext_collector(
             store.path, limit=len(selected), repair_ids=selected,
-            media_only=True, client=client, **options,
+            media_only=True, client=client, targeted_report=True, **options,
         )
     except (OSError, ValueError, sqlite3.Error, httpx.HTTPError) as exc:
         return {**result, "status": "PARTIAL", "outcome_unknown": len(selected),

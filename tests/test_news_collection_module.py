@@ -312,6 +312,7 @@ def test_hourly_capture_cap_dedup_and_restart(tmp_path):
     assert len(calls) == 1 and calls[0]["repair_ids"] == ids
     assert calls[0]["media_only"] is True
     assert calls[0]["limit"] == 10
+    assert calls[0]["targeted_report"] is True
 
 
 def test_hourly_capture_fewer_and_failure_no_retry(tmp_path):
@@ -388,3 +389,49 @@ def test_hourly_optional_failure_preserves_regular_lane(tmp_path, monkeypatch):
     )
     assert len(captures) == 2 and captures[0]["status"] == "PARTIAL"
     assert len(calls) == 1 and "repair_ids" not in calls[0]
+
+
+def test_hourly_targeted_work_does_not_scan_unrelated_backlog(tmp_path, monkeypatch):
+    from tris_market_event_intelligence.news_collection_module import collect_hourly_news
+
+    store = collector.NewsStore(tmp_path / "news.sqlite3")
+    store.initialize()
+    source_article_content.initialize(store)
+    with store.connect() as db:
+        cap = db.execute(
+            "INSERT INTO captures(source,feed_url,fetched_at,sha256,payload) VALUES(?,?,?,?,?)",
+            ("bbc_business", PUBLISHERS["bbc_business"].feed, OBSERVED, "fixture", b"<rss/>"),
+        ).lastrowid
+        def add(key, url, published):
+            return db.execute(
+                "INSERT INTO articles(source,external_id,url,title,published_at,detected_at,capture_id)"
+                " VALUES(?,?,?,?,?,?,?)",
+                ("bbc_business", key, url, key, published, OBSERVED, cap),
+            ).lastrowid
+
+        add("current article", ARTICLE, "2026-09-08T13:13:00+00:00")
+        for i in range(50):
+            add(f"old {i}", f"https://www.bbc.com/news/articles/old-{i}",
+                "2026-09-08T11:00:00+00:00")
+    statements = []
+    original_connect = collector.NewsStore.connect
+
+    def traced(self):
+        db = original_connect(self)
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(collector.NewsStore, "connect", traced)
+    result = collect_hourly_news(store, tmp_path / "claims",
+                                 now=datetime.fromisoformat("2026-09-08T14:15:00+00:00"),
+                                 adapter=MemoryAdapter())
+    assert result["status"] == "COMPLETE"
+    assert result["attempted"] == result["complete"] == 1
+    assert result["pending_or_unverified"] == result["missing_or_failed"] == 0
+    queries = [q for q in statements if "SELECT COUNT(*) FROM articles" in q]
+    assert len(queries) == 2 and all("a.id IN (" in q for q in queries)
+    assert not any("ORDER BY a.id DESC LIMIT" in q or "ORDER BY f.retry_after" in q
+                   for q in statements)
+    with store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM articles").fetchone()[0] == 51
+        assert db.execute("SELECT COUNT(*) FROM article_full_text").fetchone()[0] == 1
