@@ -10,6 +10,22 @@
     "collectorModuleException": {
       "userApproval": "2026-12-27 13:40 KST: user explicitly requested an independent replaceable collector after the current collection repair.",
       "evidence": "PR #348 body-extraction repair; two operational media-writer paths wrote the same DB with differing parser versions. Post-cutover 25/25 actual complete body/hash replays matched; 11 incomplete kept separate. Structural scope only, no model change."
+    },
+    "collectorStoragePreparationException": {
+      "userApproval": "Owner approved isolated preparation and publication of a governance-only PR on 2026-12-30. No operational execution approved.",
+      "evidence": "SQLite documents the WAL-reset race (https://sqlite.org/wal.html#the_wal_reset_bug). Official same-series 3.50.8 fix: https://sqlite.org/src/info/224b014b54. Offline runtime compatibility, storage integrity and regression checks were performed; no live corruption or collection-performance improvement is claimed. Detailed private validation evidence is retained separately.",
+      "authorizedPreparationOnly": "Isolated official same-series runtime compatibility testing and planning on disposable/private offline data. No package installation, in-place change, source/analysis/model changes, launchd/service alteration, protected records or live DB mutation.",
+      "separateFutureApprovalRequired": "This record does not authorize operational execution. Only after a separate explicit owner approval covering both runtime switch and two metadata indexes, verified governance merge and all safety gates, may a bounded maintenance action be considered. Until then all existing non-goals remain binding.",
+      "conditionalExactIndexNames": [
+        "article_full_text_retry_metadata_v1",
+        "article_full_text_review_metadata_v1"
+      ],
+      "requiredFutureSafetyGates": [
+        "Reconfirm exact approved runtime hash, merged source tree, actual active clients and service state; no unknown active DB handles, no force kill or manual WAL removal.",
+        "Coordinate graceful stop of all SQLite clients, fresh consistent private backup and integrity/typed logical identity evidence, recheck free space >=4x current DB+WAL+30 GiB.",
+        "Only exact existing prepare_metadata_indexes definitions from #356 in explicit bounded transaction, verify expected definitions and zero row changes; rollback on any discrepancy. No other schema or data change.",
+        "Confirm actual loaded fixed SQLite for each relevant service, restore only prior active schedules, verify startup and actual collection/hash/duplicate limits over at least two hourly windows. Abort safely on new failure; no stale backup restoration over newer writes."
+      ]
     }
   },
   "orderedProblems": [
