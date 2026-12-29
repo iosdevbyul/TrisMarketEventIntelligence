@@ -435,3 +435,89 @@ def test_hourly_targeted_work_does_not_scan_unrelated_backlog(tmp_path, monkeypa
     with store.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM articles").fetchone()[0] == 51
         assert db.execute("SELECT COUNT(*) FROM article_full_text").fetchone()[0] == 1
+
+
+def test_metadata_index_preparation_is_explicit_atomic_and_idempotent(tmp_path):
+    module = source_article_content
+    store = collector.NewsStore(tmp_path / "legacy.sqlite3")
+    module.initialize(store)
+    names = tuple(module._METADATA_INDEXES)
+    with store.connect() as db:
+        assert all(module._index_definition(db, name) == module._METADATA_INDEXES[name]
+                   for name in names)
+        for name in names:
+            db.execute(f"DROP INDEX {name}")
+        original = db.execute("SELECT * FROM article_full_text").fetchall()
+    # Normal initialization of a pre-existing table must not migrate it.
+    module.initialize(store)
+    with store.connect() as db:
+        assert all(module._index_definition(db, name) is None for name in names)
+        db.execute(f"CREATE INDEX {names[1]} ON article_full_text(status)")
+        wrong = module._index_definition(db, names[1])
+        with pytest.raises(ValueError, match="Unexpected definition"):
+            module.prepare_metadata_indexes(db)
+        assert module._index_definition(db, names[0]) is None
+        assert module._index_definition(db, names[1]) == wrong
+        db.execute(f"DROP INDEX {names[1]}")
+        module.prepare_metadata_indexes(db)
+        module.prepare_metadata_indexes(db)
+        assert all(module._index_definition(db, name) == module._METADATA_INDEXES[name]
+                   for name in names)
+        assert db.execute("SELECT * FROM article_full_text").fetchall() == original
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+
+@pytest.mark.parametrize("mode", ("indexed", "missing", "wrong"))
+def test_metadata_index_collection_preserves_retry_and_review(tmp_path, monkeypatch, mode):
+    module = source_article_content
+    store = collector.NewsStore(tmp_path / "retry.sqlite3")
+    module.initialize(store)
+    urls = [f"https://www.bbc.com/news/articles/{i}" for i in range(6)]
+    for i, url in enumerate(urls):
+        article = collector.Article(
+            source="bbc_business", external_id=str(i), url=url, title=f"Fixture {i}",
+            summary=None, published_at=None, detected_at=OBSERVED,
+        )
+        store.save(article.source, PUBLISHERS[article.source].feed, b"<rss/>", [article],
+                   OBSERVED, None, None)
+    with store.connect() as db:
+        if mode != "indexed":
+            for name in module._METADATA_INDEXES:
+                db.execute(f"DROP INDEX {name}")
+                if mode == "wrong":
+                    db.execute(f"CREATE INDEX {name} ON article_full_text(status)")
+        ids = [r[0] for r in db.execute("SELECT id FROM articles ORDER BY id")]
+        rows = [
+            (ids[0], "INCOMPLETE", "2000-01-01", None),
+            (ids[1], "INCOMPLETE", "2999-01-01", None),
+            (ids[2], "INCOMPLETE", "2000-01-01", "ACCESS_RESTRICTED_HTTP_403"),
+            (ids[3], "REVIEW_REQUIRED", None, None),
+            (ids[4], "NON_ARTICLE", None, None),
+        ]
+        db.executemany(
+            "INSERT INTO article_full_text(article_id,status,observed_at,retry_after,error_code) "
+            "VALUES(?,?,'2000-01-01',?,?)", rows,
+        )
+    seen, statements = [], []
+    original_connect = collector.NewsStore.connect
+
+    def traced(self):
+        db = original_connect(self)
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(collector.NewsStore, "connect", traced)
+
+    def fetch(client, url, limit, *, source=None):
+        seen.append(url)
+        return ORIGINAL, "text/html", url
+
+    result = module.collect_full_text(store.path, news_only=True, limit=4, fetch_original=fetch)
+    assert seen == [urls[5], urls[0]]
+    assert result["attempted"] == result["complete"] == 2
+    assert result["pending_or_unverified"] == 3
+    assert result["review_pending"] == 1
+    assert result["missing_or_failed"] == 2
+    hinted = [q for q in statements if "INDEXED BY article_full_text_" in q]
+    assert bool(hinted) == (mode == "indexed")
+    assert not any("CREATE INDEX article_full_text_" in q for q in statements)
