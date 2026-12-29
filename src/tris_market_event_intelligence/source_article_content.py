@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
@@ -599,6 +600,80 @@ def capture(
     }
 
 
+# Existing large databases are never migrated implicitly by the collector.
+# Prepare these indexes only for a newly created table or an isolated/offline
+# database explicitly chosen for schema preparation by its operator.
+_METADATA_INDEXES = {
+    "article_full_text_retry_metadata_v1": (
+        "CREATE INDEX article_full_text_retry_metadata_v1 ON "
+        "article_full_text(retry_after,article_id,status,format,error_code) "
+        "WHERE status='INCOMPLETE' OR format='SEC_BUNDLE_PARTIAL'"
+    ),
+    "article_full_text_review_metadata_v1": (
+        "CREATE INDEX article_full_text_review_metadata_v1 ON "
+        "article_full_text(article_id,status,format,error_code,retry_after) "
+        "WHERE status='REVIEW_REQUIRED' OR format='SEC_BUNDLE_PARTIAL'"
+    ),
+}
+
+
+def _index_definition(db: sqlite3.Connection, name: str) -> str | None:
+    row = db.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index' AND name=? AND tbl_name='article_full_text'",
+        (name,),
+    ).fetchone()
+    return row[0] if row is not None else None
+
+
+def prepare_metadata_indexes(db: sqlite3.Connection) -> None:
+    """Explicit, atomic and idempotent preparation on an offline database.
+
+    Does not change any original rows. A conflicting definition is not
+    overwritten; the caller must reconcile it separately.
+    """
+    db.execute("SAVEPOINT article_metadata_indexes")
+    try:
+        for name, ddl in _METADATA_INDEXES.items():
+            existing = _index_definition(db, name)
+            if existing is None:
+                db.execute(ddl)
+            elif existing != ddl:
+                raise ValueError(f"Unexpected definition of {name}")
+    except Exception:
+        db.execute("ROLLBACK TO article_metadata_indexes")
+        db.execute("RELEASE article_metadata_indexes")
+        raise
+    db.execute("RELEASE article_metadata_indexes")
+
+
+def _indexed_metadata_sql(sql: str, index: str) -> str:
+    if index == "article_full_text_review_metadata_v1":
+        # The sparse review index must drive the join even without ANALYZE.
+        # CROSS JOIN fixes loop order but preserves the inner join predicate.
+        return re.sub(
+            r"FROM articles a JOIN article_full_text f\s+ON f.article_id=a.id",
+            f"FROM article_full_text f INDEXED BY {index} CROSS JOIN articles a ON f.article_id=a.id",
+            sql, count=1,
+        )
+    return sql.replace("article_full_text f", f"article_full_text f INDEXED BY {index}", 1)
+
+
+def _metadata_query(
+    db: sqlite3.Connection, sql: str, args: tuple, *, index: str,
+) -> sqlite3.Cursor:
+    """Use a verified covering index, otherwise retain the original SQL."""
+    if _index_definition(db, index) == _METADATA_INDEXES[index]:
+        hinted = _indexed_metadata_sql(sql, index)
+        try:
+            return db.execute(hinted, args)
+        except sqlite3.OperationalError as exc:
+            # A concurrent index removal can race the schema check. Do not
+            # swallow unrelated operational errors or retry fetches.
+            if str(exc) not in (f"no such index: {index}", "no query solution"):
+                raise
+    return db.execute(sql, args)
+
+
 def initialize(store: NewsStore) -> None:
     store.initialize()
     with store.connect() as db:
@@ -624,6 +699,9 @@ def initialize(store: NewsStore) -> None:
                 PRIMARY KEY(article_id, body_sha256, raw_sha256)
             )
         """)
+        new_fulltext = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='article_full_text'"
+        ).fetchone() is None
         db.execute("""
             CREATE TABLE IF NOT EXISTS article_full_text (
                 article_id INTEGER PRIMARY KEY REFERENCES articles(id),
@@ -641,6 +719,8 @@ def initialize(store: NewsStore) -> None:
                 retry_after TEXT
             )
         """)
+        if new_fulltext:
+            prepare_metadata_indexes(db)
 
 
 def collect_full_text(
@@ -724,7 +804,9 @@ def collect_full_text(
                   ))
                 ORDER BY f.retry_after ASC, a.id ASC LIMIT ?
             """
-            retries = db.execute(retry_query, (now, retry_slots)).fetchall()
+            retries = _metadata_query(
+                db, retry_query, (now, retry_slots), index="article_full_text_retry_metadata_v1",
+            ).fetchall()
             chosen = {row[0]: row for row in (*newest, *oldest, *retries)}
             if len(chosen) < limit:
                 # Refill unused retries or overlapping newest/oldest slots.
@@ -733,7 +815,10 @@ def collect_full_text(
                     (base.format(order="ASC", scope=scope, media_scope=MEDIA_SQL), (limit,)),
                     (retry_query, (now, limit)),
                 ):
-                    for row in db.execute(query, args).fetchall():
+                    cursor = (_metadata_query(
+                        db, query, args, index="article_full_text_retry_metadata_v1",
+                    ) if query == retry_query else db.execute(query, args))
+                    for row in cursor.fetchall():
                         if len(chosen) >= limit:
                             break
                         chosen[row[0]] = row
@@ -903,14 +988,18 @@ def collect_full_text(
                    OR f.format='SEC_BUNDLE_PARTIAL')
         """, report_params).fetchone()[0]
     with store.connect() as db:
-        review_pending = db.execute(f"""
+        review_sql = f"""
             SELECT COUNT(*) FROM articles a JOIN article_full_text f
             ON f.article_id=a.id WHERE (f.status='REVIEW_REQUIRED'
                   OR f.format='SEC_BUNDLE_PARTIAL') AND {report_scope}
               AND ((a.source GLOB 'sec_8k_[0-9]*' OR a.source GLOB 'sec_filing_[0-9]*') OR (a.source IN ('fed_monetary','fed_all','bok_all','bok_statistics',
                 'bok_corrections') OR {MEDIA_SQL}
               ))
-        """, report_params).fetchone()[0]
+        """
+        review_cursor = (db.execute(review_sql, report_params) if targeted_report else _metadata_query(
+            db, review_sql, report_params, index="article_full_text_review_metadata_v1",
+        ))
+        review_pending = review_cursor.fetchone()[0]
         missing_or_failed = pending - review_pending
     return {
         "status": ("INCOMPLETE" if missing_or_failed else
