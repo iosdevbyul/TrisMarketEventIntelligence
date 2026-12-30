@@ -434,7 +434,7 @@ def capture_sec(client: httpx.Client, url: str, *, store: NewsStore | None = Non
         raise ContentError("SEC_INDEX_IDENTITY_INVALID")
     def original(target: str, limit: int) -> bytes:
         if store is not None:
-            with store.connect() as db:
+            with store.transaction() as db:
                 saved = db.execute(
                     "SELECT payload,sha256 FROM sec_document_originals WHERE url=?", (target,),
                 ).fetchone()
@@ -447,7 +447,7 @@ def capture_sec(client: httpx.Client, url: str, *, store: NewsStore | None = Non
         if resolved != target:
             raise ContentError("SEC_DOCUMENT_REDIRECT")
         if store is not None:
-            with store.connect() as db:
+            with store.transaction() as db:
                 db.execute(
                     """INSERT OR IGNORE INTO sec_document_originals
                        (url,sha256,payload,observed_at) VALUES (?,?,?,?)""",
@@ -676,7 +676,7 @@ def _metadata_query(
 
 def initialize(store: NewsStore) -> None:
     store.initialize()
-    with store.connect() as db:
+    with store.transaction() as db:
         db.execute("""
             CREATE TABLE IF NOT EXISTS sec_document_originals (
                 url TEXT PRIMARY KEY, sha256 TEXT NOT NULL,
@@ -775,7 +775,7 @@ def collect_full_text(
         if news_only:
             text_page_scope = f"(NOT ({MEDIA_SQL}) OR ({text_page_scope}))"
         scope += f" AND {text_page_scope}"
-    with store.connect() as db:
+    with store.transaction() as db:
         if repair_ids is None:
             base = """
                 SELECT a.id, a.url, a.source FROM articles a
@@ -851,7 +851,7 @@ def collect_full_text(
             observed = datetime.now(UTC).isoformat()
             error: str | None = None
             try:
-                with store.connect() as db:
+                with store.transaction() as db:
                     existing = db.execute("""
                         SELECT status,content_url,body_sha256,raw_sha256,
                                raw_payload,body,format,sparse_pages
@@ -893,7 +893,7 @@ def collect_full_text(
                             raise ContentError(str(exc)) from exc
                         primary_name = None
                         if source.startswith("sec_filing_"):
-                            with store.connect() as db:
+                            with store.transaction() as db:
                                 captured = db.execute("""
                                     SELECT c.payload,c.sha256,a.external_id
                                     FROM articles a JOIN captures c ON a.capture_id=c.id
@@ -938,7 +938,7 @@ def collect_full_text(
                          or row["format"] == "SEC_BUNDLE_PARTIAL")
                      and not (source in PUBLISHERS and error in PUBLISHER_NONRETRYABLE)
                      else None)
-            with store.connect() as db:
+            with store.transaction() as db:
                 if source.startswith(("sec_8k_", "sec_filing_")):
                     db.execute("""INSERT OR IGNORE INTO sec_body_versions
                         SELECT article_id,body_sha256,raw_sha256,raw_payload,body,observed_at,format
@@ -978,7 +978,7 @@ def collect_full_text(
     if targeted_report and repair_ids is not None:
         report_scope += " AND a.id IN (" + ",".join("?" for _ in repair_ids) + ")"
         report_params = repair_ids
-    with store.connect() as db:
+    with store.transaction() as db:
         pending = db.execute(f"""
             SELECT COUNT(*) FROM articles a
             LEFT JOIN article_full_text f ON f.article_id=a.id
@@ -987,7 +987,7 @@ def collect_full_text(
               AND (f.article_id IS NULL OR f.status IN ('INCOMPLETE','REVIEW_REQUIRED')
                    OR f.format='SEC_BUNDLE_PARTIAL')
         """, report_params).fetchone()[0]
-    with store.connect() as db:
+    with store.transaction() as db:
         review_sql = f"""
             SELECT COUNT(*) FROM articles a JOIN article_full_text f
             ON f.article_id=a.id WHERE (f.status='REVIEW_REQUIRED'

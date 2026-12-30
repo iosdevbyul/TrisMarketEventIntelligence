@@ -91,7 +91,7 @@ def hourly_candidates(store: NewsStore, now: datetime) -> tuple[int, ...]:
     start, end = hourly_window(now)
     sources = tuple(sorted(HOURLY_SOURCES.intersection(PUBLISHERS)))
     placeholders = ",".join("?" for _ in sources)
-    with store.connect() as db:
+    with store.transaction() as db:
         # Fresh installations may not have article_full_text until capture.
         has_text = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='article_full_text'"

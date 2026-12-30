@@ -33,7 +33,7 @@ def discover(store: NewsStore, client: httpx.Client, *, cik: int, start: date,
     pages = 0
     duplicates = 0
     store.initialize()
-    with store.connect() as db:
+    with store.transaction() as db:
         existing = db.execute(
             "SELECT url,source FROM articles WHERE source IN (?,?)",
             (source, f"sec_8k_{cik}"),
