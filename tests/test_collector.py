@@ -153,3 +153,29 @@ def test_exact_url_dedup_preserves_source_boundaries(tmp_path: Path) -> None:
     assert store.save("bbc_world", "https://example.org/feed", RSS, [distinct],
                       distinct.detected_at, None, None) == 1
     assert store.stats()["articles"] == 2
+
+
+
+def test_store_transactions_close_preserving_commit_rollback_and_raw_connect(tmp_path):
+    store = NewsStore(tmp_path / "news.sqlite3")
+    store.initialize()
+    with store.transaction() as connection:
+        connection.execute("CREATE TABLE lifetime_fixture (value INTEGER)")
+        connection.execute("INSERT INTO lifetime_fixture VALUES (1)")
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connection.execute("SELECT 1")
+
+    with pytest.raises(ValueError, match="fixture"), store.transaction() as failed:
+        failed.execute("INSERT INTO lifetime_fixture VALUES (2)")
+        raise ValueError("fixture")
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        failed.execute("SELECT 1")
+
+    # Raw connections retain sqlite3's normal transaction-context semantics.
+    raw = store.connect()
+    try:
+        with raw:
+            assert raw.execute("SELECT value FROM lifetime_fixture").fetchall() == [(1,)]
+        assert raw.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        raw.close()

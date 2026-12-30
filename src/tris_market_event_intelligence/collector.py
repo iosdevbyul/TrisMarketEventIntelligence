@@ -7,6 +7,8 @@ import json
 import sqlite3
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -151,8 +153,14 @@ class NewsStore:
                 raise
         raise AssertionError("Unreachable SQLite connection retry state")
 
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Commit or roll back, then close the caller-owned connection."""
+        with closing(self.connect()) as db, db:
+            yield db
+
     def initialize(self) -> None:
-        with self.connect() as db:
+        with self.transaction() as db:
             db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS captures (
@@ -202,14 +210,14 @@ class NewsStore:
             )
 
     def state(self, source: str) -> tuple[str | None, str | None]:
-        with self.connect() as db:
+        with self.transaction() as db:
             row = db.execute(
                 "SELECT etag, last_modified FROM fetch_state WHERE source = ?", (source,)
             ).fetchone()
         return (row[0], row[1]) if row else (None, None)
 
     def record_error(self, source: str, error: str, checked_at: str) -> None:
-        with self.connect() as db:
+        with self.transaction() as db:
             db.execute(
                 """
                 INSERT INTO fetch_state(source, last_checked_at, last_error)
@@ -239,7 +247,7 @@ class NewsStore:
         semantic equivalence across tracking links or publishers.
         """
         inserted = 0
-        with self.connect() as db:
+        with self.transaction() as db:
             capture_id = None
             if payload is not None:
                 digest = hashlib.sha256(payload).hexdigest()
@@ -292,7 +300,7 @@ class NewsStore:
         returned: int, inserted: int,
     ) -> None:
         """Persist fetch timing without source URLs or credentials."""
-        with self.connect() as db:
+        with self.transaction() as db:
             db.execute(
                 """INSERT INTO fetch_attempts (
                   source,request_started_at,response_at,completed_at,
@@ -303,7 +311,7 @@ class NewsStore:
             )
 
     def stats(self) -> dict[str, int]:
-        with self.connect() as db:
+        with self.transaction() as db:
             return {
                 name: db.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
                 for name in ("articles", "captures")

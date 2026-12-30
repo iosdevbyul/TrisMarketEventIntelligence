@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime
 from functools import partial
 
@@ -521,3 +522,48 @@ def test_metadata_index_collection_preserves_retry_and_review(tmp_path, monkeypa
     hinted = [q for q in statements if "INDEXED BY article_full_text_" in q]
     assert bool(hinted) == (mode == "indexed")
     assert not any("CREATE INDEX article_full_text_" in q for q in statements)
+
+
+
+def test_repeated_collection_cycles_close_all_store_connections(tmp_path, monkeypatch, capsys):
+    original_connect = collector.NewsStore.connect
+    retained = []
+
+    def tracked_connect(store):
+        connection = original_connect(store)
+        retained.append(connection)
+        return connection
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unexpected network or model call")
+
+    monkeypatch.setattr(collector.NewsStore, "connect", tracked_connect)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", forbidden)
+    monkeypatch.setattr(automatic_news_pipeline, "ask_gemma", forbidden)
+    monkeypatch.setattr(collector, "utc_now", lambda: OBSERVED)
+    news_job = unified_collection_cli.news_job
+    monkeypatch.setattr(unified_collection_cli, "news_job", partial(news_job, adapter=MemoryAdapter()))
+    path = tmp_path / "lifetime.sqlite3"
+    path.touch()
+    for _ in range(10):
+        monkeypatch.setattr(sys, "argv", [
+            "unified_collection_cli", "--news-db", str(path),
+            "--macro-db", str(tmp_path / "unused.sqlite3"),
+            "--output-dir", str(tmp_path / "reports"), "--job", "news",
+        ])
+        unified_collection_cli.main()
+        report = json.loads(capsys.readouterr().out)
+        assert report["modelCalls"] == 0 and report["analysisPerformed"] is False
+        assert retained
+        # Keep references alive: no garbage collection can disguise leakage.
+        for connection in retained:
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                connection.execute("SELECT 1")
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT COUNT(*) FROM articles").fetchone() == (2,)
+        assert db.execute(
+            "SELECT COUNT(*) FROM article_full_text WHERE status='COMPLETE'"
+        ).fetchone() == (1,)
+        assert db.execute(
+            "SELECT body, raw_payload FROM article_full_text WHERE status='COMPLETE'"
+        ).fetchone() == (BODY, ORIGINAL)
