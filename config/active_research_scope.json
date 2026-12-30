@@ -26,6 +26,11 @@
         "Only exact existing prepare_metadata_indexes definitions from #356 in explicit bounded transaction, verify expected definitions and zero row changes; rollback on any discrepancy. No other schema or data change.",
         "Confirm actual loaded fixed SQLite for each relevant service, restore only prior active schedules, verify startup and actual collection/hash/duplicate limits over at least two hourly windows. Abort safely on new failure; no stale backup restoration over newer writes."
       ]
+    },
+    "collectorConnectionLifetimeException": {
+      "userApproval": "2026-12-30 11:22 KST: owner explicitly approved connection-lifetime scope and continued implementation.",
+      "evidence": "A completed news/SEC collection can retain SQLite descriptors. An isolated same-runtime reproduction held ten NewsStore connections and increased numeric database descriptors from 3 to 21; explicit connection closing with transaction context left zero descriptors per cycle, preserved ten committed rows and rolled back an injected failure.",
+      "authorizedScope": "Only explicit connection lifetime handling in the common NewsStore, SEC discovery and associated existing collection paths/tests; preserve transaction commits/rollbacks, data schema, evidence, raw connect behavior and acquisition semantics. No production data, runtime activation, model, order or unrelated changes."
     }
   },
   "orderedProblems": [
@@ -66,6 +71,10 @@
     "tests/test_article_input.py",
     "tests/test_unified_collection.py",
     "tests/test_integrated_pipeline.py",
-    "tests/test_macos_operations.py"
+    "tests/test_macos_operations.py",
+    "src/tris_market_event_intelligence/collector.py",
+    "src/tris_market_event_intelligence/sec_operational_discovery_cli.py",
+    "tests/test_collector.py",
+    "tests/test_sec_operational_discovery.py"
   ]
 }
