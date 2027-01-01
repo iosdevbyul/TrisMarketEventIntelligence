@@ -31,6 +31,12 @@
       "userApproval": "2026-12-30 11:22 KST: owner explicitly approved connection-lifetime scope and continued implementation.",
       "evidence": "A completed news/SEC collection can retain SQLite descriptors. An isolated same-runtime reproduction held ten NewsStore connections and increased numeric database descriptors from 3 to 21; explicit connection closing with transaction context left zero descriptors per cycle, preserved ten committed rows and rolled back an injected failure.",
       "authorizedScope": "Only explicit connection lifetime handling in the common NewsStore, SEC discovery and associated existing collection paths/tests; preserve transaction commits/rollbacks, data schema, evidence, raw connect behavior and acquisition semantics. No production data, runtime activation, model, order or unrelated changes."
+    },
+    "eventRepresentativeScanException": {
+      "userApproval": "2027-01-02 05:38 KST, owner selected scope addition and operational application after verification (Sentinel_ad92cd166b748191a5a1d10a0a19545a).",
+      "evidence": "Production integrated extractor failed at 83,547 articles before pending selection. Exact deployed method passed 50,000 and failed 50,001 and 83,547 in isolated synthetic reproduction. Gemma disabled by current ticker-review configuration; this fix does not enable Gemma.",
+      "authorizedScope": "Only candidate-bounded earliest canonical representative resolution in event_store.py and regression tests. Preserve checkpoint/version/window/non-article/invalid-URL semantics and transactions. No schema change, arbitrary cap increase, model, collector changes or protected record edits.",
+      "operationalApproval": "Owner explicitly authorizes merging this governance PR and subsequent isolated implementation after required pre-PR validation and exact PR CI, then bounded deployment of the verified repair to existing integrated extractor. No other deployment or auto-merge authorization."
     }
   },
   "orderedProblems": [
@@ -48,7 +54,7 @@
   ],
   "nonGoals": [
     "No economic-impact, future market-direction, price joins, training, model promotion, trading, broad collection redesign beyond the narrowly authorized replaceable news collector boundary, or other project work.",
-    "No deployment or automatic merge of the implementation PR, changes to the verification workflow or scope checker, or edits to protected records or production databases.",
+    "No deployment or automatic merge of implementation PRs except the explicitly approved event representative scan repair after verified CI and operational safety gates; no changes to verification workflow or scope checker, or edits to protected records or production databases.",
     "Operational input changes are limited to preserving the full original article and independently replaceable collection/analysis boundaries; no new economic or forecast functionality. No production schema migration or data rewrite."
   ],
   "allowedPaths": [
@@ -75,6 +81,7 @@
     "src/tris_market_event_intelligence/collector.py",
     "src/tris_market_event_intelligence/sec_operational_discovery_cli.py",
     "tests/test_collector.py",
-    "tests/test_sec_operational_discovery.py"
+    "tests/test_sec_operational_discovery.py",
+    "src/tris_market_event_intelligence/event_store.py"
   ]
 }
