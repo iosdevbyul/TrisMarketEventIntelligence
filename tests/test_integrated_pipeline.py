@@ -15,6 +15,7 @@ import httpx
 import pytest
 
 from tris_market_event_intelligence.collector import NewsStore
+from tris_market_event_intelligence.event_store import V3_PRODUCTION_VERSION, EventProcessor
 from tris_market_event_intelligence.impact import ImpactResult
 from tris_market_event_intelligence.integrated_pipeline import run_integrated_pass
 from tris_market_event_intelligence.integrated_pipeline_cli import main
@@ -244,3 +245,71 @@ def test_integrated_analysis_only_gates_precollected_model_input(tmp_path: Path)
         repeated = run_integrated_pass(path, **options)
     assert valid["model_invoked"] and model.calls == 1
     assert repeated["analysis"]["selected_event_ids"] == []
+
+
+@pytest.mark.parametrize("total", [20, 50000, 50001, 83547])
+def test_v3_bounded_representatives_preserve_history_and_replay(
+    tmp_path: Path, total: int,
+) -> None:
+    path = tmp_path / "large-news.sqlite3"
+    processor = EventProcessor(path)
+    processor.initialize()
+    initialize(processor.store)
+    now = datetime.now(UTC)
+    historical = (now - timedelta(days=2)).isoformat()
+    current = now.isoformat()
+    floor = total - 7
+    sha = hashlib.sha256(b"fixture").hexdigest()
+    candidates = [
+        ("https://example.org/old?utm_source=new", "  SAME TITLE  ", "duplicate old"),
+        ("https://example.org/first", "Fresh title", "fresh first"),
+        ("https://example.org/first/?utm_medium=feed", "FRESH TITLE", "duplicate fresh"),
+        ("invalid", "Invalid URL", "invalid one"),
+        ("invalid", "Invalid URL", "invalid two"),
+        ("https://example.org/media", "Media", "duplicate media"),
+        ("https://example.org/picture", "Picture", "non-article fresh"),
+    ]
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO captures VALUES (1,?,?,?,?,?)",
+                   ("fixture", "https://example.org/feed", historical, sha, b"fixture"))
+        db.executemany(
+            "INSERT INTO articles VALUES (?,?,?,?,?,?,?,?,1)",
+            ((i, "fixture", str(i),
+              "https://example.org/old" if i == 1 else
+              "https://example.org/media" if i == 2 else f"https://example.org/{i}",
+              "Same title" if i == 1 else "Media" if i == 2 else f"Archive {i}",
+              "historical", historical, historical) for i in range(1, floor + 1)),
+        )
+        db.execute("INSERT INTO extraction_runs VALUES (1,'multi-v2',?)", (historical,))
+        db.execute("INSERT INTO article_full_text (article_id,status,observed_at) "
+                   "VALUES (2,'NON_ARTICLE',?)", (historical,))
+        db.executemany(
+            "INSERT INTO articles VALUES (?,?,?,?,?,?,?,?,1)",
+            ((floor + i, "fixture", str(floor + i), url, title, summary, current, current)
+             for i, (url, title, summary) in enumerate(candidates, start=1)),
+        )
+        db.execute("INSERT INTO article_full_text (article_id,status,observed_at) "
+                   "VALUES (?,'NON_ARTICLE',?)", (floor + 7, current))
+    options = {
+        "extractor_version": V3_PRODUCTION_VERSION,
+        "after_article_id": floor,
+        "received_since": now - timedelta(seconds=1),
+    }
+    # The duplicate after a checkpoint or prior batch must never be reclassified.
+    with patch("tris_market_event_intelligence.event_store.preview_news_event_v3",
+               return_value=None) as extract:
+        assert processor.process_pending(batch_size=2, **options).processed == 2
+        assert processor.process_pending(batch_size=2, **options).processed == 2
+        assert processor.process_pending(batch_size=2, **options).processed == 2
+        assert processor.process_pending(batch_size=2, **options).processed == 1
+        assert processor.process_pending(batch_size=2, **options).processed == 0
+        assert [call.args[2] for call in extract.call_args_list] == [
+            "fresh first", "invalid one", "invalid two",
+        ]
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT COUNT(*) FROM articles").fetchone()[0] == total
+        assert db.execute("SELECT article_id FROM extraction_runs WHERE extractor_version=? "
+                          "ORDER BY article_id", (V3_PRODUCTION_VERSION,)).fetchall() == [
+            (i,) for i in range(floor + 1, total + 1)
+        ]
+        assert db.execute("SELECT COUNT(*) FROM economic_events").fetchone()[0] == 0
