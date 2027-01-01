@@ -37,6 +37,12 @@
       "evidence": "Production integrated extractor failed at 83,547 articles before pending selection. Exact deployed method passed 50,000 and failed 50,001 and 83,547 in isolated synthetic reproduction. Gemma disabled by current ticker-review configuration; this fix does not enable Gemma.",
       "authorizedScope": "Only candidate-bounded earliest canonical representative resolution in event_store.py and regression tests. Preserve checkpoint/version/window/non-article/invalid-URL semantics and transactions. No schema change, arbitrary cap increase, model, collector changes or protected record edits.",
       "operationalApproval": "Owner explicitly authorizes merging this governance PR and subsequent isolated implementation after required pre-PR validation and exact PR CI, then bounded deployment of the verified repair to existing integrated extractor. No other deployment or auto-merge authorization."
+    },
+    "newsPipelineAuditException": {
+      "userApproval": "2027-01-02 06:53 KST, owner selected statistics audit repair, verification and operational application (Sentinel_dfe5c76c01948191b0722facb3008c91).",
+      "evidence": "Actual post-repair integrated tick processed 1000 articles, 167 events, then ticker_review failed. Read-only inspect_news_pipeline on actual 83,581 articles and 5,485 events raised News pipeline audit exceeds bounded row limit; article/event boundary 50000 passes, 50001 fails. Four other diagnostics returned explicit bounded statuses.",
+      "authorizedScope": "Only scalable read-only news pipeline evidence aggregation and regression tests; preserve existing exact duplicate, canonical URL, invalid URL, article/event and latest-attempt semantics; no artificial cap increase, no protected DB edits or migration, no model or collection changes.",
+      "operationalApproval": "Owner authorizes governance merge and verified narrow implementation merge after preflight and exact PR CI; bounded deployment of the verified audit correction to existing integrated extractor only, with natural tick verification."
     }
   },
   "orderedProblems": [
@@ -54,7 +60,7 @@
   ],
   "nonGoals": [
     "No economic-impact, future market-direction, price joins, training, model promotion, trading, broad collection redesign beyond the narrowly authorized replaceable news collector boundary, or other project work.",
-    "No deployment or automatic merge of implementation PRs except the explicitly approved event representative scan repair after verified CI and operational safety gates; no changes to verification workflow or scope checker, or edits to protected records or production databases.",
+    "No deployment or automatic merge of implementation PRs except the explicitly approved event representative scan repair and read-only news pipeline audit repair after verified CI and operational safety gates; no changes to verification workflow or scope checker, or edits to protected records or production databases.",
     "Operational input changes are limited to preserving the full original article and independently replaceable collection/analysis boundaries; no new economic or forecast functionality. No production schema migration or data rewrite."
   ],
   "allowedPaths": [
@@ -82,6 +88,8 @@
     "src/tris_market_event_intelligence/sec_operational_discovery_cli.py",
     "tests/test_collector.py",
     "tests/test_sec_operational_discovery.py",
-    "src/tris_market_event_intelligence/event_store.py"
+    "src/tris_market_event_intelligence/event_store.py",
+    "src/tris_market_event_intelligence/news_pipeline_evidence.py",
+    "tests/test_news_pipeline_evidence.py"
   ]
 }
