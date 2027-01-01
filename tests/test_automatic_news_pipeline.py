@@ -268,3 +268,113 @@ def test_infrastructure_failure_is_not_recorded_as_market_analysis(tmp_path):
     assert ask.call_count == 1
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT COUNT(*) FROM automatic_news_analyses").fetchone()[0] == 0
+
+
+
+def _comprehension_fixture(tmp_path):
+    path = tmp_path / "news.sqlite3"
+    body = "기사의 원문입니다. 25명의 직원과 30억원의 비용을 회사가 발표했다."
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    now = "2026-11-20T10:00:00+00:00"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+        CREATE TABLE articles (id INTEGER PRIMARY KEY, source TEXT, url TEXT, title TEXT,
+           published_at TEXT, detected_at TEXT, external_id TEXT, capture_id INTEGER);
+        CREATE TABLE article_full_text (article_id INTEGER PRIMARY KEY, status TEXT, body TEXT,
+           body_sha256 TEXT, observed_at TEXT, raw_sha256 TEXT, content_url TEXT, format TEXT,
+           sparse_pages TEXT, raw_payload BLOB, error_code TEXT);
+        """)
+        db.execute("INSERT INTO articles VALUES (1,?,?,?,?,?,?,?)",
+                   ("example", "https://example.org/article", "Metadata not for model", now, now, "x", 12))
+        db.execute("INSERT INTO article_full_text VALUES (1,'COMPLETE',?,?,?,?,?,?,?,?,?)",
+                   (body, digest, now, digest, "https://example.org/article", "TEXT", "[]", body.encode(), None))
+    return path, body
+
+
+def _comprehension_plan(path):
+    from tris_market_event_intelligence import gemma_original_article_batch_cli as batch
+    item = batch.comprehension_inputs(path, (1,))[0]
+    req = batch.comprehension_payload(item)
+    return batch, req, {"1": {"request_sha": batch.comprehension_request_sha(req), "prompt_tokens": 520}}
+
+
+def test_original_only_comprehension_exact_body_and_receipt(tmp_path):
+    path, body = _comprehension_fixture(tmp_path)
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    batch, request, plan = _comprehension_plan(path)
+    assert request["messages"][1] == {"role": "user", "content": body}
+    assert len(request["messages"]) == 2 and request["think"] is False and "format" not in request
+    assert "Metadata not for model" not in json.dumps(request)
+    assert not {"article", "evidence", "bodyTruncated"} & set(request)
+    output = tmp_path / "private"
+    response = {"model": "gemma4:e2b", "done_reason": "stop", "prompt_eval_count": 520,
+                "eval_count": 27, "message": {"content": "검토 전 기사 이해 결과"}}
+    with patch.object(batch, "local_chat", return_value=response) as ask:
+        result = batch.analyze_comprehension(path, output, article_ids=(1,), preflight=plan)
+        again = batch.analyze_comprehension(path, output, article_ids=(1,), preflight=plan)
+    ask.assert_called_once_with(None, request)
+    assert result["completed"] == 1 and result["semanticCorrectnessVerified"] is False
+    assert again["alreadyRecorded"] == 1 and again["completed"] == 0
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+    report = json.loads(next(x for x in output.glob("*.json") if not x.name.endswith(".claim.json")).read_text())
+    assert report["understanding"] == response["message"]["content"]
+    assert report["status"] == "COMPLETED_UNREVIEWED" and report["bodyTruncated"] is False
+    assert body not in json.dumps(report, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("change", ["missing", "duplicate", "bad_hash", "capacity", "preflight_sha"])
+def test_comprehension_rejects_unverified_before_model(tmp_path, change):
+    path, _ = _comprehension_fixture(tmp_path)
+    batch, _, plan = _comprehension_plan(path)
+    ids = (1,)
+    if change == "missing":
+        ids = (2,)
+    elif change == "duplicate":
+        ids = (1, 1)
+    elif change == "bad_hash":
+        with sqlite3.connect(path) as db:
+            db.execute("UPDATE article_full_text SET body_sha256='bad'")
+    elif change == "capacity":
+        plan["1"]["prompt_tokens"] = 8192
+    else:
+        plan["1"]["request_sha"] = "f" * 64
+    with patch.object(batch, "local_chat") as ask, pytest.raises(ValueError):
+        batch.analyze_comprehension(path, tmp_path / "result", article_ids=ids, preflight=plan)
+    ask.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["length", "empty", "token_mismatch", "uncertain"])
+def test_comprehension_never_retries_or_counts_failed_result(tmp_path, change):
+    path, _ = _comprehension_fixture(tmp_path)
+    batch, _, plan = _comprehension_plan(path)
+    response = {"model": "gemma4:e2b", "done_reason": "stop", "prompt_eval_count": 520,
+                "eval_count": 27, "message": {"content": "내용"}}
+    if change == "length":
+        response["done_reason"] = "length"
+    elif change == "empty":
+        response["message"]["content"] = ""
+    elif change == "token_mismatch":
+        response["prompt_eval_count"] = 521
+    else:
+        response = LocalInferenceFailure("LOCAL_AI_IPC_FAILURE", uncertain=True)
+    output = tmp_path / "private"
+    with patch.object(batch, "local_chat", side_effect=[response]) as ask:
+        result = batch.analyze_comprehension(path, output, article_ids=(1,), preflight=plan)
+        again = batch.analyze_comprehension(path, output, article_ids=(1,), preflight=plan)
+    assert ask.call_count == 1 and result["failed"] == 1 and again["failed"] == 1
+    assert result["completed"] == again["completed"] == 0
+    assert result["semanticCorrectnessVerified"] is False
+
+
+def test_comprehension_interrupted_claim_blocks_reexecution(tmp_path):
+    path, _ = _comprehension_fixture(tmp_path)
+    batch, _, plan = _comprehension_plan(path)
+    output = tmp_path / "private"
+    output.mkdir(mode=0o700)
+    article = batch.comprehension_inputs(path, (1,))[0]
+    claim = output / f"1-{article.body_sha256}-{plan['1']['request_sha']}.claim.json"
+    claim.write_text("{}")
+    with patch.object(batch, "local_chat") as ask:
+        result = batch.analyze_comprehension(path, output, article_ids=(1,), preflight=plan)
+    ask.assert_not_called()
+    assert result["results"][0]["status"] == "PENDING_RECONCILIATION"
