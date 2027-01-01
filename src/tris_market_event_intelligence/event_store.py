@@ -22,6 +22,13 @@ from tris_market_event_intelligence.versioned_event_preview import (
 V3_PRODUCTION_VERSION = "multi-v3"
 
 
+def _representative_key(article_id: int, url: str, title: str) -> tuple[str, str]:
+    try:
+        return canonical_url(url), title.strip().casefold()
+    except ValueError:
+        return f"invalid:{article_id}", ""
+
+
 @dataclass(frozen=True)
 class ProcessingStats:
     processed: int
@@ -147,20 +154,6 @@ class EventProcessor:
             # v3 never replays ANY prior checkpoint, while v2 respects its
             # own checkpoints plus completed v3 checkpoints. Rollback to the
             # original v2 schedule must not duplicate v3 economic events.
-            representative: dict[tuple[str, str], int] = {}
-            if extractor_version == V3_PRODUCTION_VERSION:
-                existing = db.execute(
-                    "SELECT id, url, title FROM articles ORDER BY id"
-                ).fetchall()
-                if len(existing) > 50000:
-                    raise ValueError("v3 representative scan exceeds safe row bound")
-                for existing_id, existing_url, existing_title in existing:
-                    try:
-                        key = (canonical_url(existing_url),
-                               existing_title.strip().casefold())
-                    except ValueError:
-                        key = (f"invalid:{existing_id}", "")
-                    representative.setdefault(key, existing_id)
             fulltext_exists = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='article_full_text'"
             ).fetchone() is not None
@@ -207,6 +200,26 @@ class EventProcessor:
                     batch_size,
                 ),
             ).fetchall()
+            # Only pending batch keys need representatives. Stream historic ids
+            # in canonical earliest order (including checkpointed/non-article
+            # rows) so memory is bounded by batch size, not archive size.
+            representative: dict[tuple[str, str], int] = {}
+            if extractor_version == V3_PRODUCTION_VERSION and rows:
+                unresolved = {_representative_key(row[0], row[2], row[3]) for row in rows}
+                cursor = db.execute(
+                    "SELECT id, url, title FROM articles WHERE id <= ? ORDER BY id",
+                    (rows[-1][0],),
+                )
+                try:
+                    for existing_id, existing_url, existing_title in cursor:
+                        key = _representative_key(existing_id, existing_url, existing_title)
+                        if key in unresolved:
+                            representative[key] = existing_id
+                            unresolved.remove(key)
+                            if not unresolved:
+                                break
+                finally:
+                    cursor.close()
             for row in rows:
                 (article_id, source, url, title, summary, published, detected,
                  sha, fulltext_status, fulltext_body, fulltext_sha, sparse_pages) = row
@@ -228,10 +241,7 @@ class EventProcessor:
                         == fulltext_sha):
                     summary = (summary or "") + "\\n" + fulltext_body[:4000]
                 if extractor_version == V3_PRODUCTION_VERSION:
-                    try:
-                        key = (canonical_url(url), title.strip().casefold())
-                    except ValueError:
-                        key = (f"invalid:{article_id}", "")
+                    key = _representative_key(article_id, url, title)
                     is_representative = representative.get(key) == article_id
                     classification = (
                         preview_news_event_v3(source, title, summary)
